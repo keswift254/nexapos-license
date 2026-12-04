@@ -764,6 +764,38 @@ issued=$(adm issue '{"license_duration_days":30}'); FRESH=$(jget "$issued" code)
 r=$(adm transfer_license "{\"code\":\"$FRESH\",\"new_device_id\":\"dev-y-$TS\"}")
 check "a key nobody has used yet is not 'moved' - the customer just enters it" "$r" "has not been used on any device yet"
 
+section "license_status: what the sync server is told about its shops' devices"
+ls_ins() { sql "INSERT INTO $DB.license_keys (code, expires_at, activated_at, device_id, valid_until, revoked) VALUES ('$1', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$2', $3, $4);"; }
+ls_ins "LS-NEVER-$TS"   "ls-never-$TS"   "NULL" 0
+ls_ins "LS-FUT-$TS"     "ls-future-$TS"  "'2037-01-02 03:04:05'" 0
+ls_ins "LS-PAST-$TS"    "ls-past-$TS"    "'2020-05-06 07:08:09'" 0
+ls_ins "LS-REV-$TS"     "ls-revoked-$TS" "NULL" 1
+ls_ins "LS-MIX1-$TS"    "ls-mixed-$TS"   "'2020-01-01 00:00:00'" 0
+ls_ins "LS-MIX2-$TS"    "ls-mixed-$TS"   "'2036-01-01 00:00:00'" 0
+ls_ins "LS-MIX3-$TS"    "ls-mixed-$TS"   "'2037-06-01 00:00:00'" 0
+ls_ins "LS-MIX4-$TS"    "ls-mixed-$TS"   "NULL" 1
+ls_ins "LS-EXP1-$TS"    "ls-expired2-$TS" "'2020-01-01 00:00:00'" 0
+ls_ins "LS-EXP2-$TS"    "ls-expired2-$TS" "'2021-03-03 00:00:00'" 0
+sql "INSERT INTO $DB.license_keys (code, expires_at, device_id) VALUES ('LS-UNACT-$TS', UTC_TIMESTAMP(), 'ls-unactivated-$TS');"
+ASK="{\"device_ids\":[\"ls-never-$TS\",\"ls-future-$TS\",\"ls-past-$TS\",\"ls-revoked-$TS\",\"ls-mixed-$TS\",\"ls-expired2-$TS\",\"ls-unactivated-$TS\",\"ls-unknown-$TS\",\"ls-never-$TS\",\"\",42]}"
+r=$(curl -s -X POST "$LI?action=license_status" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: needs the admin secret" "$r" "Invalid or missing admin secret"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: answers" "$(jget "$r" success)" "true"
+check "a license with no end date: active, never expires" "$(jget "$r" devices.ls-never-$TS.state)/$(jget "$r" devices.ls-never-$TS.never_expires)" "active/true"
+check "a license ending in the future: active until then" "$(jget "$r" devices.ls-future-$TS.state) $(jget "$r" devices.ls-future-$TS.valid_until)" "active 2037-01-02 03:04:05"
+check "a license that ended: expired, with its end date" "$(jget "$r" devices.ls-past-$TS.state) $(jget "$r" devices.ls-past-$TS.valid_until)" "expired 2020-05-06 07:08:09"
+check "a revoked license: revoked, no date" "$(jget "$r" devices.ls-revoked-$TS.state)/$(jget "$r" devices.ls-revoked-$TS.valid_until)/" "revoked//"
+check "several licenses on one device: the best one counts, with its LATEST end (a revoked lifetime does not)" "$(jget "$r" devices.ls-mixed-$TS.state) $(jget "$r" devices.ls-mixed-$TS.valid_until) $(jget "$r" devices.ls-mixed-$TS.never_expires) $(jget "$r" devices.ls-mixed-$TS.licenses)" "active 2037-06-01 00:00:00 false 4"
+check "two ended licenses: expired at the later end" "$(jget "$r" devices.ls-expired2-$TS.valid_until)" "2021-03-03 00:00:00"
+check "a code never activated does not count" "$(jget "$r" devices.ls-unactivated-$TS.state)" "none"
+check "a device the license server has never seen: none" "$(jget "$r" devices.ls-unknown-$TS.state)/$(jget "$r" devices.ls-unknown-$TS.licenses)" "none/0"
+check "each device once; blanks and non-text ignored" "$("$PHP" -r '$d=json_decode($argv[1],true)["devices"]; echo count($d);' "$r")" "8"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":$("$PHP" -r 'echo json_encode(array_map(fn($i)=>"d$i", range(1,501)));')}")
+check "more than 500 at once is refused" "$r" "at most 500"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"device_ids":"nope"}')
+check "a non-list is refused" "$r" "must be a list"
+
 section "nothing else broke"
 issue=$(curl -s -X POST "$LI?action=issue" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"license_duration_days":30}')
 check "the vendor's manual issue still works" "$issue" '"success":true'
