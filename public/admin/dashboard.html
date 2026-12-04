@@ -431,6 +431,15 @@
   #refreshBtn { background: var(--accent-soft); color: var(--accent-soft-text); white-space: nowrap; }
   #refreshBtn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-soft) 70%, var(--accent) 15%); }
   .refresh-status { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+  /* Licence check (see renderLicenseReport in dashboard.js). */
+  .license-controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; margin: 6px 0 4px; }
+  .license-controls label { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 0; }
+  .license-controls select, .license-controls input { width: auto; margin: 0; }
+  .license-controls input[type=number] { width: 72px; }
+  tr.license-look td { background: var(--warn-soft); }
+  .license-devices { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--muted); }
+  .license-note { font-size: 12px; color: var(--muted); }
+  .license-error { font-size: 12px; color: var(--danger-soft-text); }
 </style>
 </head>
 <body>
@@ -488,6 +497,39 @@
             <th>Shop or visitor</th><th>Subject</th><th>Status</th><th>Messages</th><th>Updated</th>
           </tr></thead>
           <tbody id="supportRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </details>
+
+  <!-- The shops' licences as the licence server knows them (nexapos_platform's LicenseCheck), and whether anything is
+       refused without one. Built with textContent from admin_license_report - see renderLicenseReport(). -->
+  <details class="card" id="licenseCheckSection" open>
+    <summary>
+      <h2><span class="emoji">🔐</span> Licence check <span class="section-count" id="licenseCheckCount"></span></h2>
+      <span class="chevron">▸</span>
+    </summary>
+    <div class="card-body">
+      <p class="section-sub">Each shop's licence as the licence server knows it, not as the shop's own device says. A shop counts as licensed when any device still in the shop holds an active licence. Rows in yellow need a look before anything is enforced: the device and the licence server disagree, the licence sits on a removed device, the shop has no active licence, or the check failed.</p>
+      <div class="license-controls">
+        <button type="button" id="licenseCheckBtn" class="secondary-btn">Check all shops now</button>
+        <label>Enforcement
+          <select id="licenseMode">
+            <option value="off">Off - check and report only</option>
+            <option value="payments">Payments - no NexaPOS payments without a licence</option>
+            <option value="full">Full - payments, and no sharing between devices</option>
+          </select>
+        </label>
+        <label>Grace days <input id="licenseGrace" type="number" min="0" max="90" step="1"></label>
+        <button type="button" id="licenseSaveBtn">Save</button>
+      </div>
+      <div class="msg" id="licenseMsg"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Shop</th><th>Main device says</th><th>Licence server says</th><th>Where the licence is</th><th>Checked</th><th>Refused</th>
+          </tr></thead>
+          <tbody id="licenseRows"></tbody>
         </table>
       </div>
     </div>

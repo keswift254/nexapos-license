@@ -10,6 +10,21 @@ const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 // once a second for a live countdown - no network call of its own).
 const AUTO_REFRESH_MS = 5000;
 
+// Licence check state (see the Licence check section further down). Declared up here because the page may load
+// straight away (a saved admin secret), before the rest of this file has run.
+let licenseReport = null;
+let licenseBusy = false;
+// Set once the vendor changes the mode or the grace days, until they save: the 5-second auto-refresh must never put the
+// saved values back over a choice that is still being made (Save would then store the old values).
+let licenseSettingsEdited = false;
+const LICENSE_STALE_MS = 72 * 3600 * 1000;
+const LICENSE_STATE_LABEL = { active: 'Active', expired: 'Expired', revoked: 'Revoked', none: 'No licence' };
+const LICENSE_STATE_PILL = { active: 'online', expired: 'unused', revoked: 'revoked', none: 'nocode' };
+const LICENSE_MODE_WORDS = {
+  payments: 'NexaPOS payments (payment setup, card and M-Pesa prompts) are refused',
+  full: 'NexaPOS payments are refused AND the shop\'s devices stop receiving each other\'s changes (their uploads are always kept)',
+};
+
 // Remembered so a page refresh doesn't force retyping the secret, but
 // not kept forever - cleared and re-prompted after ADMIN_SECRET_TTL_MS
 // of inactivity. The window slides forward on every successful load
@@ -84,6 +99,7 @@ async function loadDashboard() {
 
     // Support should become usable even when the device or license query is slow.
     refreshSupportTickets();
+    refreshLicenseReport();
     const [devicesRes, licensesRes] = await Promise.all([
       fetch(platformUrl + '?action=list_all_devices', { headers: { 'X-Admin-Secret': secret } }),
       fetch(licenseUrl + '?action=list_licenses', { headers: { 'X-Admin-Secret': secret } }),
@@ -998,6 +1014,189 @@ document.getElementById('ticketDialog').addEventListener('close', () => {
 
 if (restoreAdminSecret()) loadDashboard();
 
+// ---------------------------------------------------------------------------------------------------------------
+// Licence check: each shop's licence as the licence server knows it, and the enforcement switch
+// (nexapos_platform's admin_license_report / admin_license_check / admin_license_settings, see LicenseCheck.php).
+// Everything below is built with textContent - nothing the server sends is read as HTML.
+
+async function licenseCall(action, method, body) {
+  const platformUrl = document.getElementById('platformUrl').value.trim();
+  const headers = { 'X-Admin-Secret': adminSecret() };
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(platformUrl + '?action=' + action, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await response.json();
+  if (!data.success) throw new Error(data.message || 'The licence check did not answer.');
+  return data;
+}
+
+async function refreshLicenseReport() {
+  if (!adminSecret() || licenseBusy) return;
+  try {
+    licenseReport = await licenseCall('admin_license_report', 'GET');
+    renderLicenseReport();
+  } catch (error) {
+    document.getElementById('licenseCheckCount').textContent = '(unavailable)';
+  }
+}
+
+// A row needs the vendor's eye: the device and the licence server disagree, the licence sits on a removed device, the
+// shop has no active licence, or its check failed.
+function licenseNeedsLook(shop) {
+  const onRemoved = (shop.devices || []).some((d) => d.removed && d.state === 'active');
+  return shop.mismatch || onRemoved || !!shop.check_error || (shop.verified_state !== null && shop.verified_state !== 'active');
+}
+
+function licenseShopName(shop) {
+  return shop.business_name || ('Shop #' + shop.shop_id);
+}
+
+// How many shops the given settings would refuse right now - the same rule as LicenseCheck::refusal.
+function licenseWouldRefuse(mode, graceDays) {
+  if (!licenseReport || mode === 'off') return [];
+  const now = Date.now();
+  return licenseReport.shops.filter((shop) => {
+    if (!shop.verified_state || shop.verified_state === 'active') return false;
+    const checked = parseServerDate(shop.verified_at);
+    if (checked === null || now - checked > LICENSE_STALE_MS) return false;
+    const since = parseServerDate(shop.problem_since) ?? checked;
+    return now >= since + graceDays * 86400000;
+  });
+}
+
+function licenseDate(raw) {
+  const ms = parseServerDate(raw);
+  return ms === null ? '' : new Date(ms).toLocaleDateString();
+}
+
+function renderLicenseReport() {
+  const report = licenseReport;
+  if (!report) return;
+  const mode = document.getElementById('licenseMode');
+  const grace = document.getElementById('licenseGrace');
+  if (!licenseSettingsEdited) {
+    mode.value = report.settings.mode;
+    grace.value = String(report.settings.grace_days);
+  }
+  const shops = report.shops.slice().sort((a, b) => Number(licenseNeedsLook(b)) - Number(licenseNeedsLook(a)) || a.shop_id - b.shop_id);
+  const toLook = shops.filter(licenseNeedsLook).length;
+  document.getElementById('licenseCheckCount').textContent =
+    `(${shops.length} shop${shops.length === 1 ? '' : 's'}${toLook ? ' · ' + toLook + ' to look at' : ''} · enforcement ${report.settings.mode})`;
+
+  const tbody = document.getElementById('licenseRows');
+  tbody.textContent = '';
+  if (shops.length === 0) {
+    const tr = tbody.insertRow();
+    tr.className = 'empty-row';
+    const td = tr.insertCell();
+    td.colSpan = 6;
+    td.textContent = 'No shops yet.';
+    return;
+  }
+  const add = (tr, parts) => {
+    const td = tr.insertCell();
+    for (const part of parts) if (part) td.appendChild(part);
+    return td;
+  };
+  const text = (value, className) => {
+    const el = document.createElement(className ? 'div' : 'span');
+    if (className) el.className = className;
+    el.textContent = value;
+    return el;
+  };
+  const pill = (state) => {
+    const el = document.createElement('span');
+    el.className = 'pill ' + (LICENSE_STATE_PILL[state] || 'nocode');
+    el.textContent = LICENSE_STATE_LABEL[state] || state;
+    return el;
+  };
+  for (const shop of shops) {
+    const tr = tbody.insertRow();
+    if (licenseNeedsLook(shop)) tr.className = 'license-look';
+    add(tr, [text(licenseShopName(shop)), text(`${shop.active_devices} device${shop.active_devices === 1 ? '' : 's'} in the shop`, 'license-note')]);
+
+    const reported = shop.reported_state;
+    add(tr, reported
+      ? [pill(reported), text(reported === 'active' ? (shop.reported_valid_until ? 'until ' + licenseDate(shop.reported_valid_until) : 'never expires') : '', 'license-note'),
+         shop.mismatch ? text('Does not match the licence server', 'license-error') : null]
+      : [text('Nothing reported', 'license-note')]);
+
+    const verified = shop.verified_state;
+    add(tr, verified
+      ? [pill(verified), text(verified === 'active' || verified === 'expired'
+          ? (shop.verified_valid_until ? (verified === 'active' ? 'until ' : 'ended ') + licenseDate(shop.verified_valid_until) : 'never expires') : '', 'license-note'),
+         shop.check_error ? text('Last check failed: ' + shop.check_error, 'license-error') : null]
+      : [text('Not checked yet', 'license-note'), shop.check_error ? text('Last check failed: ' + shop.check_error, 'license-error') : null]);
+
+    const holders = (shop.devices || []).filter((d) => d.licenses > 0 || d.state !== 'none');
+    const list = document.createElement('ul');
+    list.className = 'license-devices';
+    for (const d of holders) {
+      const li = document.createElement('li');
+      li.textContent = `${d.label || d.device_id}${d.main ? ' (main)' : ''}: ${LICENSE_STATE_LABEL[d.state] || d.state}`
+        + (d.removed ? ' - on a REMOVED device, does not count' : '')
+        + (d.device_id === shop.verified_device ? ' - counts' : '');
+      li.title = 'Device ID: ' + d.device_id;
+      list.appendChild(li);
+    }
+    add(tr, holders.length ? [list] : [text(verified ? 'No device of this shop holds a licence' : '-', 'license-note')]);
+
+    const checked = parseServerDate(shop.verified_at);
+    add(tr, [text(checked === null ? 'Never' : formatDuration(Math.max(0, Date.now() - checked)) + ' ago')]);
+
+    const refused = shop.blocked_sync ? 'Payments and sharing' : (shop.blocked_payments ? 'Payments' : '');
+    const starts = !refused && shop.block_starts_at ? 'From ' + licenseDate(shop.block_starts_at) : '';
+    add(tr, [text(refused || starts || '-', refused ? 'license-error' : 'license-note')]);
+  }
+}
+
+async function checkLicensesNow() {
+  if (!adminSecret()) { showMsg('licenseMsg', 'Enter the admin secret and load the dashboard first.'); return; }
+  const btn = document.getElementById('licenseCheckBtn');
+  btn.disabled = true;
+  licenseBusy = true;
+  showOk('licenseMsg', 'Asking the licence server about every shop...');
+  try {
+    const data = await licenseCall('admin_license_check', 'POST', {});
+    licenseReport = data;
+    renderLicenseReport();
+    const c = data.check;
+    if (c.failed) showMsg('licenseMsg', `Checked ${c.checked} of ${c.shops} shops; ${c.failed} could not be checked: ${c.error}`);
+    else showOk('licenseMsg', `Checked all ${c.shops} shops with the licence server.`);
+  } catch (error) {
+    showMsg('licenseMsg', 'The check failed: ' + error.message);
+  } finally {
+    licenseBusy = false;
+    btn.disabled = false;
+  }
+}
+
+async function saveLicenseSettings() {
+  if (!adminSecret()) { showMsg('licenseMsg', 'Enter the admin secret and load the dashboard first.'); return; }
+  const mode = document.getElementById('licenseMode').value;
+  const graceDays = Number(document.getElementById('licenseGrace').value);
+  if (!Number.isInteger(graceDays) || graceDays < 0 || graceDays > 90) { showMsg('licenseMsg', 'Grace days must be a whole number from 0 to 90.'); return; }
+  if (mode !== 'off') {
+    const now = licenseWouldRefuse(mode, graceDays);
+    const names = now.slice(0, 8).map(licenseShopName).join(', ') + (now.length > 8 ? ', ...' : '');
+    const question = `Switch enforcement to "${mode}"?\n\nA shop without an active licence ${graceDays} days after the check first found it: ${LICENSE_MODE_WORDS[mode]}.\n\n`
+      + (now.length ? `${now.length} shop(s) would be refused straight away: ${names}.` : 'No shop would be refused straight away.');
+    if (!confirm(question)) return;
+  }
+  const btn = document.getElementById('licenseSaveBtn');
+  btn.disabled = true;
+  try {
+    await licenseCall('admin_license_settings', 'POST', { mode, grace_days: graceDays });
+    licenseSettingsEdited = false;
+    licenseReport = await licenseCall('admin_license_report', 'GET');
+    renderLicenseReport();
+    showOk('licenseMsg', mode === 'off' ? 'Enforcement is off: shops are checked and reported, nothing is refused.' : `Saved: enforcement "${mode}", ${graceDays} days of grace.`);
+  } catch (error) {
+    showMsg('licenseMsg', 'Could not save: ' + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // Buttons and fields are wired here, not with onclick="..." in the page, so the page can run under a
 // Content-Security-Policy that refuses inline script (see public/.htaccess).
 (function wireControls() {
@@ -1008,6 +1207,10 @@ if (restoreAdminSecret()) loadDashboard();
   on('ticketDialogClose', 'click', function (event) { closeTicketDialog(); });
   on('ticketResolveBtn', 'click', function (event) { resolveTicket(); });
   on('ticketReplyBtn', 'click', function (event) { sendTicketReply(); });
+  on('licenseCheckBtn', 'click', function (event) { checkLicensesNow(); });
+  on('licenseSaveBtn', 'click', function (event) { saveLicenseSettings(); });
+  on('licenseMode', 'change', function (event) { licenseSettingsEdited = true; });
+  on('licenseGrace', 'input', function (event) { licenseSettingsEdited = true; });
 
   // The buttons the tables are drawn with (see codeCells, deviceIdCell, deleteButton, renderShops and
   // renderSupportTickets). Their values come back from data- attributes exactly as the server sent them.
