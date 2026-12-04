@@ -19,9 +19,14 @@ function functionSource(name) {
   throw new Error('unbalanced ' + name);
 }
 
-const constLine = script.split(String.fromCharCode(10)).find((line) => line.startsWith('const LICENSE_IN_USE_MS '));
+const lines = script.split(String.fromCharCode(10));
+const constLines = ['const LICENSE_IN_USE_MS ', 'const LICENSE_GOOD_STATES '].map((start) => {
+  const line = lines.find((candidate) => candidate.startsWith(start));
+  assert.ok(line, start + 'is missing');
+  return line;
+});
 const context = vm.createContext({});
-vm.runInContext([constLine, functionSource('parseServerDate'), functionSource('formatDuration'), functionSource('licenseLastActive'),
+vm.runInContext([...constLines, functionSource('parseServerDate'), functionSource('formatDuration'), functionSource('licenseLastActive'),
   'this.lastActive = licenseLastActive;'].join(String.fromCharCode(10)), context);
 const lastActive = context.lastActive;
 
@@ -47,6 +52,10 @@ test('an active licence, an unchecked shop, or a shop gone quiet for over a week
   assert.equal(lastActive({last_seen_at: daysAgo(1), verified_state: null}, now).inUse, false);
   assert.equal(lastActive({last_seen_at: daysAgo(8), verified_state: 'none'}, now).inUse, false);
   assert.equal(lastActive({last_seen_at: daysAgo(8), verified_state: 'none'}, now).label, '8d 0h ago');
+});
+
+test('a shop on its free trial is not flagged, the same as an active licence', () => {
+  assert.equal(lastActive({last_seen_at: daysAgo(0.1), verified_state: 'trial'}, now).inUse, false);
 });
 
 test('the table has a Last active column and the empty row spans every column', () => {

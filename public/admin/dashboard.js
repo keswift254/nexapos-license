@@ -21,8 +21,11 @@ const LICENSE_STALE_MS = 72 * 3600 * 1000;
 // A shop whose devices talked to the sync server this recently is still trading: if the licence server says it has
 // no active licence, that row is the one to sort out before anything is enforced.
 const LICENSE_IN_USE_MS = 7 * 86400 * 1000;
-const LICENSE_STATE_LABEL = { active: 'Active', expired: 'Expired', revoked: 'Revoked', none: 'No licence' };
-const LICENSE_STATE_PILL = { active: 'online', expired: 'unused', revoked: 'revoked', none: 'nocode' };
+// trial: a free trial is running on the device (a few hours, once per device - the licence server's Trials).
+const LICENSE_STATE_LABEL = { active: 'Active', trial: 'Free trial', expired: 'Expired', revoked: 'Revoked', none: 'No licence' };
+const LICENSE_STATE_PILL = { active: 'online', trial: 'trial', expired: 'unused', revoked: 'revoked', none: 'nocode' };
+// A licence state that is in order: a licence, or a free trial that is still running (it ends by itself in hours).
+const LICENSE_GOOD_STATES = ['active', 'trial'];
 const LICENSE_MODE_WORDS = {
   payments: 'NexaPOS payments (payment setup, card and M-Pesa prompts) are refused',
   full: 'NexaPOS payments are refused AND the shop\'s devices stop receiving each other\'s changes (their uploads are always kept)',
@@ -309,7 +312,7 @@ function isDeviceOnline(device) {
 }
 
 function codeCells(license) {
-  const codeStatusMap = { used: 'Used', extended: 'Extended', revoked: 'Revoked', unused: 'Unused' };
+  const codeStatusMap = { used: 'Used', extended: 'Extended', revoked: 'Revoked', unused: 'Unused', trial: 'Free trial' };
   // Buttons carry their value in a data- attribute (read back with .dataset, never run as code) and are handled by
   // the one click listener at the end of this file. A value written into onclick="..." is NOT safe even when
   // escaped: the browser turns &#39; back into ' before it runs the handler, so a device whose name or ID held
@@ -1046,7 +1049,7 @@ async function refreshLicenseReport() {
 // shop has no active licence, or its check failed.
 function licenseNeedsLook(shop) {
   const onRemoved = (shop.devices || []).some((d) => d.removed && d.state === 'active');
-  return shop.mismatch || onRemoved || !!shop.check_error || (shop.verified_state !== null && shop.verified_state !== 'active');
+  return shop.mismatch || onRemoved || !!shop.check_error || (shop.verified_state !== null && !LICENSE_GOOD_STATES.includes(shop.verified_state));
 }
 
 function licenseShopName(shop) {
@@ -1058,7 +1061,7 @@ function licenseWouldRefuse(mode, graceDays) {
   if (!licenseReport || mode === 'off') return [];
   const now = Date.now();
   return licenseReport.shops.filter((shop) => {
-    if (!shop.verified_state || shop.verified_state === 'active') return false;
+    if (!shop.verified_state || LICENSE_GOOD_STATES.includes(shop.verified_state)) return false;
     const checked = parseServerDate(shop.verified_at);
     if (checked === null || now - checked > LICENSE_STALE_MS) return false;
     const since = parseServerDate(shop.problem_since) ?? checked;
@@ -1077,7 +1080,7 @@ function licenseLastActive(shop, nowMs) {
   const seen = parseServerDate(shop.last_seen_at);
   if (seen === null) return { label: 'Never', inUse: false };
   const ago = Math.max(0, nowMs - seen);
-  const inUse = ago < LICENSE_IN_USE_MS && !!shop.verified_state && shop.verified_state !== 'active';
+  const inUse = ago < LICENSE_IN_USE_MS && !!shop.verified_state && !LICENSE_GOOD_STATES.includes(shop.verified_state);
   return { label: formatDuration(ago) + ' ago', inUse };
 }
 
@@ -1137,7 +1140,9 @@ function renderLicenseReport() {
 
     const verified = shop.verified_state;
     add(tr, verified
-      ? [pill(verified), text(verified === 'active' || verified === 'expired'
+      ? [pill(verified), text(verified === 'trial'
+          ? (shop.verified_valid_until ? 'ends ' + new Date(parseServerDate(shop.verified_valid_until)).toLocaleString() : '')
+          : verified === 'active' || verified === 'expired'
           ? (shop.verified_valid_until ? (verified === 'active' ? 'until ' : 'ended ') + licenseDate(shop.verified_valid_until) : 'never expires') : '', 'license-note'),
          shop.check_error ? text('Last check failed: ' + shop.check_error, 'license-error') : null]
       : [text('Not checked yet', 'license-note'), shop.check_error ? text('Last check failed: ' + shop.check_error, 'license-error') : null]);
