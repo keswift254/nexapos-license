@@ -31,9 +31,12 @@ check_not() { # desc got forbidden-substring
 kill_port() { local pid; pid=$(netstat -ano | grep ":$1 " | grep LISTENING | awk '{print $5}' | head -1); [ -n "$pid" ] && taskkill //F //PID "$pid" >/dev/null 2>&1; }
 jget() { "$PHP" -r '$v=json_decode($argv[1],true); foreach(explode(".",$argv[2]) as $k){ if(!is_array($v)||!array_key_exists($k,$v)){echo ""; exit;} $v=$v[$k]; } echo is_bool($v)?($v?"true":"false"):(is_array($v)?json_encode($v):$v);' "$1" "$2"; }
 sql() { "$MYSQL" -u root -N -e "$1" 2>/dev/null; }
-IPN=0; TEST_IP=10.1.0.1
-section() { IPN=$((IPN+1)); TEST_IP="10.1.0.$IPN"; echo "=== $1 ==="; }   # a fresh client address per section, so the per-address limit never leaks between tests
-post() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+# Every request here comes from 127.0.0.1, and the server counts the connection's own address (never a header the caller
+# writes - see callerIp). So each section starts its address counters fresh: the attempts earlier sections made are moved
+# to another address, as if somebody else had made them.
+retire_attempts() { for db in "$DB" "${DB}_old"; do sql "UPDATE $db.license_purchases SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1'; UPDATE $db.license_restore_codes SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1';" 2>/dev/null; done; }
+section() { retire_attempts; echo "=== $1 ==="; }
+post() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -d "$2"; }
 fake() { curl -s -X POST "$FP/_test/$1" -H "Content-Type: application/json" -d "$2" >/dev/null; }
 hmac() { "$PHP" -r 'echo hash_hmac("sha512", $argv[1], $argv[2]);' "$1" "$2"; }
 mail_last() { curl -s -G "$FP/_test/mail" --data-urlencode "to=$1"; }
@@ -79,7 +82,7 @@ check_not "plans: never mentions a trial" "$r" "trial"
 r=$(curl -s "$OFF?action=plans")
 check "plans: with no Paystack key, payments are reported as not available" "$(jget "$r" purchasing_enabled)" "false"
 check "plans: ... but the plans are still listed" "$r" '"amount_kes":3000'
-r=$(curl -s -X POST "$OFF?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-off","plan_id":"m3","email":"a@b.co"}')
+r=$(curl -s -X POST "$OFF?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-off","plan_id":"m3","email":"a@b.co"}')
 check "start with no Paystack key -> 503 with a clear message" "$r" "not available yet"
 
 section "maintenance switch (moving the database)"
@@ -87,7 +90,7 @@ FLAG="$LIC/config/maintenance.flag"
 echo test > "$FLAG"
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=plans")
 check "while config/maintenance.flag exists every request answers 503" "$code" "503"
-r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-maint","plan_id":"m3","email":"m@m.co"}')
+r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-maint","plan_id":"m3","email":"m@m.co"}')
 check "a write during maintenance is refused with a clear message" "$r" "being upgraded"
 n=$("$MYSQL" -uroot -N -e "SELECT COUNT(*) FROM $DB.license_purchases WHERE device_id='dev-maint'")
 check "nothing was recorded during maintenance" "$n" "0"
@@ -284,12 +287,14 @@ section "the per-address limit"
 for i in $(seq 1 12); do post checkout_start "{\"device_id\":\"dev-ip-$i-$TS\",\"plan_id\":\"m3\",\"email\":\"ip$i@i.co\"}" >/dev/null; done
 r=$(post checkout_start "{\"device_id\":\"dev-ip-13-$TS\",\"plan_id\":\"m3\",\"email\":\"ip13@i.co\"}")
 check "the 13th checkout in an hour from one address (different devices) is refused" "$r" "from this connection"
-TEST_IP=10.1.0.250
+r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.77" -H "X-Forwarded-For: 203.0.113.78" -d "{\"device_id\":\"dev-ip-forged-$TS\",\"plan_id\":\"m3\",\"email\":\"ipf@i.co\"}")
+check "...and a made-up CF-Connecting-IP / X-Forwarded-For header does not get round it" "$r" "from this connection"
+retire_attempts
 r=$(post checkout_start "{\"device_id\":\"dev-ip-14-$TS\",\"plan_id\":\"m3\",\"email\":\"ip14@i.co\"}")
-check "...while another address is unaffected" "$(jget "$r" success)" "true"
+check "...while attempts from another address do not count against this one" "$(jget "$r" success)" "true"
 
 section "Paystack is not hammered by polling"
-r=$(curl -s -X POST "$SLOW?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-slow","plan_id":"m3","email":"s@s.co"}'); REFS=$(jget "$r" reference)
+r=$(curl -s -X POST "$SLOW?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-slow","plan_id":"m3","email":"s@s.co"}'); REFS=$(jget "$r" reference)
 before=$(curl -s "$FP/_test/verify_calls" | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); echo $d["verify_calls"];')
 for i in 1 2 3 4 5; do curl -s -X POST "$SLOW?action=checkout_status" -H "Content-Type: application/json" -d "{\"reference\":\"$REFS\",\"device_id\":\"dev-slow\"}" >/dev/null; done
 after=$(curl -s "$FP/_test/verify_calls" | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); echo $d["verify_calls"];')
@@ -302,7 +307,7 @@ r=$(curl -s "$LI?action=list_purchases" -H "X-Admin-Secret: $SECRET")
 check "list_purchases: shows purchases with amounts in shillings" "$r" '"amount_kes":3000'
 check_not "list_purchases: no raw cents field" "$r" "amount_minor"
 page=$(curl -s "$LI?action=payment_done&reference=x")
-check "payment_done: a human page" "$page" "Back to NexaPOS"
+check "payment_done: a human page" "$page" "Returning to NexaPOS"
 check_not "payment_done: does not claim the payment succeeded" "$page" "Payment successful"
 
 # ======================================================================================
@@ -379,7 +384,7 @@ NOTEST="http://127.0.0.1:$NOTEST_PORT/index.php"
 r=$(curl -s "$NOTEST?action=plans")
 check_not "off: the test plan is no longer listed" "$r" '"id":"test"'
 check "off: the real plans still are" "$r" '"amount_kes":3000'
-r=$(curl -s -X POST "$NOTEST?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "{\"device_id\":\"dev-off-$TS\",\"plan_id\":\"test\",\"email\":\"o@o.co\"}")
+r=$(curl -s -X POST "$NOTEST?action=checkout_start" -H "Content-Type: application/json" -d "{\"device_id\":\"dev-off-$TS\",\"plan_id\":\"test\",\"email\":\"o@o.co\"}")
 check "off: it cannot be started any more" "$r" "Choose one of the listed plans"
 # someone who paid for it just before it was switched off still gets their day
 DEVP="dev-paid-before-off-$TS"
@@ -410,7 +415,7 @@ check "migration: a purchase made before the column existed is still issued" "$(
 check "migration: the table now has the days column" "$(sql "SHOW COLUMNS FROM $OLDDB.license_purchases LIKE 'days';" | wc -l | tr -d ' ')" "1"
 d=$(sql "SELECT TIMESTAMPDIFF(DAY, UTC_TIMESTAMP(), valid_until) FROM $OLDDB.license_keys WHERE device_id='dev-old-$TS';")
 if [ "$d" -ge 89 ] && [ "$d" -le 92 ]; then check "migration: ...for its 3 months ($d days), the extra days defaulting to 0" ok ok; else check "migration: 3 months" "$d days" "89-92"; fi
-r=$(curl -s -X POST "$OLD?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "{\"device_id\":\"dev-old-2-$TS\",\"plan_id\":\"test\",\"email\":\"n@n.co\"}")
+r=$(curl -s -X POST "$OLD?action=checkout_start" -H "Content-Type: application/json" -d "{\"device_id\":\"dev-old-2-$TS\",\"plan_id\":\"test\",\"email\":\"n@n.co\"}")
 check "migration: and the upgraded table can start a test purchase" "$(jget "$r" success)" "true"
 
 # ======================================================================================
@@ -418,7 +423,7 @@ check "migration: and the upgraded table can start a test purchase" "$(jget "$r"
 # and lifetime plans. Everything a purchase needs is stored WITH the purchase, so changing a
 # plan can never change what somebody who is already paying gets.
 # ======================================================================================
-adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$2"; }
 
 section "the shipped starting plans (a fresh database, nothing configured)"
 r=$(curl -s "$OLD?action=plans&v=2")
@@ -569,7 +574,7 @@ check "...though no receipt could be sent" "$(mail_count mailout@example.com)" "
 # Getting a license onto a new device (Recovery.php): the customer's emailed-code route
 # and the vendor's find/transfer tools. The fake Brevo in fake_paystack.php catches mail.
 # ======================================================================================
-adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$2"; }
 mail_last() { curl -s -G "$FP/_test/mail" --data-urlencode "to=$1"; }
 mail_count() { jget "$(curl -s -G "$FP/_test/mail_count" --data-urlencode "to=$1")" count; }
 mail_code() { jget "$(mail_last "$1")" text | grep -o 'code is: [0-9]*' | grep -o '[0-9]*'; }   # the 6 digits in the last mail to $1
@@ -694,6 +699,8 @@ section "restore: rate limit per address"
 for i in $(seq 1 10); do post restore_start "{\"device_id\":\"dev-rli-$i-$TS\",\"email\":\"rli$i@r.co\"}" >/dev/null; done
 r=$(post restore_start "{\"device_id\":\"dev-rli-11-$TS\",\"email\":\"rli11@r.co\"}")
 check "the 11th code request in an hour from one address is refused" "$r" "Too many attempts"
+r=$(curl -s -X POST "$LI?action=restore_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.79" -d "{\"device_id\":\"dev-rli-forged-$TS\",\"email\":\"rlif@r.co\"}")
+check "...and a made-up CF-Connecting-IP header does not get round it" "$r" "Too many attempts"
 
 section "vendor: find a customer"
 r=$(curl -s -X POST "$LI?action=find_license" -H "Content-Type: application/json" -d '{"query":"buyer@example.com"}')
