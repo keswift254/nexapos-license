@@ -87,7 +87,7 @@ test('the licence check state exists before the dashboard loads by itself (a sav
   assert.ok(autoLoad > 0, 'the start-up load moved');
   // A let/const used before its line runs throws (temporal dead zone): every top-level one the licence check reads
   // on its first call must be declared above the start-up load.
-  for (const name of ['licenseReport', 'licenseBusy', 'licenseSettingsEdited', 'LICENSE_STALE_MS', 'LICENSE_STATE_LABEL', 'LICENSE_STATE_PILL', 'LICENSE_MODE_WORDS']) {
+  for (const name of ['licenseReport', 'licenseBusy', 'licenseSettingsEdited', 'LICENSE_STALE_MS', 'LICENSE_IN_USE_MS', 'LICENSE_STATE_LABEL', 'LICENSE_STATE_PILL', 'LICENSE_MODE_WORDS']) {
     const newline = String.fromCharCode(10);
     const at = Math.max(script.indexOf(newline + 'let ' + name + ' '), script.indexOf(newline + 'const ' + name + ' '));
     assert.ok(at >= 0 && at < autoLoad, `${name} is declared after the start-up load`);

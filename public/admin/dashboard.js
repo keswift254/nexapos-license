@@ -18,6 +18,9 @@ let licenseBusy = false;
 // saved values back over a choice that is still being made (Save would then store the old values).
 let licenseSettingsEdited = false;
 const LICENSE_STALE_MS = 72 * 3600 * 1000;
+// A shop whose devices talked to the sync server this recently is still trading: if the licence server says it has
+// no active licence, that row is the one to sort out before anything is enforced.
+const LICENSE_IN_USE_MS = 7 * 86400 * 1000;
 const LICENSE_STATE_LABEL = { active: 'Active', expired: 'Expired', revoked: 'Revoked', none: 'No licence' };
 const LICENSE_STATE_PILL = { active: 'online', expired: 'unused', revoked: 'revoked', none: 'nocode' };
 const LICENSE_MODE_WORDS = {
@@ -1068,6 +1071,16 @@ function licenseDate(raw) {
   return ms === null ? '' : new Date(ms).toLocaleDateString();
 }
 
+// When any device of the shop last talked to the sync server, and whether a shop the licence server does not see as
+// active is still being used (seen within LICENSE_IN_USE_MS).
+function licenseLastActive(shop, nowMs) {
+  const seen = parseServerDate(shop.last_seen_at);
+  if (seen === null) return { label: 'Never', inUse: false };
+  const ago = Math.max(0, nowMs - seen);
+  const inUse = ago < LICENSE_IN_USE_MS && !!shop.verified_state && shop.verified_state !== 'active';
+  return { label: formatDuration(ago) + ' ago', inUse };
+}
+
 function renderLicenseReport() {
   const report = licenseReport;
   if (!report) return;
@@ -1077,7 +1090,9 @@ function renderLicenseReport() {
     mode.value = report.settings.mode;
     grace.value = String(report.settings.grace_days);
   }
-  const shops = report.shops.slice().sort((a, b) => Number(licenseNeedsLook(b)) - Number(licenseNeedsLook(a)) || a.shop_id - b.shop_id);
+  const now = Date.now();
+  const inUse = (shop) => Number(licenseLastActive(shop, now).inUse);
+  const shops = report.shops.slice().sort((a, b) => Number(licenseNeedsLook(b)) - Number(licenseNeedsLook(a)) || inUse(b) - inUse(a) || a.shop_id - b.shop_id);
   const toLook = shops.filter(licenseNeedsLook).length;
   document.getElementById('licenseCheckCount').textContent =
     `(${shops.length} shop${shops.length === 1 ? '' : 's'}${toLook ? ' · ' + toLook + ' to look at' : ''} · enforcement ${report.settings.mode})`;
@@ -1088,7 +1103,7 @@ function renderLicenseReport() {
     const tr = tbody.insertRow();
     tr.className = 'empty-row';
     const td = tr.insertCell();
-    td.colSpan = 6;
+    td.colSpan = 7;
     td.textContent = 'No shops yet.';
     return;
   }
@@ -1139,6 +1154,9 @@ function renderLicenseReport() {
       list.appendChild(li);
     }
     add(tr, holders.length ? [list] : [text(verified ? 'No device of this shop holds a licence' : '-', 'license-note')]);
+
+    const active = licenseLastActive(shop, now);
+    add(tr, [text(active.label), active.inUse ? text('Still in use without an active licence', 'license-error') : null]);
 
     const checked = parseServerDate(shop.verified_at);
     add(tr, [text(checked === null ? 'Never' : formatDuration(Math.max(0, Date.now() - checked)) + ' ago')]);
