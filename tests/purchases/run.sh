@@ -31,9 +31,12 @@ check_not() { # desc got forbidden-substring
 kill_port() { local pid; pid=$(netstat -ano | grep ":$1 " | grep LISTENING | awk '{print $5}' | head -1); [ -n "$pid" ] && taskkill //F //PID "$pid" >/dev/null 2>&1; }
 jget() { "$PHP" -r '$v=json_decode($argv[1],true); foreach(explode(".",$argv[2]) as $k){ if(!is_array($v)||!array_key_exists($k,$v)){echo ""; exit;} $v=$v[$k]; } echo is_bool($v)?($v?"true":"false"):(is_array($v)?json_encode($v):$v);' "$1" "$2"; }
 sql() { "$MYSQL" -u root -N -e "$1" 2>/dev/null; }
-IPN=0; TEST_IP=10.1.0.1
-section() { IPN=$((IPN+1)); TEST_IP="10.1.0.$IPN"; echo "=== $1 ==="; }   # a fresh client address per section, so the per-address limit never leaks between tests
-post() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+# Every request here comes from 127.0.0.1, and the server counts the connection's own address (never a header the caller
+# writes - see callerIp). So each section starts its address counters fresh: the attempts earlier sections made are moved
+# to another address, as if somebody else had made them.
+retire_attempts() { for db in "$DB" "${DB}_old"; do sql "UPDATE $db.license_purchases SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1'; UPDATE $db.license_restore_codes SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1';" 2>/dev/null; sql "UPDATE $db.license_trials SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1';" 2>/dev/null; done; }
+section() { retire_attempts; echo "=== $1 ==="; }
+post() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -d "$2"; }
 fake() { curl -s -X POST "$FP/_test/$1" -H "Content-Type: application/json" -d "$2" >/dev/null; }
 hmac() { "$PHP" -r 'echo hash_hmac("sha512", $argv[1], $argv[2]);' "$1" "$2"; }
 mail_last() { curl -s -G "$FP/_test/mail" --data-urlencode "to=$1"; }
@@ -79,7 +82,7 @@ check_not "plans: never mentions a trial" "$r" "trial"
 r=$(curl -s "$OFF?action=plans")
 check "plans: with no Paystack key, payments are reported as not available" "$(jget "$r" purchasing_enabled)" "false"
 check "plans: ... but the plans are still listed" "$r" '"amount_kes":3000'
-r=$(curl -s -X POST "$OFF?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-off","plan_id":"m3","email":"a@b.co"}')
+r=$(curl -s -X POST "$OFF?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-off","plan_id":"m3","email":"a@b.co"}')
 check "start with no Paystack key -> 503 with a clear message" "$r" "not available yet"
 
 section "maintenance switch (moving the database)"
@@ -87,7 +90,7 @@ FLAG="$LIC/config/maintenance.flag"
 echo test > "$FLAG"
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=plans")
 check "while config/maintenance.flag exists every request answers 503" "$code" "503"
-r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-maint","plan_id":"m3","email":"m@m.co"}')
+r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-maint","plan_id":"m3","email":"m@m.co"}')
 check "a write during maintenance is refused with a clear message" "$r" "being upgraded"
 n=$("$MYSQL" -uroot -N -e "SELECT COUNT(*) FROM $DB.license_purchases WHERE device_id='dev-maint'")
 check "nothing was recorded during maintenance" "$n" "0"
@@ -284,12 +287,14 @@ section "the per-address limit"
 for i in $(seq 1 12); do post checkout_start "{\"device_id\":\"dev-ip-$i-$TS\",\"plan_id\":\"m3\",\"email\":\"ip$i@i.co\"}" >/dev/null; done
 r=$(post checkout_start "{\"device_id\":\"dev-ip-13-$TS\",\"plan_id\":\"m3\",\"email\":\"ip13@i.co\"}")
 check "the 13th checkout in an hour from one address (different devices) is refused" "$r" "from this connection"
-TEST_IP=10.1.0.250
+r=$(curl -s -X POST "$LI?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.77" -H "X-Forwarded-For: 203.0.113.78" -d "{\"device_id\":\"dev-ip-forged-$TS\",\"plan_id\":\"m3\",\"email\":\"ipf@i.co\"}")
+check "...and a made-up CF-Connecting-IP / X-Forwarded-For header does not get round it" "$r" "from this connection"
+retire_attempts
 r=$(post checkout_start "{\"device_id\":\"dev-ip-14-$TS\",\"plan_id\":\"m3\",\"email\":\"ip14@i.co\"}")
-check "...while another address is unaffected" "$(jget "$r" success)" "true"
+check "...while attempts from another address do not count against this one" "$(jget "$r" success)" "true"
 
 section "Paystack is not hammered by polling"
-r=$(curl -s -X POST "$SLOW?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d '{"device_id":"dev-slow","plan_id":"m3","email":"s@s.co"}'); REFS=$(jget "$r" reference)
+r=$(curl -s -X POST "$SLOW?action=checkout_start" -H "Content-Type: application/json" -d '{"device_id":"dev-slow","plan_id":"m3","email":"s@s.co"}'); REFS=$(jget "$r" reference)
 before=$(curl -s "$FP/_test/verify_calls" | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); echo $d["verify_calls"];')
 for i in 1 2 3 4 5; do curl -s -X POST "$SLOW?action=checkout_status" -H "Content-Type: application/json" -d "{\"reference\":\"$REFS\",\"device_id\":\"dev-slow\"}" >/dev/null; done
 after=$(curl -s "$FP/_test/verify_calls" | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); echo $d["verify_calls"];')
@@ -302,7 +307,7 @@ r=$(curl -s "$LI?action=list_purchases" -H "X-Admin-Secret: $SECRET")
 check "list_purchases: shows purchases with amounts in shillings" "$r" '"amount_kes":3000'
 check_not "list_purchases: no raw cents field" "$r" "amount_minor"
 page=$(curl -s "$LI?action=payment_done&reference=x")
-check "payment_done: a human page" "$page" "Back to NexaPOS"
+check "payment_done: a human page" "$page" "Returning to NexaPOS"
 check_not "payment_done: does not claim the payment succeeded" "$page" "Payment successful"
 
 # ======================================================================================
@@ -379,7 +384,7 @@ NOTEST="http://127.0.0.1:$NOTEST_PORT/index.php"
 r=$(curl -s "$NOTEST?action=plans")
 check_not "off: the test plan is no longer listed" "$r" '"id":"test"'
 check "off: the real plans still are" "$r" '"amount_kes":3000'
-r=$(curl -s -X POST "$NOTEST?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "{\"device_id\":\"dev-off-$TS\",\"plan_id\":\"test\",\"email\":\"o@o.co\"}")
+r=$(curl -s -X POST "$NOTEST?action=checkout_start" -H "Content-Type: application/json" -d "{\"device_id\":\"dev-off-$TS\",\"plan_id\":\"test\",\"email\":\"o@o.co\"}")
 check "off: it cannot be started any more" "$r" "Choose one of the listed plans"
 # someone who paid for it just before it was switched off still gets their day
 DEVP="dev-paid-before-off-$TS"
@@ -410,7 +415,7 @@ check "migration: a purchase made before the column existed is still issued" "$(
 check "migration: the table now has the days column" "$(sql "SHOW COLUMNS FROM $OLDDB.license_purchases LIKE 'days';" | wc -l | tr -d ' ')" "1"
 d=$(sql "SELECT TIMESTAMPDIFF(DAY, UTC_TIMESTAMP(), valid_until) FROM $OLDDB.license_keys WHERE device_id='dev-old-$TS';")
 if [ "$d" -ge 89 ] && [ "$d" -le 92 ]; then check "migration: ...for its 3 months ($d days), the extra days defaulting to 0" ok ok; else check "migration: 3 months" "$d days" "89-92"; fi
-r=$(curl -s -X POST "$OLD?action=checkout_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "{\"device_id\":\"dev-old-2-$TS\",\"plan_id\":\"test\",\"email\":\"n@n.co\"}")
+r=$(curl -s -X POST "$OLD?action=checkout_start" -H "Content-Type: application/json" -d "{\"device_id\":\"dev-old-2-$TS\",\"plan_id\":\"test\",\"email\":\"n@n.co\"}")
 check "migration: and the upgraded table can start a test purchase" "$(jget "$r" success)" "true"
 
 # ======================================================================================
@@ -418,7 +423,7 @@ check "migration: and the upgraded table can start a test purchase" "$(jget "$r"
 # and lifetime plans. Everything a purchase needs is stored WITH the purchase, so changing a
 # plan can never change what somebody who is already paying gets.
 # ======================================================================================
-adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$2"; }
 
 section "the shipped starting plans (a fresh database, nothing configured)"
 r=$(curl -s "$OLD?action=plans&v=2")
@@ -569,7 +574,7 @@ check "...though no receipt could be sent" "$(mail_count mailout@example.com)" "
 # Getting a license onto a new device (Recovery.php): the customer's emailed-code route
 # and the vendor's find/transfer tools. The fake Brevo in fake_paystack.php catches mail.
 # ======================================================================================
-adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -H "CF-Connecting-IP: $TEST_IP" -d "$2"; }
+adm() { curl -s -X POST "$LI?action=$1" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$2"; }
 mail_last() { curl -s -G "$FP/_test/mail" --data-urlencode "to=$1"; }
 mail_count() { jget "$(curl -s -G "$FP/_test/mail_count" --data-urlencode "to=$1")" count; }
 mail_code() { jget "$(mail_last "$1")" text | grep -o 'code is: [0-9]*' | grep -o '[0-9]*'; }   # the 6 digits in the last mail to $1
@@ -694,6 +699,8 @@ section "restore: rate limit per address"
 for i in $(seq 1 10); do post restore_start "{\"device_id\":\"dev-rli-$i-$TS\",\"email\":\"rli$i@r.co\"}" >/dev/null; done
 r=$(post restore_start "{\"device_id\":\"dev-rli-11-$TS\",\"email\":\"rli11@r.co\"}")
 check "the 11th code request in an hour from one address is refused" "$r" "Too many attempts"
+r=$(curl -s -X POST "$LI?action=restore_start" -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.79" -d "{\"device_id\":\"dev-rli-forged-$TS\",\"email\":\"rlif@r.co\"}")
+check "...and a made-up CF-Connecting-IP header does not get round it" "$r" "Too many attempts"
 
 section "vendor: find a customer"
 r=$(curl -s -X POST "$LI?action=find_license" -H "Content-Type: application/json" -d '{"query":"buyer@example.com"}')
@@ -756,6 +763,158 @@ check "a revoked license is not moved" "$r" "revoked"
 issued=$(adm issue '{"license_duration_days":30}'); FRESH=$(jget "$issued" code)
 r=$(adm transfer_license "{\"code\":\"$FRESH\",\"new_device_id\":\"dev-y-$TS\"}")
 check "a key nobody has used yet is not 'moved' - the customer just enters it" "$r" "has not been used on any device yet"
+
+section "license_status: what the sync server is told about its shops' devices"
+ls_ins() { sql "INSERT INTO $DB.license_keys (code, expires_at, activated_at, device_id, valid_until, revoked) VALUES ('$1', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$2', $3, $4);"; }
+ls_ins "LS-NEVER-$TS"   "ls-never-$TS"   "NULL" 0
+ls_ins "LS-FUT-$TS"     "ls-future-$TS"  "'2037-01-02 03:04:05'" 0
+ls_ins "LS-PAST-$TS"    "ls-past-$TS"    "'2020-05-06 07:08:09'" 0
+ls_ins "LS-REV-$TS"     "ls-revoked-$TS" "NULL" 1
+ls_ins "LS-MIX1-$TS"    "ls-mixed-$TS"   "'2020-01-01 00:00:00'" 0
+ls_ins "LS-MIX2-$TS"    "ls-mixed-$TS"   "'2036-01-01 00:00:00'" 0
+ls_ins "LS-MIX3-$TS"    "ls-mixed-$TS"   "'2037-06-01 00:00:00'" 0
+ls_ins "LS-MIX4-$TS"    "ls-mixed-$TS"   "NULL" 1
+ls_ins "LS-EXP1-$TS"    "ls-expired2-$TS" "'2020-01-01 00:00:00'" 0
+ls_ins "LS-EXP2-$TS"    "ls-expired2-$TS" "'2021-03-03 00:00:00'" 0
+sql "INSERT INTO $DB.license_keys (code, expires_at, device_id) VALUES ('LS-UNACT-$TS', UTC_TIMESTAMP(), 'ls-unactivated-$TS');"
+ASK="{\"device_ids\":[\"ls-never-$TS\",\"ls-future-$TS\",\"ls-past-$TS\",\"ls-revoked-$TS\",\"ls-mixed-$TS\",\"ls-expired2-$TS\",\"ls-unactivated-$TS\",\"ls-unknown-$TS\",\"ls-never-$TS\",\"\",42]}"
+r=$(curl -s -X POST "$LI?action=license_status" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: needs the admin secret" "$r" "Invalid or missing admin secret"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: answers" "$(jget "$r" success)" "true"
+check "a license with no end date: active, never expires" "$(jget "$r" devices.ls-never-$TS.state)/$(jget "$r" devices.ls-never-$TS.never_expires)" "active/true"
+check "a license ending in the future: active until then" "$(jget "$r" devices.ls-future-$TS.state) $(jget "$r" devices.ls-future-$TS.valid_until)" "active 2037-01-02 03:04:05"
+check "a license that ended: expired, with its end date" "$(jget "$r" devices.ls-past-$TS.state) $(jget "$r" devices.ls-past-$TS.valid_until)" "expired 2020-05-06 07:08:09"
+check "a revoked license: revoked, no date" "$(jget "$r" devices.ls-revoked-$TS.state)/$(jget "$r" devices.ls-revoked-$TS.valid_until)/" "revoked//"
+check "several licenses on one device: the best one counts, with its LATEST end (a revoked lifetime does not)" "$(jget "$r" devices.ls-mixed-$TS.state) $(jget "$r" devices.ls-mixed-$TS.valid_until) $(jget "$r" devices.ls-mixed-$TS.never_expires) $(jget "$r" devices.ls-mixed-$TS.licenses)" "active 2037-06-01 00:00:00 false 4"
+check "two ended licenses: expired at the later end" "$(jget "$r" devices.ls-expired2-$TS.valid_until)" "2021-03-03 00:00:00"
+check "a code never activated does not count" "$(jget "$r" devices.ls-unactivated-$TS.state)" "none"
+check "a device the license server has never seen: none" "$(jget "$r" devices.ls-unknown-$TS.state)/$(jget "$r" devices.ls-unknown-$TS.licenses)" "none/0"
+check "each device once; blanks and non-text ignored" "$("$PHP" -r '$d=json_decode($argv[1],true)["devices"]; echo count($d);' "$r")" "8"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":$("$PHP" -r 'echo json_encode(array_map(fn($i)=>"d$i", range(1,501)));')}")
+check "more than 500 at once is refused" "$r" "at most 500"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"device_ids":"nope"}')
+check "a non-list is refused" "$r" "must be a list"
+
+section "free trial: a new device gets 3 hours, once"
+MKA=$("$PHP" -r 'echo hash("sha256", "machine-a-'$TS'");')
+MKB=$("$PHP" -r 'echo hash("sha256", "machine-b-'$TS'");')
+T1="trial-dev-1-$TS"
+r=$(post start_trial "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
+check "trial: starts" "$(jget "$r" success)/$(jget "$r" trial)/$(jget "$r" trial_hours)/$(jget "$r" resumed)" "true/true/3/false"
+TT1=$(jget "$r" activation_token)
+check "trial: an activation token, like activate" "${#TT1}" "64"
+check "trial: ends 3 hours from now (server clock)" "$(sql "SELECT TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), valid_until) BETWEEN 178 AND 180 FROM $DB.license_keys WHERE device_id='$T1';")" "1"
+check "trial: valid_until is what the key says" "$(jget "$r" valid_until)" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE device_id='$T1';")"
+check "DB: one TRIAL- key, bound, activated, not 'never expires'" "$(sql "SELECT CONCAT(COUNT(*),'|',MIN(code LIKE 'TRIAL-%'),'|',MIN(activated_at IS NOT NULL),'|',MIN(valid_days),'|',MIN(valid_until IS NOT NULL)) FROM $DB.license_keys WHERE device_id='$T1';")" "1|1|1|0|1"
+check "DB: the trial is recorded with the machine key, platform and address" "$(sql "SELECT CONCAT(machine_hash,'|',platform,'|',ip_address) FROM $DB.license_trials WHERE device_id='$T1';")" "$MKA|android|127.0.0.1"
+v=$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1")
+check "verify: the trial token is valid and says trial" "$(jget "$v" valid)/$(jget "$v" trial)" "true/true"
+r=$(post start_trial "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
+check "asking again while it runs: the SAME trial (a lost answer does not lock the till out)" "$(jget "$r" success)/$(jget "$r" resumed)/$(jget "$r" valid_until)" "true/true/$(sql "SELECT valid_until FROM $DB.license_keys WHERE device_id='$T1';")"
+TT1B=$(jget "$r" activation_token)
+check "...with a fresh token" "$( [ "$TT1B" != "$TT1" ] && [ ${#TT1B} -eq 64 ] && echo fresh)" "fresh"
+check "...the old token no longer works" "$(jget "$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1")" valid)" "false"
+check "...the new one does" "$(jget "$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1B")" valid)" "true"
+check "DB: still one trial key and one trial row for the device" "$(sql "SELECT (SELECT COUNT(*) FROM $DB.license_keys WHERE device_id='$T1'),(SELECT COUNT(*) FROM $DB.license_trials WHERE device_id='$T1');" | tr '\t' '|')" "1|1"
+sql "UPDATE $DB.license_keys SET valid_until = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE) WHERE device_id='$T1'; UPDATE $DB.license_trials SET ends_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE) WHERE device_id='$T1';"
+v=$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1B")
+check "after 3 hours: verify says it is over (the app locks, as for any license)" "$(jget "$v" valid)/$(jget "$v" trial)" "false/true"
+r=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$LI?action=start_trial" -H "Content-Type: application/json" -d "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
+check "after it ended: a second trial on the device is refused (409)" "$r" "409"
+r=$(post start_trial "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
+check "...in words, with the reason" "$(jget "$r" reason)|$(jget "$r" message)" "trial_used|This device has already used its free trial"
+check "DB: nothing new was made" "$(sql "SELECT COUNT(*) FROM $DB.license_keys WHERE device_id='$T1';")" "1"
+
+section "free trial: refused where it must be"
+LICD="trial-licensed-dev-$TS"
+sql "INSERT INTO $DB.license_keys (code, expires_at, activated_at, device_id, valid_until) VALUES ('TRLIC-$TS', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$LICD', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY));"
+r=$(post start_trial "{\"device_id\":\"trial-dev-reinstalled-$TS\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
+check "the same phone under a new device ID (reinstalled) is refused" "$(jget "$r" reason)|$(jget "$r" message)" "trial_used|This phone or computer has already used its free trial"
+check "...and nothing was made for it" "$(sql "SELECT COUNT(*) FROM $DB.license_keys WHERE device_id='trial-dev-reinstalled-$TS';")" "0"
+r=$(post start_trial "{\"device_id\":\"$LICD\",\"machine_key\":\"$MKB\",\"platform\":\"windows\"}")
+check "a device that has held a license is refused (a trial must never replace one)" "$(jget "$r" reason)|$(jget "$r" message)" "licensed|This device has had a NexaPOS license before"
+check "...and its licenses are untouched" "$(sql "SELECT COUNT(*) FROM $DB.license_keys WHERE device_id='$LICD' AND code LIKE 'TRIAL-%';")" "0"
+r=$(curl -s -w " %{http_code}" -X POST "$LI?action=start_trial" -H "Content-Type: application/json" -d '{"device_id":"../etc","platform":"web"}')
+check "a device ID that is not one is refused (422)" "$r" '"reason":"invalid"'
+check "...422" "${r##* }" "422"
+r=$(post start_trial "{\"device_id\":\"trial-dev-badkey-$TS\",\"machine_key\":\"not-a-hash\",\"platform\":\"android\"}")
+check "a machine key that is not a hash is refused" "$(jget "$r" reason)" "invalid"
+r=$(post start_trial '{"platform":"web"}')
+check "no device ID is refused" "$(jget "$r" reason)" "invalid"
+check "DB: no trial rows for the refused ones" "$(sql "SELECT COUNT(*) FROM $DB.license_trials WHERE device_id IN ('trial-dev-reinstalled-$TS','$LICD','trial-dev-badkey-$TS','../etc');")" "0"
+check "an unknown platform is stored as blank, not as given" "$(jget "$(post start_trial "{\"device_id\":\"trial-dev-odd-$TS\",\"platform\":\"<b>x</b>\"}")" success)|$(sql "SELECT platform FROM $DB.license_trials WHERE device_id='trial-dev-odd-$TS';")" "true|"
+
+section "free trial: a few per internet address per day (the web has no machine key)"
+for i in 1 2 3; do
+  r=$(post start_trial "{\"device_id\":\"trial-web-$i-$TS\",\"platform\":\"web\"}")
+  check "web trial $i of 3 from one address: starts" "$(jget "$r" success)" "true"
+done
+r=$(curl -s -w " %{http_code}" -X POST "$LI?action=start_trial" -H "Content-Type: application/json" -d "{\"device_id\":\"trial-web-4-$TS\",\"platform\":\"web\"}")
+check "the 4th from the same address in a day is refused (429)" "$r" '"reason":"too_many"'
+check "...429" "${r##* }" "429"
+check "...in words" "$r" "Too many free trials"
+r=$(post start_trial "{\"device_id\":\"trial-web-1-$TS\",\"platform\":\"web\"}")
+check "a device whose trial is running still gets it back over the limit (it is not a new trial)" "$(jget "$r" success)/$(jget "$r" resumed)" "true/true"
+# Many shops share one mobile-network address: a phone or PC (which has a hardware ID) is not held back by the web's limit.
+for i in $(seq 1 20); do
+  r=$(post start_trial "{\"device_id\":\"trial-keyed-$i-$TS\",\"machine_key\":\"$(printf '%016x%048x' "$TS" "$i")\",\"platform\":\"android\"}")
+  if [ "$i" = 1 ]; then check "a phone from the same address still starts its trial after the web's 3" "$(jget "$r" success)" "true"; fi
+done
+check "...and so do 19 more phones or PCs that day (shared mobile addresses)" "$(sql "SELECT COUNT(*) FROM $DB.license_trials WHERE ip_address='127.0.0.1' AND machine_hash IS NOT NULL;")" "20"
+r=$(curl -s -w " %{http_code}" -X POST "$LI?action=start_trial" -H "Content-Type: application/json" -d "{\"device_id\":\"trial-keyed-21-$TS\",\"machine_key\":\"$(printf '%016x%048x' "$TS" 21)\",\"platform\":\"android\"}")
+check "the 21st phone or PC from one address in a day is refused (only a script gets there)" "$r" '"reason":"too_many"'
+check "...429" "${r##* }" "429"
+r=$(curl -s -w " %{http_code}" -X POST "$LI?action=start_trial" -H "Content-Type: application/json" -d "{\"device_id\":\"trial-web-6-$TS\",\"platform\":\"web\"}")
+check "the web's limit is still its own (4th web trial still refused)" "${r##* }" "429"
+sql "UPDATE $DB.license_trials SET started_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 25 HOUR) WHERE ip_address='127.0.0.1';"
+r=$(post start_trial "{\"device_id\":\"trial-web-5-$TS\",\"platform\":\"web\"}")
+check "a day later the address may start trials again" "$(jget "$r" success)" "true"
+
+section "free trial: what the sync server and the vendor see"
+T2="trial-dev-2-$TS"
+r=$(post start_trial "{\"device_id\":\"$T2\",\"machine_key\":\"$MKB\",\"platform\":\"windows\"}")
+check "another device, another machine: its own trial" "$(jget "$r" success)" "true"
+T2UNTIL=$(jget "$r" valid_until)
+ASK="{\"device_ids\":[\"$T1\",\"$T2\",\"$LICD\"]}"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: a running trial is 'trial', until its end" "$(jget "$r" devices.$T2.state) $(jget "$r" devices.$T2.valid_until) $(jget "$r" devices.$T2.never_expires) $(jget "$r" devices.$T2.licenses)" "trial $T2UNTIL false 1"
+check "license_status: an ended trial is no license at all (not 'expired')" "$(jget "$r" devices.$T1.state)/$(jget "$r" devices.$T1.licenses)" "none/0"
+check "license_status: a paying device is unchanged" "$(jget "$r" devices.$LICD.state)" "active"
+sql "INSERT INTO $DB.license_keys (code, expires_at, activated_at, device_id, valid_until) VALUES ('TRPAID-$TS', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$T2', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY));"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$ASK")
+check "license_status: a real license beside a running trial counts (active, its own end)" "$(jget "$r" devices.$T2.state) $(jget "$r" devices.$T2.licenses)" "active 2"
+sql "DELETE FROM $DB.license_keys WHERE code='TRPAID-$TS';"
+sql "UPDATE $DB.license_keys SET revoked = 1 WHERE device_id='trial-web-2-$TS';"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":[\"trial-web-2-$TS\"]}")
+check "license_status: a revoked trial is no license at all" "$(jget "$r" devices.trial-web-2-$TS.state)" "none"
+l=$(curl -s "$LI?action=list_licenses" -H "X-Admin-Secret: $SECRET")
+T2CODE=$(sql "SELECT code FROM $DB.license_keys WHERE device_id='$T2';")
+check "list_licenses: a trial key says so" "$("$PHP" -r '$l=json_decode($argv[1],true)["licenses"]; foreach($l as $k){ if($k["code"]===$argv[2]){ echo $k["status"],"|",json_encode($k["trial"]),"|",array_key_exists("id",$k)?"id":"noid"; } }' "$l" "$T2CODE")" "trial|true|noid"
+check "list_licenses: a bought key does not" "$("$PHP" -r '$l=json_decode($argv[1],true)["licenses"]; foreach($l as $k){ if($k["code"]===$argv[2]){ echo $k["status"],"|",json_encode($k["trial"]); } }' "$l" "$CODE2")" "|false"
+
+section "free trial: buying during the trial"
+r=$(post checkout_start "{\"device_id\":\"$T2\",\"plan_id\":\"m3\",\"email\":\"trial-buyer@example.com\"}"); TREF=$(jget "$r" reference)
+check "a trial device can start a purchase" "$(jget "$r" success)" "true"
+fake set "{\"reference\":\"$TREF\",\"status\":\"success\"}"
+r=$(post checkout_status "{\"reference\":\"$TREF\",\"device_id\":\"$T2\"}")
+TCODE=$(jget "$r" code)
+check "paid: a real license is issued" "$(jget "$r" status)/${#TCODE}" "issued/10"
+check "paid: it starts when the trial ends (the trial hours are not lost)" "$(sql "SELECT valid_until = DATE_ADD('$T2UNTIL', INTERVAL 3 MONTH) FROM $DB.license_keys WHERE code='$TCODE';")" "1"
+act=$(post activate "{\"code\":\"$TCODE\",\"device_id\":\"$T2\"}")
+TT2=$(jget "$act" activation_token)
+check "the app activates it as usual" "$(jget "$act" success)" "true"
+v=$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT2")
+check "verify: the bought license is not a trial" "$(jget "$v" valid)/$(jget "$v" trial)" "true/false"
+r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":[\"$T2\"]}")
+check "license_status: now active" "$(jget "$r" devices.$T2.state)" "active"
+T2NEW="trial-dev-2-moved-$TS"
+r=$(adm transfer_license "{\"from_device_id\":\"$T2\",\"new_device_id\":\"$T2NEW\"}")
+check "moving the device's licenses moves the bought one" "$r" "$TCODE"
+check_not "...but never the free trial" "$r" "TRIAL-"
+check "DB: the trial key stayed on the device that had it" "$(sql "SELECT device_id FROM $DB.license_keys WHERE code='$T2CODE';")" "$T2"
+r=$(post start_trial "{\"device_id\":\"$T2NEW\",\"platform\":\"windows\"}")
+check "the device the license moved to cannot start a trial (it holds a license)" "$(jget "$r" reason)" "licensed"
 
 section "nothing else broke"
 issue=$(curl -s -X POST "$LI?action=issue" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"license_duration_days":30}')

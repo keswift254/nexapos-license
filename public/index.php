@@ -21,6 +21,8 @@ use License\Services\Paystack;
 use License\Services\Plans;
 use License\Services\Purchases;
 use License\Services\Recovery;
+use License\Services\TrialRefused;
+use License\Services\Trials;
 
 function jsonResponse(array $payload, int $status = 200): void
 {
@@ -346,17 +348,90 @@ if ($action === 'list_leads' && $method === 'GET') {
  * at all (see the extend action's own check), so it can never produce
  * a false "extended" this way either.
  */
+/**
+ * Server to server: the sync server (nexapos_platform) asks what licenses the devices of its shops hold, instead of
+ * believing what a shop's own device says (security review 2026-11-26, finding 6). Behind the admin secret.
+ * POST {"device_ids": [up to 500 ids]} -> {"devices": {id: {state, valid_until, never_expires, licenses}}}, one entry
+ * for every id asked about. state is the BEST over all of the device's activated licenses (a renewal or a purchase
+ * adds a row, see Purchases): active (not revoked, no end date or one still ahead) > expired (not revoked, ended) >
+ * revoked > none (no activated license at all). valid_until is in UTC ('Y-m-d H:i:s'): the latest end date of the
+ * state's rows, null for none/revoked and for an active license that never expires.
+ */
+if ($action === 'license_status' && $method === 'POST') {
+    requireAdmin($licenseConfig);
+    $asked = requestBody()['device_ids'] ?? null;
+    if (!is_array($asked) || count($asked) > 500) {
+        jsonResponse(['success' => false, 'message' => 'device_ids must be a list of at most 500 device ids.'], 422);
+    }
+    $ids = [];
+    foreach ($asked as $id) {
+        if (is_string($id) && ($id = trim($id)) !== '' && strlen($id) <= 64) {
+            $ids[$id] = true;
+        }
+    }
+    $ids = array_keys($ids);
+    $devices = [];
+    foreach ($ids as $id) {
+        $devices[$id] = ['state' => 'none', 'valid_until' => null, 'never_expires' => false, 'licenses' => 0];
+    }
+    if ($ids !== []) {
+        $stmt = $pdo->prepare('SELECT id, device_id, revoked, valid_until,
+                (valid_until IS NULL OR valid_until > UTC_TIMESTAMP()) AS current_license
+            FROM license_keys
+            WHERE activated_at IS NOT NULL AND device_id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')');
+        $stmt->execute($ids);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $trialKeys = Trials::trialKeyIds($pdo, array_column($rows, 'id'));
+        // A free trial that is running is 'trial' (below a real license, above an ended one); one that has ended - or
+        // was revoked - is no license at all, so it does not show as "expired" next to shops that once paid.
+        $rank = ['none' => 0, 'revoked' => 1, 'expired' => 2, 'trial' => 3, 'active' => 4];
+        foreach ($rows as $row) {
+            $id = (string) $row['device_id'];
+            if (!isset($devices[$id])) {
+                continue;
+            }
+            $isTrial = isset($trialKeys[(int) $row['id']]);
+            if ($isTrial && ((int) $row['revoked'] === 1 || (int) $row['current_license'] !== 1)) {
+                continue;
+            }
+            $device = &$devices[$id];
+            $device['licenses']++;
+            $state = $isTrial ? 'trial' : ((int) $row['revoked'] === 1 ? 'revoked' : ((int) $row['current_license'] === 1 ? 'active' : 'expired'));
+            $until = $row['valid_until'] === null ? null : (string) $row['valid_until'];
+            if ($rank[$state] > $rank[$device['state']]) {
+                $device['state'] = $state;
+                $device['valid_until'] = $state === 'revoked' ? null : $until;
+                $device['never_expires'] = $state === 'active' && $until === null;
+            } elseif ($state === $device['state'] && $state !== 'revoked' && !$device['never_expires']) {
+                if ($until === null) {
+                    $device['valid_until'] = null;
+                    $device['never_expires'] = $state === 'active';
+                } elseif ($device['valid_until'] !== null && strcmp($until, $device['valid_until']) > 0) {
+                    $device['valid_until'] = $until;
+                }
+            }
+            unset($device);
+        }
+    }
+    jsonResponse(['success' => true, 'checked_at' => gmdate('Y-m-d H:i:s'), 'devices' => $devices]);
+}
+
 if ($action === 'list_licenses' && $method === 'GET') {
     requireAdmin($licenseConfig);
     $rows = $pdo->query('
-        SELECT code, device_id, issued_at, expires_at, activated_at, valid_days, valid_until, revoked, revoked_at
+        SELECT id, code, device_id, issued_at, expires_at, activated_at, valid_days, valid_until, revoked, revoked_at
         FROM license_keys
         ORDER BY id DESC
     ')->fetchAll(PDO::FETCH_ASSOC);
+    $trialKeys = Trials::trialKeyIds($pdo, array_column($rows, 'id'));
 
     foreach ($rows as &$row) {
+        $row['trial'] = isset($trialKeys[(int) $row['id']]);
+        unset($row['id']);
         if ((int) $row['revoked'] === 1) {
             $row['status'] = 'revoked';
+        } elseif ($row['trial']) {
+            $row['status'] = 'trial';
         } elseif ($row['activated_at'] === null) {
             $row['status'] = 'unused';
         } elseif ($row['valid_days'] === null) {
@@ -523,7 +598,7 @@ if ($action === 'verify' && $method === 'POST') {
         jsonResponse(['success' => false, 'valid' => false, 'message' => 'Missing activation token.'], 401);
     }
 
-    $stmt = $pdo->prepare('SELECT revoked, valid_until, device_id FROM license_keys WHERE activation_token_hash = ?');
+    $stmt = $pdo->prepare('SELECT id, revoked, valid_until, device_id FROM license_keys WHERE activation_token_hash = ?');
     $stmt->execute([hash('sha256', $token)]);
     $row = $stmt->fetch();
     if (!$row) {
@@ -533,8 +608,30 @@ if ($action === 'verify' && $method === 'POST') {
     // Same ' UTC' timezone gotcha as activate()'s expiry check above.
     $expired = $row['valid_until'] !== null && strtotime((string) $row['valid_until'] . ' UTC') < time();
     $valid = (int) $row['revoked'] === 0 && !$expired;
-    jsonResponse(['success' => true, 'valid' => $valid, 'valid_until' => $row['valid_until'],
+    // trial: the app shows the trial's banner and keeps to its limits while this is true (see Trials).
+    $trial = isset(Trials::trialKeyIds($pdo, [(int) $row['id']])[(int) $row['id']]);
+    jsonResponse(['success' => true, 'valid' => $valid, 'valid_until' => $row['valid_until'], 'trial' => $trial,
         'authenticator_generation' => $valid ? SupportRecovery::generation($pdo, (string) $row['device_id']) : 0]);
+}
+
+/**
+ * The free trial (see Services/Trials.php): POST {device_id, machine_key?, platform?} from the activation screen. Answers
+ * like activate - an activation token and the end (valid_until, UTC) - plus trial: true, or a refusal in words with a
+ * reason (trial_used, licensed, too_many, invalid). No admin secret: anyone may try NexaPOS, once per device.
+ */
+if ($action === 'start_trial' && $method === 'POST') {
+    $body = requestBody();
+    try {
+        $trial = (new Trials($pdo))->start(
+            (string) ($body['device_id'] ?? ''),
+            (string) ($body['machine_key'] ?? ''),
+            (string) ($body['platform'] ?? ''),
+            callerIp()
+        );
+    } catch (TrialRefused $refused) {
+        jsonResponse(['success' => false, 'reason' => $refused->reason, 'message' => $refused->getMessage()], $refused->status);
+    }
+    jsonResponse(['success' => true] + $trial);
 }
 
 if (in_array($action, ['reset_authenticator', 'issue_support_access'], true) && $method === 'POST') {

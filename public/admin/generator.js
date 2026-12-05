@@ -47,6 +47,29 @@ function incrementPatch(version) {
   return parts.join('.');
 }
 
+// The owner, 2026-12-05: the release after 1.0.101 is called 2.1.2, and from then on only the last number goes up
+// (2.1.3, 2.1.4, ...). So while the published version is older than 2.1.2 the suggestion is 2.1.2 itself; once 2.1.2
+// is out, it is the usual "last number + 1" again.
+const FIRST_VERSION_OF_2_LINE = '2.1.2';
+
+// Whether dotted version a is newer than b, number by number - the same rule the app uses to decide whether an update
+// is newer ("1.0.101" is older than "2.1.2"; "1.0.9" is older than "1.0.10"). A missing or non-numeric part counts as 0.
+function isNewerVersion(a, b) {
+  const pa = String(a).split('.').map((p) => parseInt(p, 10) || 0);
+  const pb = String(b).split('.').map((p) => parseInt(p, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+// The version suggested for the next release, from the one published now.
+function suggestedNextVersion(published) {
+  return isNewerVersion(FIRST_VERSION_OF_2_LINE, published) ? FIRST_VERSION_OF_2_LINE : incrementPatch(published);
+}
+
 // Locked to auto-computed-from-the-currently-published-version on
 // purpose - a hand-typed version field is exactly what produced a
 // broken publish once already ("Version 1.0.2" typed as literal text,
@@ -159,7 +182,7 @@ async function loadSuggestedVersion() {
   try {
     const res = await fetch(serverUrl() + '?action=latest_version');
     const data = await res.json();
-    field.value = data.success && data.version ? incrementPatch(data.version) : '1.0.0';
+    field.value = data.success && data.version ? suggestedNextVersion(data.version) : '1.0.0';
     setSuggestedDownloadUrls(field.value);
     if (data.success) {
       publishedShas = {

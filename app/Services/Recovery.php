@@ -331,7 +331,8 @@ final class Recovery
     {
         $this->pdo->beginTransaction();
         try {
-            $find = $this->pdo->prepare('SELECT code FROM license_keys WHERE device_id = ? AND revoked = 0 ORDER BY id FOR UPDATE');
+            // A free trial stays with the device that had it (Trials): it is not a license to move.
+            $find = $this->pdo->prepare("SELECT code FROM license_keys WHERE device_id = ? AND revoked = 0 AND code NOT LIKE 'TRIAL-%' ORDER BY id FOR UPDATE");
             $find->execute([$fromDevice]);
             $moved = [];
             foreach ($find->fetchAll(PDO::FETCH_COLUMN) as $code) {

@@ -54,6 +54,8 @@ test('every control that had an inline handler is still wired to the same action
     dashboard: [
       'loadBtn click loadDashboard()', 'search input renderRows()', 'refreshBtn click loadDashboard()',
       'ticketDialogClose click closeTicketDialog()', 'ticketResolveBtn click resolveTicket()', 'ticketReplyBtn click sendTicketReply()',
+      'licenseCheckBtn click checkLicensesNow()', 'licenseSaveBtn click saveLicenseSettings()',
+      'licenseMode change licenseSettingsEdited = true', 'licenseGrace input licenseSettingsEdited = true',
     ],
     generator: [
       'expiryPreset change onExpiryPresetChange()', 'durationPreset change onDurationPresetChange()', 'generateBtn click generateKey()',
@@ -76,6 +78,19 @@ test('every control that had an inline handler is still wired to the same action
     const wired = [...read(`public/admin/${page}.js`).matchAll(/\bon\('([^']+)', '([a-z]+)', function \(event\) \{ (.*); \}\);/g)]
       .map(([, id, type, code]) => `${id} ${type} ${code}`);
     assert.deepEqual([...wired].sort(), [...expected[page]].sort(), `${page}.js wiring changed`);
+  }
+});
+
+test('the licence check state exists before the dashboard loads by itself (a saved admin secret)', () => {
+  const script = read('public/admin/dashboard.js');
+  const autoLoad = script.indexOf('if (restoreAdminSecret()) loadDashboard();');
+  assert.ok(autoLoad > 0, 'the start-up load moved');
+  // A let/const used before its line runs throws (temporal dead zone): every top-level one the licence check reads
+  // on its first call must be declared above the start-up load.
+  for (const name of ['licenseReport', 'licenseBusy', 'licenseSettingsEdited', 'LICENSE_STALE_MS', 'LICENSE_IN_USE_MS', 'LICENSE_GOOD_STATES', 'LICENSE_STATE_LABEL', 'LICENSE_STATE_PILL', 'LICENSE_MODE_WORDS']) {
+    const newline = String.fromCharCode(10);
+    const at = Math.max(script.indexOf(newline + 'let ' + name + ' '), script.indexOf(newline + 'const ' + name + ' '));
+    assert.ok(at >= 0 && at < autoLoad, `${name} is declared after the start-up load`);
   }
 });
 
