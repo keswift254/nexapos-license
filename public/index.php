@@ -16,6 +16,7 @@ spl_autoload_register(function (string $class): void {
 use License\Core\Database;
 use License\Core\LicenseCode;
 use License\Core\SupportRecovery;
+use License\Services\EmailCheck;
 use License\Services\Mailer;
 use License\Services\Paystack;
 use License\Services\Plans;
@@ -1153,6 +1154,21 @@ if ($action === 'delete_plan' && $method === 'POST') {
 if ($action === 'plans' && $method === 'GET') {
     // ?v=2: the app understands `days` and `test` on a plan (see Purchases::plans).
     [$payload, $status] = purchasesService($pdo, $licenseConfig)->plans(($_GET['v'] ?? '') === '2');
+    jsonResponse($payload, $status);
+}
+
+/*
+ * "Confirm your email" before paying (app 2.1.8+): checkout_email_code emails a 4-digit
+ * code to the receipt address, checkout_email_verify checks what the customer typed.
+ * Both are the customer's own, like checkout_start: no admin secret.
+ */
+if ($action === 'checkout_email_code' && $method === 'POST') {
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->send(requestBody(), callerIp());
+    jsonResponse($payload, $status);
+}
+
+if ($action === 'checkout_email_verify' && $method === 'POST') {
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->verify(requestBody());
     jsonResponse($payload, $status);
 }
 

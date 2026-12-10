@@ -105,6 +105,46 @@ class Database
         @file_put_contents($note, gmdate('c'));
     }
 
+    private static bool $emailCodeTableChecked = false;
+
+    /**
+     * The 4-digit codes emailed before a purchase, to prove the receipt address is
+     * typed right and belongs to the buyer. Only a hash of each code is kept;
+     * verified_at marks a code that was entered correctly. Same "ask once, leave a
+     * note" idea as ensurePurchaseTable.
+     */
+    public static function ensureEmailCodeTable(): void
+    {
+        if (self::$emailCodeTableChecked || !self::$connection) {
+            return;
+        }
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_email_codes_' . sha1(self::$databaseKey);
+        $noteTime = @filemtime($note);
+        if ($noteTime !== false && (time() - $noteTime) < self::CHECK_NOTE_TTL_SECONDS) {
+            self::$emailCodeTableChecked = true;
+            return;
+        }
+        self::$connection->exec(
+            'CREATE TABLE IF NOT EXISTS license_email_codes (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                email VARCHAR(190) NOT NULL,
+                device_id VARCHAR(64) NOT NULL,
+                code_hash CHAR(64) NOT NULL,
+                attempts INT NOT NULL DEFAULT 0,
+                used TINYINT(1) NOT NULL DEFAULT 0,
+                verified_at TIMESTAMP NULL,
+                ip_address VARCHAR(45) NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX (email, device_id, created_at),
+                INDEX (device_id, created_at),
+                INDEX (ip_address, created_at)
+            )'
+        );
+        self::$emailCodeTableChecked = true;
+        @file_put_contents($note, gmdate('c'));
+    }
+
     private static bool $purchaseTableChecked = false;
     private static bool $recoveryTablesChecked = false;
 

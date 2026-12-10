@@ -104,6 +104,24 @@ CREATE TABLE IF NOT EXISTS license_restore_codes (
     INDEX (ip_address, created_at)
 );
 
+-- The 4-digit codes emailed before a purchase (the Confirm your email step in the app):
+-- only a hash of the code is stored; verified_at is set once it is typed in right.
+CREATE TABLE IF NOT EXISTS license_email_codes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(190) NOT NULL,
+    device_id VARCHAR(64) NOT NULL,
+    code_hash CHAR(64) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    used TINYINT(1) NOT NULL DEFAULT 0,
+    verified_at TIMESTAMP NULL,
+    ip_address VARCHAR(45) NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX (email, device_id, created_at),
+    INDEX (device_id, created_at),
+    INDEX (ip_address, created_at)
+);
+
 -- Registrations from the marketing/download site - a lead, not a
 -- customer yet. Purchase + key issuance still happen manually (the
 -- vendor runs the key generator after payment clears, see
