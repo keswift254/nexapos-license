@@ -997,6 +997,25 @@ r=$(post checkout_start "{\"device_id\":\"$EDEV\",\"plan_id\":\"m6\",\"email\":\
 check "switch ON: a confirmation older than a day must be done again" "$(jget "$r" email_code_required)" "true"
 rm -f "$REQFLAG"
 
+section "signed releases: set_latest_version stores the signature, latest_version serves it"
+SIG='OS+ifipPSr5nQzJYDfvd5KlR79MYveX+//57K8Rhf1rsNtk3O7e3vtdQ8l14r/vEjn6KbWhvFN/XkGkqIyPoCQ=='
+H64=ab220a797bdad6b1b37c7cfcdf5129ac93a42a4c13cd9b28f57d69bf57b37d5a
+pub() { curl -s -X POST "$LI?action=set_latest_version" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$1"; }
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"$SIG\"}")
+check "publish with a signature" "$r" '"success":true'
+r=$(curl -s "$LI?action=latest_version")
+check "latest_version serves the signature unchanged" "$(jget "$r" release_signature)" "$SIG"
+check "...with the release" "$(jget "$r" version)" "2.1.8"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"abc\"}")
+check "a signature that is not 64 bytes is refused" "$r" "64-byte signature"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\\nandroid_url=y\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"$SIG\"}")
+check "a line break inside a signed value is refused" "$r" "line breaks"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\"}")
+check "publishing without a signature still works (the app decides)" "$r" '"success":true'
+check "...and clears the old signature" "$(jget "$(curl -s "$LI?action=latest_version")" release_signature)" ""
+r=$(curl -s -X POST "$LI?action=set_latest_version" -H "Content-Type: application/json" -d '{"version":"9.9.9"}')
+check "publishing still needs the admin secret" "$r" "admin secret"
+
 section "nothing else broke"
 issue=$(curl -s -X POST "$LI?action=issue" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"license_duration_days":30}')
 check "the vendor's manual issue still works" "$issue" '"success":true'
