@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS app_version (
     windows_legacy_installer_patch_sha256 CHAR(64) NULL,
     patch_applier_url VARCHAR(500) NULL,
     patch_applier_sha256 CHAR(64) NULL,
+    release_signature VARCHAR(100) NULL,
     release_notes TEXT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );

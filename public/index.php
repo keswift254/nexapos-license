@@ -941,7 +941,12 @@ if ($action === 'set_expiry' && $method === 'POST') {
  */
 if ($action === 'latest_version' && $method === 'GET') {
     try {
-        $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes, updated_at FROM app_version WHERE id = 1');
+        try {
+            $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_signature, release_notes, updated_at FROM app_version WHERE id = 1');
+        } catch (\PDOException $e) {
+            if (($e->errorInfo[1] ?? null) !== 1054) throw $e;
+            $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes, updated_at FROM app_version WHERE id = 1');
+        }
     } catch (\PDOException $e) {
         // Keep existing installs checking for updates while the one-time
         // column migrations are being applied to the live database.
@@ -963,6 +968,7 @@ if ($action === 'latest_version' && $method === 'GET') {
         jsonResponse(['success' => false, 'message' => 'No version has been published yet.'], 404);
     }
     $row['windows_installer_url'] = $row['windows_installer_url'] ?? null;
+    $row['release_signature'] = $row['release_signature'] ?? null;
     $row['windows_installer_sha256'] = $row['windows_installer_sha256'] ?? null;
     $row['windows_legacy_installer_url'] = $row['windows_legacy_installer_url'] ?? null;
     $row['windows_legacy_installer_sha256'] = $row['windows_legacy_installer_sha256'] ?? null;
@@ -1041,6 +1047,24 @@ if ($action === 'set_latest_version' && $method === 'POST') {
         'windows_legacy_installer_patch' => ['windows_legacy_installer_patch_url', 'windows_legacy_installer_patch_sha256'],
         'patch_applier' => ['patch_applier_url', 'patch_applier_sha256'],
     ];
+    // The release details signed on the vendor's own PC (release-tools/update-signing):
+    // base64 of a 64-byte Ed25519 signature. Stored as given; the APP checks it against
+    // the public keys built into it, so this server never needs (or holds) the key.
+    $releaseSignature = trim((string) ($body['release_signature'] ?? ''));
+    if ($releaseSignature !== '') {
+        $raw = base64_decode($releaseSignature, true);
+        if ($raw === false || strlen($raw) !== 64) {
+            jsonResponse(['success' => false, 'message' => 'release_signature must be the base64 of a 64-byte signature, or left blank.'], 422);
+        }
+    }
+    // A line break inside any signed value would make two different releases read the
+    // same once joined into the signed text.
+    foreach (['version', 'windows_installer_url', 'android_url', 'windows_legacy_installer_url', 'patch_from_version',
+        'android_patch_url', 'windows_installer_patch_url', 'windows_legacy_installer_patch_url', 'patch_applier_url'] as $field) {
+        if (preg_match('/[\x00-\x1F\x7F]/', (string) ($body[$field] ?? '')) === 1) {
+            jsonResponse(['success' => false, 'message' => "$field must not contain line breaks or control characters."], 422);
+        }
+    }
     $patchValues = [];
     foreach ($patchPairs as $label => [$urlField, $shaField]) {
         $url = trim((string) ($body[$urlField] ?? ''));
@@ -1056,8 +1080,8 @@ if ($action === 'set_latest_version' && $method === 'POST') {
     }
     try {
         $upsert = $pdo->prepare('
-            INSERT INTO app_version (id, version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes)
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO app_version (id, version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_signature, release_notes)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE version = VALUES(version), windows_url = VALUES(windows_url),
                 windows_installer_url = VALUES(windows_installer_url), android_url = VALUES(android_url),
                 windows_sha256 = VALUES(windows_sha256), windows_installer_sha256 = VALUES(windows_installer_sha256),
@@ -1071,6 +1095,7 @@ if ($action === 'set_latest_version' && $method === 'POST') {
                 windows_legacy_installer_patch_url = VALUES(windows_legacy_installer_patch_url),
                 windows_legacy_installer_patch_sha256 = VALUES(windows_legacy_installer_patch_sha256),
                 patch_applier_url = VALUES(patch_applier_url), patch_applier_sha256 = VALUES(patch_applier_sha256),
+                release_signature = VALUES(release_signature),
                 release_notes = VALUES(release_notes)
         ');
         $upsert->execute([
@@ -1092,6 +1117,7 @@ if ($action === 'set_latest_version' && $method === 'POST') {
             $patchValues['windows_legacy_installer_patch_sha256'],
             $patchValues['patch_applier_url'],
             $patchValues['patch_applier_sha256'],
+            $releaseSignature !== '' ? $releaseSignature : null,
             $releaseNotes !== '' ? $releaseNotes : null,
         ]);
     } catch (\PDOException $e) {

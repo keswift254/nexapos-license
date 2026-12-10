@@ -53,7 +53,7 @@ class Database
         // another data centre each time. Once this process has seen the columns exist it leaves
         // a small note in the temp directory and later requests skip the question; the note
         // expires after a few hours so a restored old backup still gets re-checked.
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_app_version_columns_' . sha1(self::$databaseKey);
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_app_version_columns_v2_' . sha1(self::$databaseKey);
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < self::CHECK_NOTE_TTL_SECONDS) {
             self::$installerMigrationChecked = true;
@@ -67,7 +67,7 @@ class Database
                  'patch_from_version', 'android_patch_url', 'android_patch_sha256',
                  'windows_installer_patch_url', 'windows_installer_patch_sha256',
                  'windows_legacy_installer_patch_url', 'windows_legacy_installer_patch_sha256',
-                 'patch_applier_url', 'patch_applier_sha256')"
+                 'patch_applier_url', 'patch_applier_sha256', 'release_signature')"
         );
         $columns->execute();
         $existing = array_fill_keys($columns->fetchAll(PDO::FETCH_COLUMN), true);
@@ -88,6 +88,9 @@ class Database
             'windows_legacy_installer_patch_sha256' => 'ALTER TABLE app_version ADD COLUMN windows_legacy_installer_patch_sha256 CHAR(64) NULL',
             'patch_applier_url' => 'ALTER TABLE app_version ADD COLUMN patch_applier_url VARCHAR(500) NULL',
             'patch_applier_sha256' => 'ALTER TABLE app_version ADD COLUMN patch_applier_sha256 CHAR(64) NULL',
+            // The release details signed with the vendor's offline key (app 2.1.8+ refuses a
+            // Windows update without a valid one) - see set_latest_version.
+            'release_signature' => 'ALTER TABLE app_version ADD COLUMN release_signature VARCHAR(100) NULL',
         ];
         foreach ($statements as $column => $statement) {
             if (isset($existing[$column])) {

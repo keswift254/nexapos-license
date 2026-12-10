@@ -64,6 +64,7 @@ test('every control that had an inline handler is still wired to the same action
       'revokeBtn click revokeKey()', 'unrevokeBtn click unrevokeLicense()', 'extendBtn click extendLicense()',
       'setExpiryBtn click setLicenseExpiry()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
       'moveBtn click moveLicense()', 'purchasesBtn click loadPurchases()', 'plansBtn click loadPlans()',
+      'copyReleaseTextBtn click copyReleaseText()', 'publishSignature input showSignatureState()',
       ...['windowsInstaller:publishWindowsInstallerUrl', 'android:publishAndroidUrl', 'windowsLegacy:publishWindowsLegacyUrl',
         'androidPatch:publishAndroidPatchUrl', 'windowsInstallerPatch:publishWindowsInstallerPatchUrl',
         'windowsLegacyPatch:publishWindowsLegacyPatchUrl', 'patchApplier:publishPatchApplierUrl']
