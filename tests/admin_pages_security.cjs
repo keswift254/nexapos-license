@@ -56,6 +56,8 @@ test('every control that had an inline handler is still wired to the same action
       'ticketDialogClose click closeTicketDialog()', 'ticketResolveBtn click resolveTicket()', 'ticketReplyBtn click sendTicketReply()',
       'licenseCheckBtn click checkLicensesNow()', 'licenseSaveBtn click saveLicenseSettings()',
       'licenseMode change licenseSettingsEdited = true', 'licenseGrace input licenseSettingsEdited = true',
+      "adminSecret keydown if (event.key === 'Enter') loadDashboard()", 'pauseBtn click toggleAutoRefresh()',
+      'signOutBtn click signOut()', 'shopDialogClose click closeShopDialog()',
     ],
     generator: [
       'expiryPreset change onExpiryPresetChange()', 'durationPreset change onDurationPresetChange()', 'generateBtn click generateKey()',

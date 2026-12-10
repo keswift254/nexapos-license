@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NexaPOS Device Dashboard</title>
 <style>
   :root {
@@ -441,6 +442,114 @@
   .license-devices { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--muted); }
   .license-note { font-size: 12px; color: var(--muted); }
   .license-error { font-size: 12px; color: var(--danger-soft-text); }
+
+  /* Signed in or not: the sign-in card shows until a load works, everything else only after it. */
+  body.signed-in #setupCard { display: none; }
+  body:not(.signed-in) .after-sign-in { display: none; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--text); margin: 4px 0 14px; cursor: pointer; }
+  .check input { width: auto; margin: 0; }
+  details.addr { margin-bottom: 12px; font-size: 12px; color: var(--muted); }
+  details.addr summary { cursor: pointer; margin-bottom: 8px; }
+  .toolbar-buttons { display: flex; gap: 8px; }
+  .toolbar-buttons button { white-space: nowrap; }
+
+  /* The figures at the top (renderSummary). */
+  .tiles { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px; }
+  .tile {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
+    background: var(--card-bg); color: var(--text); border: 1px solid var(--card-border); border-radius: 14px;
+    padding: 14px 14px 12px; box-shadow: var(--shadow); font-weight: 400; min-width: 0;
+  }
+  button.tile { cursor: pointer; }
+  button.tile:hover:not(:disabled) { background: var(--card-bg); box-shadow: var(--shadow-hover); border-color: var(--accent); }
+  .tile-label { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .tile-value { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+  .tile-sub { font-size: 12px; color: var(--muted); min-height: 1em; }
+  .tile.alert .tile-value { color: var(--danger); }
+  .tile.good .tile-value { color: var(--success-text); }
+
+  /* Shop filters and sorting (renderShopRows). */
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+  .chip {
+    background: transparent; color: var(--muted); border: 1px solid var(--field-border); border-radius: 999px;
+    padding: 5px 12px; font-size: 12.5px; font-weight: 600;
+  }
+  .chip:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-soft-text); }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chip .chip-count { opacity: 0.75; margin-left: 4px; font-weight: 500; }
+  .th-sort {
+    background: none; border: 0; padding: 0; color: inherit; font: inherit; text-transform: inherit;
+    letter-spacing: inherit; cursor: pointer;
+  }
+  .th-sort:hover:not(:disabled) { background: none; color: var(--accent); }
+  .th-sort.on { color: var(--accent); }
+  .shop-row { cursor: pointer; }
+  .shop-name { font-weight: 600; }
+
+  /* One shop's page (renderShopDialog). */
+  dialog#shopDialog {
+    width: min(820px, 94vw);
+    max-height: 88vh;
+    border: 1px solid var(--card-border);
+    border-radius: 16px;
+    padding: 0;
+    background: var(--card-bg);
+    color: var(--text);
+    box-shadow: var(--shadow-hover);
+  }
+  dialog#shopDialog::backdrop { background: rgba(10, 11, 20, 0.55); }
+  .shop-body { padding: 4px 20px 20px; overflow-y: auto; max-height: calc(88vh - 70px); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 6px 0 18px; }
+  .fact { background: color-mix(in srgb, var(--muted) 8%, transparent); border-radius: 10px; padding: 10px 12px; }
+  .fact b { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+  .fact span { font-size: 14px; font-weight: 600; }
+  .fact small { display: block; font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; }
+  .fact.warn { background: var(--warn-soft); }
+  .shop-body h4 { margin: 16px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .ticket-links { display: flex; flex-direction: column; gap: 6px; }
+  .ticket-link {
+    display: flex; justify-content: space-between; gap: 10px; text-align: left; width: 100%;
+    background: color-mix(in srgb, var(--muted) 8%, transparent); color: var(--text); font-weight: 500; padding: 9px 12px;
+  }
+  .ticket-link:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-soft-text); }
+  .shop-actions { display: flex; justify-content: flex-end; margin-top: 18px; }
+
+  /* Delete and Revoke wait UNDO_MS with an Undo button (scheduleAction). */
+  /* Moved into an open shop page or ticket while one is open (raiseToasts): a modal window blocks clicks on
+     everything outside it, so an Undo left on the page behind could not be pressed. */
+  .toasts {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    display: flex; flex-direction: column; gap: 8px; z-index: 50; width: min(520px, calc(100vw - 20px));
+  }
+  .toast {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: #1f2133; color: #fff; border-radius: 12px; padding: 11px 12px 11px 16px; font-size: 13.5px;
+    box-shadow: 0 12px 30px -10px rgba(0,0,0,0.45);
+  }
+  .toast button { background: #fff; color: #1f2133; padding: 6px 14px; }
+  .toast button:hover:not(:disabled) { background: #e5e7eb; }
+  .toast.note { justify-content: center; }
+
+  /* Phones: one column, smaller padding, the least needed columns hidden, dialogs full screen. */
+  @media (max-width: 720px) {
+    body { padding: 14px 10px 90px; }
+    .page-head p.sub { display: none; }
+    h1 { font-size: 18px; }
+    .row { grid-template-columns: 1fr; }
+    .card { padding: 16px; border-radius: 14px; }
+    details.card { padding: 0; }
+    details.card > summary { padding: 14px 16px; }
+    details.card > .card-body { padding: 0 12px 14px; }
+    .tiles { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .tile { padding: 11px 12px 10px; }
+    .tile-value { font-size: 20px; }
+    th, td { padding: 9px 7px; font-size: 12.5px; }
+    .hide-phone { display: none; }
+    .search-row { flex-direction: column; align-items: stretch; }
+    .toolbar-buttons button { flex: 1; }
+    dialog#ticketDialog, dialog#shopDialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
+    .shop-body { max-height: calc(100dvh - 70px); padding: 4px 12px 16px; }
+  }
 </style>
 </head>
 <body>
@@ -452,40 +561,59 @@
     </div>
   </div>
 
-  <div class="card">
-    <div class="row">
-      <div>
-        <label for="platformUrl">nexapos_platform address</label>
-        <input id="platformUrl" value="https://sync.nexapos.cc/index.php">
+  <!-- Sign in: shown until a load works (body.signed-in hides it). -->
+  <div class="card" id="setupCard">
+    <details class="addr">
+      <summary>Server addresses</summary>
+      <div class="row">
+        <div>
+          <label for="platformUrl">nexapos_platform address</label>
+          <input id="platformUrl" value="https://sync.nexapos.cc/index.php">
+        </div>
+        <div>
+          <label for="licenseUrl">nexapos_license address</label>
+          <input id="licenseUrl" value="https://license.nexapos.cc/index.php">
+        </div>
       </div>
-      <div>
-        <label for="licenseUrl">nexapos_license address</label>
-        <input id="licenseUrl" value="https://license.nexapos.cc/index.php">
-      </div>
-    </div>
+    </details>
     <label for="adminSecret">Admin secret</label>
-    <input id="adminSecret" type="password" placeholder="paste your admin_secret here">
-    <button id="loadBtn">Load devices</button>
+    <input id="adminSecret" type="password" placeholder="paste your admin_secret here" autocomplete="current-password">
+    <label class="check"><input type="checkbox" id="keepSignedIn"> Keep me signed in on this computer for 12 hours (only on your own computer)</label>
+    <button id="loadBtn">Sign in</button>
     <span class="meta" id="lastLoaded" style="margin-left:12px"></span>
     <div class="msg err" id="loadMsg"></div>
   </div>
 
-  <div class="card">
+  <div class="card after-sign-in">
     <div class="search-row">
       <div>
         <label for="search">Search (device label, device ID, shop, or activation code)</label>
         <input id="search" placeholder="Start typing to filter...">
       </div>
-      <button id="refreshBtn">Refresh</button>
+      <div class="toolbar-buttons">
+        <button id="refreshBtn">Refresh</button>
+        <button id="pauseBtn" type="button" class="secondary-btn">Pause</button>
+        <button id="signOutBtn" type="button" class="secondary-btn">Sign out</button>
+      </div>
     </div>
     <div class="refresh-status" id="refreshStatus"></div>
+  </div>
+
+  <!-- The figures at a glance (renderSummary). A tile with somewhere to go jumps to that section. -->
+  <div class="tiles after-sign-in" id="summaryTiles">
+    <button type="button" class="tile" data-jump="shopsSection" data-filter="all"><span class="tile-label">Shops</span><span class="tile-value" id="tileShops">-</span><span class="tile-sub" id="tileShopsSub"></span></button>
+    <button type="button" class="tile" data-jump="onlineSection"><span class="tile-label">Devices online</span><span class="tile-value" id="tileOnline">-</span><span class="tile-sub" id="tileOnlineSub"></span></button>
+    <button type="button" class="tile" data-jump="shopsSection" data-filter="trial"><span class="tile-label">Free trials</span><span class="tile-value" id="tileTrials">-</span><span class="tile-sub" id="tileTrialsSub"></span></button>
+    <button type="button" class="tile" id="tileTicketsBox" data-jump="supportSection"><span class="tile-label">Tickets waiting</span><span class="tile-value" id="tileTickets">-</span><span class="tile-sub" id="tileTicketsSub"></span></button>
+    <button type="button" class="tile" id="tileLicenceBox" data-jump="licenseCheckSection"><span class="tile-label">Licences to look at</span><span class="tile-value" id="tileLicence">-</span><span class="tile-sub" id="tileLicenceSub"></span></button>
+    <div class="tile good" id="tileMoneyBox"><span class="tile-label">Paid this month</span><span class="tile-value" id="tileMoney">-</span><span class="tile-sub" id="tileMoneySub"></span></div>
   </div>
 
   <!-- Support tickets: every shop's, not just one - loaded from
        nexapos_platform with the same admin secret as everything else
        here. A customer opens these from the app's Support screen; there
        was previously no way at all to see or answer them. -->
-  <details class="card" id="supportSection" open>
+  <details class="card after-sign-in" id="supportSection" open>
     <summary>
       <h2><span class="emoji">🎧</span> Support tickets <span class="section-count" id="supportCount"></span></h2>
       <span class="chevron">▸</span>
@@ -505,7 +633,7 @@
 
   <!-- The shops' licences as the licence server knows them (nexapos_platform's LicenseCheck), and whether anything is
        refused without one. Built with textContent from admin_license_report - see renderLicenseReport(). -->
-  <details class="card" id="licenseCheckSection" open>
+  <details class="card after-sign-in" id="licenseCheckSection" open>
     <summary>
       <h2><span class="emoji">🔐</span> Licence check <span class="section-count" id="licenseCheckCount"></span></h2>
       <span class="chevron">▸</span>
@@ -540,17 +668,24 @@
        the same data the device sections below already show rather than
        a separate fetch - see rebuildShopRows(). Revoke here disables
        every device the shop currently has, in one call. -->
-  <details class="card" open>
+  <details class="card after-sign-in" id="shopsSection" open>
     <summary>
       <h2><span class="emoji">🏬</span> Joined shops <span class="section-count" id="shopCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
-      <p class="section-sub">Every shop that has ever registered a device on nexapos_platform. Revoking a shop disables all of its devices at once - they immediately lose access and cannot authenticate again.</p>
+      <p class="section-sub">Every shop that has ever registered a device on nexapos_platform. Click a shop to see everything about it on one page. Click a column title to sort by it. Revoking a shop disables all of its devices at once - they immediately lose access and cannot authenticate again.</p>
+      <div class="chips" id="shopFilters"></div>
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Shop</th><th>Devices</th><th>Joined</th><th>Status</th><th></th>
+            <th><button type="button" class="th-sort" data-sort-shops="name" data-label="Shop">Shop</button></th>
+            <th><button type="button" class="th-sort" data-sort-shops="online" data-label="Devices">Devices</button></th>
+            <th><button type="button" class="th-sort" data-sort-shops="lastActive" data-label="Last active">Last active</button></th>
+            <th>Licence</th>
+            <th><button type="button" class="th-sort" data-sort-shops="tickets" data-label="Tickets">Tickets</button></th>
+            <th class="hide-phone"><button type="button" class="th-sort" data-sort-shops="joined" data-label="Joined">Joined</button></th>
+            <th>Status</th><th></th>
           </tr></thead>
           <tbody id="shopRows"></tbody>
         </table>
@@ -561,7 +696,7 @@
   <!-- Online: a device only ever lands here if it has a real clients row
        (i.e. it was actually registered/activated at some point) AND its
        last_seen_at is recent - see isRealActiveDevice/isDeviceOnline. -->
-  <details class="card" id="onlineSection">
+  <details class="card after-sign-in" id="onlineSection">
     <summary>
       <h2><span class="emoji">🟢</span> Online devices <span class="section-count" id="onlineCount"></span></h2>
       <span class="chevron">▸</span>
@@ -571,7 +706,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Device label</th><th>Device ID</th><th>Shop</th><th>Observed online for</th>
+            <th>Device label</th><th class="hide-phone">Device ID</th><th>Shop</th><th>Observed online for</th>
             <th>Activation code</th><th>Code status</th><th>Expires in</th><th></th>
           </tr></thead>
           <tbody id="onlineRows"></tbody>
@@ -583,7 +718,7 @@
   <!-- Offline: same "must be a real, registered client" requirement as
        Online - a device that was never activated/registered never
        appears here, it belongs in Unregistered instead. -->
-  <details class="card" id="offlineSection">
+  <details class="card after-sign-in" id="offlineSection">
     <summary>
       <h2><span class="emoji">⚪</span> Offline devices <span class="section-count" id="offlineCount"></span></h2>
       <span class="chevron">▸</span>
@@ -593,7 +728,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Device label</th><th>Device ID</th><th>Shop</th><th>Last seen</th>
+            <th>Device label</th><th class="hide-phone">Device ID</th><th>Shop</th><th>Last seen</th>
             <th>Activation code</th><th>Code status</th><th>Expires in</th><th></th>
           </tr></thead>
           <tbody id="offlineRows"></tbody>
@@ -602,7 +737,7 @@
     </div>
   </details>
 
-  <details class="card" id="unregisteredSection">
+  <details class="card after-sign-in" id="unregisteredSection">
     <summary>
       <h2><span class="emoji">❔</span> Unregistered devices <span class="section-count" id="unregisteredCount"></span></h2>
       <span class="chevron">▸</span>
@@ -612,7 +747,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Device label</th><th>Device ID</th><th>Status</th>
+            <th>Device label</th><th class="hide-phone">Device ID</th><th>Status</th>
             <th>Activation code</th><th>Code status</th><th>Expires in</th>
           </tr></thead>
           <tbody id="unregisteredRows"></tbody>
@@ -621,7 +756,7 @@
     </div>
   </details>
 
-  <details class="card" open>
+  <details class="card after-sign-in" id="disabledSection" open>
     <summary>
       <h2><span class="emoji">🗑️</span> Removed devices <span class="section-count" id="disabledCount"></span></h2>
       <span class="chevron">▸</span>
@@ -631,7 +766,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Device label</th><th>Device ID</th><th>Shop</th>
+            <th>Device label</th><th class="hide-phone">Device ID</th><th>Shop</th>
             <th>Activation code</th><th>Code status</th><th>Expires in</th>
           </tr></thead>
           <tbody id="disabledRows"></tbody>
@@ -672,6 +807,22 @@
     </div>
   </dialog>
 
+  <!-- One shop on one page: its devices, licence, tickets and last sync (renderShopDialog). Built with textContent and
+       the same escaped cell helpers as the tables. -->
+  <dialog id="shopDialog">
+    <div class="ticket-dialog-head">
+      <div>
+        <div class="meta" id="shopDialogMeta"></div>
+        <h3 id="shopDialogName"></h3>
+      </div>
+      <button type="button" class="icon-btn" id="shopDialogClose" title="Close" aria-label="Close">✕</button>
+    </div>
+    <div class="shop-body" id="shopDialogBody"></div>
+  </dialog>
+
+  <!-- Delete / Revoke countdowns with Undo (scheduleAction). -->
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
   <!-- A photo, full size: click it to zoom, Esc or the backdrop to close. -->
   <dialog id="photoLightbox">
     <div class="lightbox-bar">
@@ -681,6 +832,6 @@
     <img id="lightboxImage" alt="Photo">
   </dialog>
 
-<script src="dashboard.js?v=1"></script>
+<script src="dashboard.js?v=2"></script>
 </body>
 </html>

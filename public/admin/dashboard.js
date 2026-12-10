@@ -38,6 +38,29 @@ const LICENSE_MODE_WORDS = {
 // idle/closed for a full 20 minutes, not 20 minutes after first entry.
 const ADMIN_SECRET_KEY = 'nexapos.dashboard.adminSecret';
 const ADMIN_SECRET_TTL_MS = 20 * 60 * 1000;
+// "Keep me signed in on this computer": kept for this long since it was last used instead (the same sliding window).
+const ADMIN_SECRET_LONG_TTL_MS = 12 * 3600 * 1000;
+
+// Delete and Revoke are not sent straight away: a note at the bottom counts this long down with an Undo button, and
+// only then is the request sent (scheduleAction). Closing the page before then sends nothing.
+const UNDO_MS = 10 * 1000;
+// What the page knows besides devices and licences: the licence server's latest purchases (for "Paid this month",
+// fetched at most once a minute), the shop list's filter and sort, the shop page that is open, and the refresh pause.
+// Declared up here: a saved admin secret loads the page before the rest of this file has run.
+let purchases = null;
+let purchasesLoadedAt = 0;
+const PURCHASES_REFRESH_MS = 60 * 1000;
+let shopFilter = 'all';
+let shopSort = { key: 'lastActive', dir: -1 };
+let openShopId = null;
+let autoRefreshPaused = false;
+let lastLoadedAt = null;
+const pendingActions = new Map();
+const SHOP_FILTERS = [
+  ['all', 'All'], ['online', 'Online now'], ['quiet', 'Not seen for 7+ days'], ['trial', 'Free trial'],
+  ['look', 'Licence needs a look'], ['tickets', 'Waiting tickets'], ['revoked', 'Revoked'],
+];
+const QUIET_MS = 7 * 86400 * 1000;
 
 const COPY_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v1" stroke="currentColor" stroke-width="1.3"/></svg>';
 const CHECK_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3 8.5l3 3 7-7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -69,12 +92,14 @@ function restoreAdminSecret() {
   try {
     const raw = localStorage.getItem(ADMIN_SECRET_KEY);
     if (!raw) return false;
-    const { secret, savedAt } = JSON.parse(raw);
-    if (!secret || typeof savedAt !== 'number' || Date.now() - savedAt >= ADMIN_SECRET_TTL_MS) {
+    const { secret, savedAt, keep } = JSON.parse(raw);
+    const ttl = keep === true ? ADMIN_SECRET_LONG_TTL_MS : ADMIN_SECRET_TTL_MS;
+    if (!secret || typeof savedAt !== 'number' || Date.now() - savedAt >= ttl) {
       localStorage.removeItem(ADMIN_SECRET_KEY);
       return false;
     }
     document.getElementById('adminSecret').value = secret;
+    document.getElementById('keepSignedIn').checked = keep === true;
     return true;
   } catch (e) {
     return false;
@@ -83,7 +108,8 @@ function restoreAdminSecret() {
 
 function saveAdminSecret(secret) {
   try {
-    localStorage.setItem(ADMIN_SECRET_KEY, JSON.stringify({ secret, savedAt: Date.now() }));
+    const keep = document.getElementById('keepSignedIn').checked === true;
+    localStorage.setItem(ADMIN_SECRET_KEY, JSON.stringify({ secret, savedAt: Date.now(), keep }));
   } catch (e) {
     // localStorage unavailable (private browsing, quota) - not fatal,
     // just means the secret won't survive a refresh this time.
@@ -106,6 +132,7 @@ async function loadDashboard() {
     // Support should become usable even when the device or license query is slow.
     refreshSupportTickets();
     refreshLicenseReport();
+    refreshPurchases();
     const [devicesRes, licensesRes] = await Promise.all([
       fetch(platformUrl + '?action=list_all_devices', { headers: { 'X-Admin-Secret': secret } }),
       fetch(licenseUrl + '?action=list_licenses', { headers: { 'X-Admin-Secret': secret } }),
@@ -163,16 +190,19 @@ async function loadDashboard() {
     deviceRows = [...unassignedEntries, ...orphanedEntries, ...deviceEntries]
       .sort((a, b) => entryCreatedAt(b) - entryCreatedAt(a));
     saveAdminSecret(secret);
+    document.body.classList.add('signed-in');
 
     const loadedAt = new Date();
+    lastLoadedAt = loadedAt.getTime();
     document.getElementById('lastLoaded').textContent = 'Loaded ' + deviceRows.length + ' device(s) at ' + loadedAt.toLocaleTimeString();
-    document.getElementById('refreshStatus').textContent = 'Auto-refreshing every 5s - last updated ' + loadedAt.toLocaleTimeString();
     renderRows();
+    updateRefreshStatus();
+    if (openShopId !== null) renderShopDialog();
     // Started once and left running - re-fetching every loadDashboard()
     // call used to also tear down and rebuild tickInterval each time,
     // which just meant needless 1s-interval churn on every 5s auto-tick.
-    if (!tickInterval) tickInterval = setInterval(renderRows, 1000);
-    if (!autoRefreshInterval) autoRefreshInterval = setInterval(loadDashboard, AUTO_REFRESH_MS);
+    if (!tickInterval) tickInterval = setInterval(tickEverySecond, 1000);
+    if (!autoRefreshInterval) autoRefreshInterval = setInterval(autoRefreshTick, AUTO_REFRESH_MS);
   } catch (e) {
     showMsg('loadMsg', String(e.message || e));
   } finally {
@@ -197,6 +227,7 @@ async function refreshSupportTickets() {
     }
     supportTickets = data.tickets;
     renderSupportTickets();
+    renderSummary();
   } catch (error) {
     document.getElementById('supportCount').textContent = '(unavailable)';
     renderEmptyRow('supportRows', 5, 'Support tickets could not load. Refresh to retry.');
@@ -387,29 +418,130 @@ function groupByShop(visible) {
   }).sort((a, b) => (b.joinedAtMs ?? 0) - (a.joinedAtMs ?? 0));
 }
 
+// "3 min ago" rather than "3m 12s ago": text that only changes once a minute, so a table or the shop page is not
+// rebuilt under the mouse every second (a click whose press and release land on different copies of a button is lost).
+function roughAgo(ms, nowMs) {
+  if (ms === null || ms === undefined) return 'Never';
+  const gap = Math.max(0, nowMs - ms);
+  if (gap < 60000) return 'just now';
+  if (gap < 3600000) return Math.floor(gap / 60000) + ' min ago';
+  if (gap < 86400000) return Math.floor(gap / 3600000) + ' h ago';
+  const days = Math.floor(gap / 86400000);
+  return days + (days === 1 ? ' day ago' : ' days ago');
+}
+
+// One entry per shop with everything the shop list, its filters and the shop page need: its devices, how many are
+// online, when one last talked to the sync server, its licence as the licence check knows it, and its tickets.
+function buildShops(rows, report, tickets, nowMs) {
+  const reportById = new Map(((report && report.shops) || []).map((shop) => [Number(shop.shop_id), shop]));
+  const licenceOf = new Map(rows.filter(({ device }) => device && device.device_id).map(({ device, license }) => [device.device_id, license]));
+  return groupByShop(rows).map((shop) => {
+    const live = shop.devices.filter((d) => !isDisabledDevice(d));
+    const seen = shop.devices.map((d) => parseServerDate(d.last_seen_at)).filter((ms) => ms !== null);
+    const licence = reportById.get(Number(shop.shopId)) || null;
+    const shopTickets = (tickets || []).filter((t) => t.channel !== 'website' && Number(t.shop_id) === Number(shop.shopId));
+    const trialRunning = live.some((d) => {
+      const lic = licenceOf.get(d.device_id);
+      return !!lic && lic.status === 'trial' && (parseServerDate(lic.valid_until) ?? 0) > nowMs;
+    });
+    return {
+      ...shop,
+      onlineCount: live.filter((d) => isDeviceOnline(d)).length,
+      lastSeenMs: seen.length ? Math.max(...seen) : null,
+      licence,
+      licenceState: licence ? licence.verified_state : null,
+      needsLook: licence ? licenseNeedsLook(licence) : false,
+      tickets: shopTickets,
+      openTickets: shopTickets.filter((t) => t.status === 'open').length,
+      onTrial: trialRunning || (!!licence && licence.verified_state === 'trial'),
+    };
+  });
+}
+
+function shopMatchesFilter(shop, filter, nowMs) {
+  switch (filter) {
+    case 'online': return shop.onlineCount > 0;
+    case 'quiet': return !shop.revoked && (shop.lastSeenMs === null || nowMs - shop.lastSeenMs >= QUIET_MS);
+    case 'trial': return shop.onTrial;
+    case 'look': return shop.needsLook;
+    case 'tickets': return shop.openTickets > 0;
+    case 'revoked': return shop.revoked;
+    default: return true;
+  }
+}
+
+// Sorted by the chosen column (dir 1 = A-Z / smallest first, -1 = the other way); ties keep shop number order.
+function sortShops(shops, sort) {
+  const keys = {
+    name: (s) => String(s.businessName || ('Shop #' + s.shopId)).toLowerCase(),
+    online: (s) => s.onlineCount * 1000 + s.activeCount,
+    lastActive: (s) => (s.lastSeenMs === null ? -1 : s.lastSeenMs),
+    tickets: (s) => s.openTickets * 1000 + s.tickets.length,
+    joined: (s) => (s.joinedAtMs === null ? -1 : s.joinedAtMs),
+  };
+  const key = keys[sort.key] || keys.lastActive;
+  // Names compare the way people read them: "Shop 5" before "Shop 10".
+  const compare = sort.key === 'name'
+    ? (x, y) => x.localeCompare(y, undefined, { numeric: true, sensitivity: 'base' })
+    : (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return shops.slice().sort((a, b) => compare(key(a), key(b)) * sort.dir || Number(a.shopId) - Number(b.shopId));
+}
+
+// Writes the HTML only when it changed, so an unchanged table keeps the very buttons the mouse is on.
+const lastHtml = new Map();
+function setHtml(id, html) {
+  if (lastHtml.get(id) === html) return;
+  lastHtml.set(id, html);
+  document.getElementById(id).innerHTML = html;
+}
+
+function licencePill(state) {
+  if (!state) return '<span class="pill nocode">Not checked</span>';
+  return `<span class="pill ${escapeHtml(LICENSE_STATE_PILL[state] || 'nocode')}">${escapeHtml(LICENSE_STATE_LABEL[state] || state)}</span>`;
+}
+
 function renderShopRows(visible) {
-  const shops = groupByShop(visible);
-  document.getElementById('shopCount').textContent = `(${shops.length})`;
+  const now = Date.now();
+  const all = buildShops(visible, licenseReport, supportTickets, now);
+  setHtml('shopFilters', SHOP_FILTERS.map(([key, label]) => {
+    const count = all.filter((shop) => shopMatchesFilter(shop, key, now)).length;
+    return `<button type="button" class="chip${shopFilter === key ? ' on' : ''}" data-shop-filter="${key}">${label}<span class="chip-count">${count}</span></button>`;
+  }).join(''));
+  for (const btn of document.querySelectorAll('[data-sort-shops]')) {
+    const on = btn.dataset.sortShops === shopSort.key;
+    btn.classList.toggle('on', on);
+    btn.textContent = btn.dataset.label + (on ? (shopSort.dir > 0 ? ' ▲' : ' ▼') : '');
+  }
+  const shops = sortShops(all.filter((shop) => shopMatchesFilter(shop, shopFilter, now)), shopSort);
+  document.getElementById('shopCount').textContent = shopFilter === 'all' ? `(${all.length})` : `(${shops.length} of ${all.length})`;
   if (shops.length === 0) {
-    renderEmptyRow('shopRows', 5, 'No joined shops yet.');
+    lastHtml.delete('shopRows');
+    renderEmptyRow('shopRows', 8, all.length ? 'No shop matches this filter.' : 'No joined shops yet.');
     return;
   }
-  document.getElementById('shopRows').innerHTML = shops.map((shop) => {
+  setHtml('shopRows', shops.map((shop) => {
+    const name = shop.businessName || ('Shop #' + shop.shopId);
     const joined = shop.joinedAtMs ? new Date(shop.joinedAtMs).toLocaleDateString() : 'Unknown';
     const statusCell = shop.revoked
       ? '<span class="pill revoked">Revoked</span>'
       : '<span class="pill online">Active</span>';
     const revokeBtn = shop.revoked
       ? ''
-      : `<button class="delete-btn" type="button" data-revoke-shop="${Number(shop.shopId)}" data-name="${escapeHtml(shop.businessName || ('Shop #' + shop.shopId))}">Revoke</button>`;
-    return `<tr>
-      <td>${escapeHtml(shop.businessName || ('Shop #' + shop.shopId))}</td>
-      <td>${Number(shop.activeCount)} / ${Number(shop.totalCount)}</td>
-      <td>${joined}</td>
+      : `<button class="delete-btn" type="button" data-revoke-shop="${Number(shop.shopId)}" data-name="${escapeHtml(name)}">Revoke</button>`;
+    const tickets = shop.openTickets
+      ? `<span class="pill unused">${Number(shop.openTickets)} waiting</span>`
+      : (shop.tickets.length ? String(shop.tickets.length) : '-');
+    return `<tr class="shop-row" data-open-shop="${Number(shop.shopId)}">
+      <td><span class="shop-name">${escapeHtml(name)}</span></td>
+      <td>${Number(shop.onlineCount)} online · ${Number(shop.activeCount)} / ${Number(shop.totalCount)}</td>
+      <td>${escapeHtml(roughAgo(shop.lastSeenMs, now))}</td>
+      <td>${licencePill(shop.licenceState)}${shop.needsLook ? ' <span class="pill unused">Look</span>' : ''}</td>
+      <td>${tickets}</td>
+      <td class="hide-phone">${escapeHtml(joined)}</td>
       <td>${statusCell}</td>
       <td>${revokeBtn}</td>
     </tr>`;
-  }).join('');
+  }).join(''));
 }
 
 const SUPPORT_STATUS_LABEL = { open: 'Open', pending: 'Pending', closed: 'Closed' };
@@ -541,6 +673,7 @@ function openPhotoLightbox(src) {
   image.classList.remove('zoomed'); image.src = src;
   document.getElementById('lightboxDownload').href = src;
   if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
+  raiseToasts();
 }
 document.getElementById('lightboxImage').addEventListener('click', e => e.currentTarget.classList.toggle('zoomed'));
 document.getElementById('lightboxClose').addEventListener('click', () => document.getElementById('photoLightbox').close());
@@ -688,6 +821,7 @@ async function openTicketThread(ticketId) {
   closeMessageMenu();
   document.getElementById('ticketReplyMsg').className = 'msg err';
   if (typeof dialog.showModal === 'function') dialog.showModal();
+  raiseToasts();
   await refreshOpenTicketThread();
 }
 
@@ -846,7 +980,7 @@ function renderRows() {
       const { codeCell, statusCell } = codeCells(license);
       return `<tr>
         <td>${labelOf(device)}</td>
-        <td class="mono">${deviceIdCell(device.device_id)}</td>
+        <td class="mono hide-phone">${deviceIdCell(device.device_id)}</td>
         <td>${shopOf(device)}</td>
         <td>${formatObservedOnline(device)}</td>
         <td class="mono">${codeCell}</td>
@@ -864,7 +998,7 @@ function renderRows() {
       const { codeCell, statusCell } = codeCells(license);
       return `<tr>
         <td>${labelOf(device)}</td>
-        <td class="mono">${deviceIdCell(device.device_id)}</td>
+        <td class="mono hide-phone">${deviceIdCell(device.device_id)}</td>
         <td>${shopOf(device)}</td>
         <td>${formatLastSeen(device)}</td>
         <td class="mono">${codeCell}</td>
@@ -889,7 +1023,7 @@ function renderRows() {
       const { codeCell, statusCell } = codeCells(license);
       return `<tr>
         <td>${label}</td>
-        <td class="mono">${device ? deviceIdCell(device.device_id) : '-'}</td>
+        <td class="mono hide-phone">${device ? deviceIdCell(device.device_id) : '-'}</td>
         <td>${statusPill}</td>
         <td class="mono">${codeCell}</td>
         <td>${statusCell}</td>
@@ -905,7 +1039,7 @@ function renderRows() {
       const { codeCell, statusCell } = codeCells(license);
       return `<tr>
         <td>${labelOf(device)}</td>
-        <td class="mono">${deviceIdCell(device.device_id)}</td>
+        <td class="mono hide-phone">${deviceIdCell(device.device_id)}</td>
         <td>${shopOf(device)}</td>
         <td class="mono">${codeCell}</td>
         <td>${statusCell}</td>
@@ -913,6 +1047,7 @@ function renderRows() {
       </tr>`;
     }).join('');
   }
+  renderSummary();
 }
 
 async function copyCode(code, btn) {
@@ -950,10 +1085,11 @@ async function copyDeviceId(deviceId, btn) {
 // a shop with no owner if it happened to be the founding device). The
 // device stops being able to authenticate at all from this point on -
 // Auth::requireClient already enforces 'disabled' everywhere.
-async function deleteDevice(clientId, label) {
-  if (!confirm(`Delete "${label}"? This device will immediately lose all access and cannot authenticate again. This cannot be undone from here.`)) {
-    return;
-  }
+function deleteDevice(clientId, label) {
+  scheduleAction('device:' + clientId, `Deleting "${label}"`, () => sendDeleteDevice(clientId));
+}
+
+async function sendDeleteDevice(clientId) {
   const secret = adminSecret();
   const platformUrl = document.getElementById('platformUrl').value.trim();
   try {
@@ -967,9 +1103,11 @@ async function deleteDevice(clientId, label) {
       alert(data.message || 'Could not delete that device.');
       return;
     }
-    const row = deviceRows.find(({ device }) => device.id === clientId);
+    const row = deviceRows.find(({ device }) => device && device.id === clientId);
     if (row) row.device.status = 'disabled';
     renderRows();
+    if (openShopId !== null) renderShopDialog();
+    showNote('Deleted. That device can no longer sign in.');
   } catch (e) {
     alert('Could not reach the server: ' + e);
   }
@@ -979,10 +1117,11 @@ async function deleteDevice(clientId, label) {
 // currently has in one call (admin_revoke_shop), then reflects that
 // locally the same way - flips each affected device's status rather
 // than re-fetching, so the table updates instantly.
-async function revokeShop(shopId, name) {
-  if (!confirm(`Revoke "${name}"? Every device this shop has will immediately lose all access and cannot authenticate again. This cannot be undone from here.`)) {
-    return;
-  }
+function revokeShop(shopId, name) {
+  scheduleAction('shop:' + shopId, `Revoking "${name}" and every device it has`, () => sendRevokeShop(shopId));
+}
+
+async function sendRevokeShop(shopId) {
   const secret = adminSecret();
   const platformUrl = document.getElementById('platformUrl').value.trim();
   try {
@@ -1000,9 +1139,307 @@ async function revokeShop(shopId, name) {
       if (device && device.shop_id === shopId) device.status = 'disabled';
     }
     renderRows();
+    if (openShopId !== null) renderShopDialog();
+    showNote('Revoked. None of that shop\'s devices can sign in any more.');
   } catch (e) {
     alert('Could not reach the server: ' + e);
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Undo: Delete and Revoke wait UNDO_MS with a countdown and an Undo button before anything is sent. Each note is
+// built once and only its seconds change (tickToasts), so the Undo button under the mouse is never replaced.
+
+function scheduleAction(key, message, run) {
+  if (pendingActions.has(key)) return;
+  const box = document.getElementById('toasts');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  const text = document.createElement('span');
+  const undo = document.createElement('button');
+  undo.type = 'button';
+  undo.textContent = 'Undo';
+  undo.dataset.undo = key;
+  el.append(text, undo);
+  box.appendChild(el);
+  raiseToasts();
+  const action = {
+    message,
+    deadline: Date.now() + UNDO_MS,
+    el,
+    text,
+    timer: setTimeout(() => {
+      pendingActions.delete(key);
+      el.remove();
+      raiseToasts();
+      run();
+    }, UNDO_MS),
+  };
+  pendingActions.set(key, action);
+  tickToasts();
+}
+
+function undoAction(key) {
+  const action = pendingActions.get(key);
+  if (!action) return;
+  clearTimeout(action.timer);
+  pendingActions.delete(key);
+  action.el.remove();
+  showNote('Cancelled - nothing was changed.');
+}
+
+function tickToasts() {
+  const now = Date.now();
+  for (const action of pendingActions.values()) {
+    const left = Math.max(0, Math.ceil((action.deadline - now) / 1000));
+    action.text.textContent = `${action.message} in ${left}s`;
+  }
+}
+
+// A short note at the bottom that goes away by itself (no button).
+function showNote(message) {
+  const el = document.createElement('div');
+  el.className = 'toast note';
+  el.textContent = message;
+  document.getElementById('toasts').appendChild(el);
+  raiseToasts();
+  setTimeout(() => { el.remove(); raiseToasts(); }, 4000);
+}
+
+// The notes live in the window on top - an open ticket, else an open shop page, else the page itself - because a
+// modal window blocks clicks on everything outside it (an Undo left behind it could be seen but not pressed).
+function raiseToasts() {
+  const box = document.getElementById('toasts');
+  const ticket = document.getElementById('ticketDialog');
+  const shop = document.getElementById('shopDialog');
+  const home = ticket.open ? ticket : (shop.open ? shop : document.body);
+  if (box.parentElement !== home) home.appendChild(box);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The figures at the top, the refresh pause, signing out, and the money paid this month.
+
+function tickEverySecond() {
+  renderRows();
+  updateRefreshStatus();
+  tickToasts();
+}
+
+function autoRefreshTick() {
+  // A paused page, or one in a tab nobody is looking at, does not ask the servers every 5 seconds.
+  if (autoRefreshPaused || document.hidden) return;
+  loadDashboard();
+}
+
+function toggleAutoRefresh() {
+  autoRefreshPaused = !autoRefreshPaused;
+  if (!autoRefreshPaused) loadDashboard();
+  updateRefreshStatus();
+}
+
+function updateRefreshStatus() {
+  const pause = document.getElementById('pauseBtn');
+  pause.textContent = autoRefreshPaused ? 'Resume' : 'Pause';
+  if (lastLoadedAt === null) return;
+  const ago = formatDuration(Math.max(0, Date.now() - lastLoadedAt));
+  document.getElementById('refreshStatus').textContent = autoRefreshPaused
+    ? `Automatic refresh paused - last updated ${ago} ago. Press Resume or Refresh.`
+    : `Updates by itself every 5 seconds - last updated ${ago} ago.`;
+}
+
+function signOut() {
+  if (pendingActions.size && !confirm(`Sign out now? ${pendingActions.size} delete/revoke still counting down will be cancelled.`)) return;
+  try {
+    localStorage.removeItem(ADMIN_SECRET_KEY);
+  } catch (e) {
+    // Nothing saved to remove.
+  }
+  for (const action of pendingActions.values()) clearTimeout(action.timer);
+  pendingActions.clear();
+  document.getElementById('adminSecret').value = '';
+  location.reload();
+}
+
+async function refreshPurchases() {
+  if (!adminSecret() || Date.now() - purchasesLoadedAt < PURCHASES_REFRESH_MS) return;
+  purchasesLoadedAt = Date.now();
+  try {
+    const licenseUrl = document.getElementById('licenseUrl').value.trim();
+    const res = await fetch(licenseUrl + '?action=list_purchases', { headers: { 'X-Admin-Secret': adminSecret() } });
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.purchases)) throw new Error(data.message || 'no purchases');
+    purchases = data.purchases;
+  } catch (e) {
+    purchasesLoadedAt = 0;
+  }
+  renderSummary();
+}
+
+// What was paid this calendar month (this computer's month): licences paid for, not the one-day test plan, and not
+// payments still waiting or failed. Counts only the licence server's latest 100 purchases (list_purchases).
+function moneyThisMonth(list, nowMs) {
+  const now = new Date(nowMs);
+  let total = 0;
+  let count = 0;
+  for (const p of list || []) {
+    if (p.plan_id === 'test' || (p.status !== 'issued' && p.status !== 'paid')) continue;
+    const paid = parseServerDate(p.paid_at || p.issued_at || p.created_at);
+    if (paid === null) continue;
+    const when = new Date(paid);
+    if (when.getFullYear() !== now.getFullYear() || when.getMonth() !== now.getMonth()) continue;
+    total += Number(p.amount_kes) || 0;
+    count += 1;
+  }
+  return { total, count };
+}
+
+// The figures at the top, from what the page has already loaded (nothing extra is asked of the servers).
+function computeSummary(rows, tickets, report, paid, nowMs) {
+  const shops = groupByShop(rows);
+  const active = rows.filter(({ device }) => isRealActiveDevice(device));
+  const trials = rows.filter(({ license }) => !!license && license.status === 'trial' && (parseServerDate(license.valid_until) ?? 0) > nowMs);
+  return {
+    shops: shops.filter((shop) => !shop.revoked).length,
+    revokedShops: shops.filter((shop) => shop.revoked).length,
+    online: active.filter(({ device }) => isDeviceOnline(device)).length,
+    devices: active.length,
+    trials: trials.length,
+    trialsEndingSoon: trials.filter(({ license }) => parseServerDate(license.valid_until) - nowMs < 3600000).length,
+    ticketsWaiting: (tickets || []).filter((t) => t.status === 'open').length,
+    ticketsPending: (tickets || []).filter((t) => t.status === 'pending').length,
+    licencesToLook: report ? report.shops.filter(licenseNeedsLook).length : null,
+    money: paid ? moneyThisMonth(paid, nowMs) : null,
+  };
+}
+
+function renderSummary() {
+  if (lastLoadedAt === null) return;
+  const s = computeSummary(deviceRows, supportTickets, licenseReport, purchases, Date.now());
+  const put = (id, value) => { document.getElementById(id).textContent = value; };
+  put('tileShops', String(s.shops));
+  put('tileShopsSub', s.revokedShops ? `${s.revokedShops} revoked` : 'all active');
+  put('tileOnline', String(s.online));
+  put('tileOnlineSub', `of ${s.devices} device${s.devices === 1 ? '' : 's'}`);
+  put('tileTrials', String(s.trials));
+  put('tileTrialsSub', s.trialsEndingSoon ? `${s.trialsEndingSoon} end within an hour` : (s.trials ? 'running now' : 'none running'));
+  put('tileTickets', String(s.ticketsWaiting));
+  put('tileTicketsSub', s.ticketsPending ? `${s.ticketsPending} waiting on the customer` : (s.ticketsWaiting ? 'waiting on you' : 'nothing waiting'));
+  document.getElementById('tileTicketsBox').classList.toggle('alert', s.ticketsWaiting > 0);
+  put('tileLicence', s.licencesToLook === null ? '-' : String(s.licencesToLook));
+  put('tileLicenceSub', s.licencesToLook === null ? 'not loaded' : (s.licencesToLook ? 'need a look' : 'all in order'));
+  document.getElementById('tileLicenceBox').classList.toggle('alert', !!s.licencesToLook);
+  put('tileMoney', s.money === null ? '-' : 'KSh ' + s.money.total.toLocaleString());
+  put('tileMoneySub', s.money === null ? 'not loaded' : `${s.money.count} payment${s.money.count === 1 ? '' : 's'} this month`);
+}
+
+// A tile was clicked: open its section (and set the shop filter it stands for) and scroll to it.
+function jumpTo(sectionId, filter) {
+  if (filter) shopFilter = filter;
+  const section = document.getElementById(sectionId);
+  if (section && section.tagName === 'DETAILS') section.open = true;
+  renderRows();
+  if (section) section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One shop on one page: its devices, licence, tickets and last sync. Rebuilt on every load (every 5 seconds), and
+// only written when something changed (setHtml).
+
+function openShop(shopId) {
+  openShopId = shopId;
+  lastHtml.delete('shopDialogBody');
+  renderShopDialog();
+  const dialog = document.getElementById('shopDialog');
+  if (openShopId !== null && !dialog.open) dialog.showModal();
+  raiseToasts();
+}
+
+function closeShopDialog() {
+  const dialog = document.getElementById('shopDialog');
+  if (dialog.open) dialog.close();
+}
+
+function renderShopDialog() {
+  const now = Date.now();
+  const shop = buildShops(deviceRows, licenseReport, supportTickets, now).find((s) => Number(s.shopId) === Number(openShopId));
+  if (!shop) {
+    closeShopDialog();
+    return;
+  }
+  const name = shop.businessName || ('Shop #' + shop.shopId);
+  document.getElementById('shopDialogName').textContent = name;
+  document.getElementById('shopDialogMeta').textContent = 'Shop #' + shop.shopId + (shop.joinedAtMs ? ' · joined ' + new Date(shop.joinedAtMs).toLocaleDateString() : '');
+
+  const lic = shop.licence;
+  let licenceText = 'Not checked yet';
+  let licenceNote = '';
+  if (lic && lic.verified_state) {
+    licenceText = LICENSE_STATE_LABEL[lic.verified_state] || lic.verified_state;
+    const until = lic.verified_valid_until ? new Date(parseServerDate(lic.verified_valid_until)).toLocaleString() : '';
+    if (lic.verified_state === 'trial') licenceNote = until ? 'ends ' + until : '';
+    else if (lic.verified_state === 'active') licenceNote = until ? 'until ' + licenseDate(lic.verified_valid_until) : 'never expires';
+    else if (lic.verified_state === 'expired') licenceNote = until ? 'ended ' + licenseDate(lic.verified_valid_until) : '';
+  }
+  if (lic && lic.mismatch) licenceNote += (licenceNote ? ' · ' : '') + 'the main device says something else';
+  if (lic && lic.check_error) licenceNote += (licenceNote ? ' · ' : '') + 'last check failed';
+  const fact = (label, value, note, warn) =>
+    `<div class="fact${warn ? ' warn' : ''}"><b>${escapeHtml(label)}</b><span>${escapeHtml(value)}</span>${note ? `<small>${escapeHtml(note)}</small>` : ''}</div>`;
+  const removed = shop.totalCount - shop.activeCount;
+  const facts = [
+    fact('Status', shop.revoked ? 'Revoked' : 'Active', shop.revoked ? 'no device can sign in' : '', shop.revoked),
+    fact('Devices', `${shop.onlineCount} online`, `${shop.activeCount} in the shop${removed ? ` · ${removed} removed` : ''}`),
+    fact('Last sync', roughAgo(shop.lastSeenMs, now), shop.lastSeenMs ? new Date(shop.lastSeenMs).toLocaleString() : ''),
+    fact('Licence', licenceText, licenceNote, shop.needsLook),
+    fact('Tickets', shop.openTickets ? `${shop.openTickets} waiting` : String(shop.tickets.length), shop.tickets.length ? `${shop.tickets.length} in all` : 'none'),
+  ].join('');
+
+  const licenceOf = new Map(deviceRows.filter(({ device }) => device && device.device_id).map(({ device, license }) => [device.device_id, license]));
+  const devices = shop.devices.slice().sort((a, b) =>
+    Number(isDisabledDevice(a)) - Number(isDisabledDevice(b))
+    || Number(isDeviceOnline(b)) - Number(isDeviceOnline(a))
+    || (parseServerDate(b.last_seen_at) ?? 0) - (parseServerDate(a.last_seen_at) ?? 0));
+  const deviceRowsHtml = devices.map((device) => {
+    const license = licenceOf.get(device.device_id) || null;
+    const { codeCell, statusCell } = codeCells(license);
+    const state = isDisabledDevice(device)
+      ? '<span class="pill revoked">Removed</span>'
+      : isDeviceOnline(device)
+        ? '<span class="pill online">Online</span>'
+        : `<span class="pill offline">${escapeHtml(roughAgo(parseServerDate(device.last_seen_at), now))}</span>`;
+    return `<tr>
+      <td>${labelOf(device)}</td>
+      <td>${state}</td>
+      <td class="mono">${codeCell}</td>
+      <td>${statusCell}</td>
+      <td class="mono hide-phone">${deviceIdCell(device.device_id)}</td>
+      <td>${deleteButton(device)}</td>
+    </tr>`;
+  }).join('');
+
+  const ticketsHtml = shop.tickets.length
+    ? '<div class="ticket-links">' + shop.tickets.map((t) => {
+      const updated = parseServerDate(t.updated_at);
+      return `<button type="button" class="ticket-link" data-open-ticket="${Number(t.id)}"><span>${escapeHtml(t.subject)}</span>`
+        + `<span><span class="pill ${escapeHtml(t.status)}">${escapeHtml(SUPPORT_STATUS_LABEL[t.status] || t.status)}</span> ${escapeHtml(roughAgo(updated, now))}</span></button>`;
+    }).join('') + '</div>'
+    : '<p class="section-sub">No support tickets from this shop.</p>';
+
+  const holders = lic ? (lic.devices || []).filter((d) => d.licenses > 0 || d.state !== 'none') : [];
+  const holdersHtml = holders.length
+    ? '<ul class="license-devices">' + holders.map((d) => `<li>${escapeHtml(`${d.label || d.device_id}${d.main ? ' (main)' : ''}: ${LICENSE_STATE_LABEL[d.state] || d.state}`
+      + (d.removed ? ' - on a REMOVED device, does not count' : '') + (d.device_id === lic.verified_device ? ' - counts' : ''))}</li>`).join('') + '</ul>'
+    : '';
+
+  const revoke = shop.revoked
+    ? ''
+    : `<div class="shop-actions"><button class="delete-btn" type="button" data-revoke-shop="${Number(shop.shopId)}" data-name="${escapeHtml(name)}">Revoke this shop</button></div>`;
+
+  setHtml('shopDialogBody', `<div class="facts">${facts}</div>`
+    + '<h4>Devices</h4><div class="table-wrap"><table><thead><tr><th>Device</th><th>Now</th><th>Activation code</th><th>Code status</th><th class="hide-phone">Device ID</th><th></th></tr></thead>'
+    + `<tbody>${deviceRowsHtml}</tbody></table></div>`
+    + (holdersHtml ? '<h4>Where the licence is</h4>' + holdersHtml : '')
+    + '<h4>Support tickets</h4>' + ticketsHtml
+    + revoke);
 }
 
 // A remembered, still-fresh secret loads the table immediately - no
@@ -1016,6 +1453,17 @@ document.getElementById('ticketDialog').addEventListener('close', () => {
   closeMessageMenu();
   openTicketId = null;
   renderSupportTickets();
+});
+
+document.getElementById('shopDialog').addEventListener('close', () => {
+  openShopId = null;
+  raiseToasts();
+});
+document.getElementById('ticketDialog').addEventListener('close', () => raiseToasts());
+
+// Leaving the page while a Delete or Revoke is still counting down cancels it: say so first.
+window.addEventListener('beforeunload', (event) => {
+  if (pendingActions.size) event.preventDefault();
 });
 
 if (restoreAdminSecret()) loadDashboard();
@@ -1040,6 +1488,7 @@ async function refreshLicenseReport() {
   try {
     licenseReport = await licenseCall('admin_license_report', 'GET');
     renderLicenseReport();
+    renderSummary();
   } catch (error) {
     document.getElementById('licenseCheckCount').textContent = '(unavailable)';
   }
@@ -1225,6 +1674,10 @@ async function saveLicenseSettings() {
 (function wireControls() {
   function on(id, type, handler) { document.getElementById(id).addEventListener(type, handler); }
   on('loadBtn', 'click', function (event) { loadDashboard(); });
+  on('adminSecret', 'keydown', function (event) { if (event.key === 'Enter') loadDashboard(); });
+  on('pauseBtn', 'click', function (event) { toggleAutoRefresh(); });
+  on('signOutBtn', 'click', function (event) { signOut(); });
+  on('shopDialogClose', 'click', function (event) { closeShopDialog(); });
   on('search', 'input', function (event) { renderRows(); });
   on('refreshBtn', 'click', function (event) { loadDashboard(); });
   on('ticketDialogClose', 'click', function (event) { closeTicketDialog(); });
@@ -1249,6 +1702,23 @@ async function saveLicenseSettings() {
     const revokeBtn = target.closest('[data-revoke-shop]');
     if (revokeBtn) { revokeShop(Number(revokeBtn.dataset.revokeShop), revokeBtn.dataset.name); return; }
     const ticketRow = target.closest('[data-open-ticket]');
-    if (ticketRow) { openTicketThread(Number(ticketRow.dataset.openTicket)); }
+    if (ticketRow) { openTicketThread(Number(ticketRow.dataset.openTicket)); return; }
+    const undoBtn = target.closest('[data-undo]');
+    if (undoBtn) { undoAction(undoBtn.dataset.undo); return; }
+    const filterBtn = target.closest('[data-shop-filter]');
+    if (filterBtn) { shopFilter = filterBtn.dataset.shopFilter; renderRows(); return; }
+    const sortBtn = target.closest('[data-sort-shops]');
+    if (sortBtn) {
+      const key = sortBtn.dataset.sortShops;
+      // A new column starts A-Z for the name and biggest / most recent first for the rest; the same column flips.
+      shopSort = shopSort.key === key ? { key, dir: -shopSort.dir } : { key, dir: key === 'name' ? 1 : -1 };
+      renderRows();
+      return;
+    }
+    const tile = target.closest('[data-jump]');
+    if (tile) { jumpTo(tile.dataset.jump, tile.dataset.filter); return; }
+    // Last: a click anywhere else on a shop's row (its Revoke button was handled above) opens the shop's page.
+    const shopRow = target.closest('[data-open-shop]');
+    if (shopRow) { openShop(Number(shopRow.dataset.openShop)); }
   });
 })();
