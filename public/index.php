@@ -652,30 +652,43 @@ if (in_array($action, ['reset_authenticator', 'issue_support_access'], true) && 
             ON DUPLICATE KEY UPDATE authenticator_generation = authenticator_generation + 1')->execute([$deviceId]);
         jsonResponse(['success' => true, 'message' => 'Reset queued. On the device, connect to the internet and click Check for approved reset.']);
     }
-    $code = bin2hex(random_bytes(24));
-    $pdo->prepare('INSERT INTO device_security_recovery (device_id, access_hash, access_expires_at) VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))
-        ON DUPLICATE KEY UPDATE access_hash = VALUES(access_hash), access_expires_at = VALUES(access_expires_at), access_used_at = NULL')
-        ->execute([$deviceId, hash('sha256', $code)]);
+    // 6 characters (2.1.6, was 48 hex): easy to read out over the phone. Still one use, 15 minutes, this device only,
+    // and only with that device's own activation token - plus at most 5 wrong tries (see redeem_support_access).
+    $code = SupportRecovery::newCode();
+    $pdo->prepare('INSERT INTO device_security_recovery (device_id, access_hash, access_expires_at, access_attempts)
+        VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 0)
+        ON DUPLICATE KEY UPDATE access_hash = VALUES(access_hash), access_expires_at = VALUES(access_expires_at),
+          access_used_at = NULL, access_attempts = 0')
+        ->execute([$deviceId, SupportRecovery::hash($deviceId, $code)]);
     jsonResponse(['success' => true, 'username' => 'nexapos-support', 'password' => $code,
-        'message' => 'One-time support password. Expires in 15 minutes; bound to this device.']);
+        'message' => 'One-time support code. Expires in 15 minutes; works once, on this device only; 5 wrong tries cancel it.']);
 }
 
 if ($action === 'redeem_support_access' && $method === 'POST') {
     $body = requestBody();
     $deviceId = trim((string) ($body['device_id'] ?? ''));
-    $code = trim((string) ($body['password'] ?? ''));
+    $code = SupportRecovery::normalize((string) ($body['password'] ?? ''));
     $token = preg_replace('/^Bearer\s+/i', '', trim(headerValue('Authorization')));
-    if (!preg_match('/^[a-f0-9]{48}$/D', $code) || $deviceId === '' || $token === '') {
+    if ($code === null || $deviceId === '' || $token === '') {
         jsonResponse(['success' => false, 'message' => 'Invalid support credentials.'], 401);
     }
     SupportRecovery::ensureSchema($pdo);
-    $redeem = $pdo->prepare('UPDATE device_security_recovery r SET access_hash = NULL, access_used_at = UTC_TIMESTAMP()
-        WHERE r.device_id = ? AND r.access_hash = ? AND r.access_expires_at > UTC_TIMESTAMP()
+    $device = 'r.device_id = ? AND r.access_hash IS NOT NULL AND r.access_expires_at > UTC_TIMESTAMP()
         AND EXISTS (SELECT 1 FROM license_keys k WHERE k.device_id = r.device_id
-          AND k.activation_token_hash = ? AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP()))');
-    $redeem->execute([$deviceId, hash('sha256', $code), hash('sha256', $token)]);
+          AND k.activation_token_hash = ? AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP()))';
+    // Count the try BEFORE checking the code, atomically, so racing requests cannot get more than MAX_ATTEMPTS.
+    $spend = $pdo->prepare('UPDATE device_security_recovery r SET access_attempts = access_attempts + 1
+        WHERE ' . $device . ' AND r.access_attempts < ' . SupportRecovery::MAX_ATTEMPTS);
+    $spend->execute([$deviceId, hash('sha256', $token)]);
+    if ($spend->rowCount() !== 1) {
+        jsonResponse(['success' => false, 'message' => 'Support code expired, already used, or tried too many times. Ask NexaPOS support for a new one.'], 401);
+    }
+    $hashes = [SupportRecovery::hash($deviceId, $code), hash('sha256', $code)]; // the second: a pre-2.1.6 password
+    $redeem = $pdo->prepare('UPDATE device_security_recovery r SET access_hash = NULL, access_used_at = UTC_TIMESTAMP()
+        WHERE ' . $device . ' AND r.access_hash IN (?, ?)');
+    $redeem->execute([$deviceId, hash('sha256', $token), $hashes[0], $hashes[1]]);
     if ($redeem->rowCount() !== 1) {
-        jsonResponse(['success' => false, 'message' => 'Support password expired, already used, or belongs to another device.'], 401);
+        jsonResponse(['success' => false, 'message' => 'That support code is not right. Check it with NexaPOS support.'], 401);
     }
     jsonResponse(['success' => true]);
 }

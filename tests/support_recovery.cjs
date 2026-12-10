@@ -25,14 +25,33 @@ async function main() {
   assert.equal(reset.authenticator_generation,initial.authenticator_generation+1);
   const issue = await call('issue_support_access',{device_id:'test-device'},admin);
   assert.equal(issue.username,'nexapos-support');
+  // 2.1.6: a 6-character code a person can read out (no 0/O, 1/I/L).
+  assert.match(issue.password,/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/);
+  // typed in lower case with a space still counts as the code, but a wrong code does not
+  const wrongCode = issue.password === 'AAAAAA' ? 'BBBBBB' : 'AAAAAA';
+  assert.equal((await call('redeem_support_access',{device_id:'test-device',password:wrongCode},bearer)).success,false);
+  assert.equal(sql("SELECT access_attempts FROM device_security_recovery WHERE device_id='test-device'"),'1');
   assert.equal((await call('redeem_support_access',{device_id:'other-device',password:issue.password},bearer)).success,false);
-  assert.equal((await call('redeem_support_access',{device_id:'test-device',password:issue.password},bearer)).success,true);
+  const typed = (issue.password.slice(0,3)+' '+issue.password.slice(3)).toLowerCase();
+  assert.equal((await call('redeem_support_access',{device_id:'test-device',password:typed},bearer)).success,true);
   assert.equal((await call('redeem_support_access',{device_id:'test-device',password:issue.password},bearer)).success,false);
+  // five wrong tries cancel the code: the right one no longer works, and a new code starts again from zero
+  const guessed = await call('issue_support_access',{device_id:'test-device'},admin);
+  const notIt = guessed.password === 'AAAAAA' ? 'BBBBBB' : 'AAAAAA';
+  for (let i=0;i<5;i++) assert.equal((await call('redeem_support_access',{device_id:'test-device',password:notIt},bearer)).success,false);
+  const locked = await call('redeem_support_access',{device_id:'test-device',password:guessed.password},bearer);
+  assert.equal(locked.success,false);
+  assert.match(locked.message,/too many times/);
+  const fresh = await call('issue_support_access',{device_id:'test-device'},admin);
+  assert.equal(sql("SELECT access_attempts FROM device_security_recovery WHERE device_id='test-device'"),'0');
+  // the stored hash is tied to the device: the plain SHA-256 of the code is not what is kept
+  assert.notEqual(sql("SELECT access_hash FROM device_security_recovery WHERE device_id='test-device'"), require('node:crypto').createHash('sha256').update(fresh.password).digest('hex'));
+  assert.equal((await call('redeem_support_access',{device_id:'test-device',password:fresh.password},bearer)).success,true);
   const expired = await call('issue_support_access',{device_id:'test-device'},admin);
   sql("UPDATE device_security_recovery SET access_expires_at=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 1 MINUTE) WHERE device_id='test-device'");
   assert.equal((await call('redeem_support_access',{device_id:'test-device',password:expired.password},bearer)).success,false);
   sql("UPDATE license_keys SET revoked=1 WHERE code='TEST-RENEW'");
   assert.equal((await call('activate',{code:'TEST-RENEW',device_id:'test-device'})).success,false);
-  console.log('Passed: same-device renewal, cross-device rejection, authenticated reset, one-time/expired support access, revoked license.');
+  console.log('Passed: same-device renewal, cross-device rejection, authenticated reset, 6-character one-time/expired support code with a 5-try limit, revoked license.');
 }
 main().catch(error=>{console.error(error.message);process.exitCode=1;});
