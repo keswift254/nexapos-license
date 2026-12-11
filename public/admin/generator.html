@@ -389,13 +389,10 @@
     <div class="msg" id="hashMsg"></div>
     <div class="divider-space"></div>
     <div class="sign-box">
-      <label>Sign this release (Windows NexaPOS 2.1.8 and later installs only signed updates)</label>
-      <div class="hint">1. Fill in everything above, then click <b>Copy release text</b>.
-        2. On your own PC open <b>release-tools\update-signing\sign-release.html</b>, paste it, check the files it lists, choose the key file <b>nexapos-update-key-MAIN.pem</b> and copy the signature.
-        3. Paste the signature below. Change anything above afterwards and you must sign again.</div>
+      <label>Sign this release</label>
       <button class="secondary" id="copyReleaseTextBtn" type="button">Copy release text</button>
       <label for="publishSignature">Signature</label>
-      <input id="publishSignature" placeholder="Paste the signature from sign-release.html" autocomplete="off" spellcheck="false">
+      <input id="publishSignature" placeholder="Paste the signature" autocomplete="off" spellcheck="false">
       <div class="msg" id="signMsg"></div>
     </div>
     <div class="divider-space"></div>
