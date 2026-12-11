@@ -120,7 +120,7 @@ final class Purchases
             return [[
                 'success' => false,
                 'email_code_required' => true,
-                'message' => 'Confirm your email first: update NexaPOS, then a 4-digit code is sent to your email before you pay.',
+                'message' => 'Confirm your email first: choose the plan again and enter the 4-digit code we email you. If NexaPOS does not ask for a code, update NexaPOS first.',
             ], 422];
         }
 
