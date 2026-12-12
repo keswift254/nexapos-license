@@ -20,6 +20,12 @@ use PDO;
  * Purchases::start() asks confirmedRecently() only while config/require_email_code.flag
  * exists: apps older than 2.1.8 have no code step, and must keep working until they
  * have updated.
+ *
+ * The website uses the same codes (owner, 2026-12-13): before nexapos.cc shows the
+ * download links, the visitor confirms the email they register or look up with. There
+ * the "device" is the browser: index.php passes "site-" + a random id the page keeps,
+ * so a confirmation on the website never counts for the app's payments or the other
+ * way round, and the email says to type the code on the website.
  */
 final class EmailCheck
 {
@@ -38,7 +44,7 @@ final class EmailCheck
     }
 
     /** @return array{0: array, 1: int} */
-    public function send(array $body, string $ip): array
+    public function send(array $body, string $ip, bool $forWebsite = false): array
     {
         [$deviceId, $email, $problem] = $this->who($body);
         if ($problem !== null) {
@@ -69,14 +75,17 @@ final class EmailCheck
         )->execute([$email, $deviceId, $this->hashCode($email, $code), $ip !== '' ? $ip : null]);
         $id = (int) $this->pdo->lastInsertId();
 
+        $whatNext = $forWebsite
+            ? 'Type it on nexapos.cc to confirm this is your email, then you get the NexaPOS download.'
+            : 'Type it into NexaPOS to confirm this is your email, then you can pay.';
         try {
             (new Mailer($this->config))->send(
                 $email,
                 'Your NexaPOS code: ' . $code,
-                "Your NexaPOS code is: $code\n\nType it into NexaPOS to confirm this is your email, then you can pay.\n" .
+                "Your NexaPOS code is: $code\n\n$whatNext\n" .
                     'It works for ' . self::CODE_MINUTES . " minutes.\n\n" .
                     "If you did not ask for this, ignore this email - nothing happens unless the code is entered.",
-                self::codeEmailHtml($code)
+                self::codeEmailHtml($code, $forWebsite)
             );
         } catch (\Throwable $e) {
             error_log('[nexapos_license] Could not send a checkout email code: ' . $e->getMessage());
@@ -181,16 +190,19 @@ final class EmailCheck
         return hash_hmac('sha256', $email . '|' . $code, 'checkout-email:' . (string) ($this->config['admin_secret'] ?? ''));
     }
 
-    private static function codeEmailHtml(string $code): string
+    private static function codeEmailHtml(string $code, bool $forWebsite = false): string
     {
         $spaced = htmlspecialchars(implode(' ', str_split($code)), ENT_QUOTES);
+        $whatNext = $forWebsite
+            ? 'Type this code on nexapos.cc, then you get the NexaPOS download.'
+            : 'Type this code into NexaPOS, then you can pay for your license.';
         $minutes = self::CODE_MINUTES;
         return <<<HTML
         <div style="font-family: -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; background: #f7f7fb; padding: 32px 16px;">
           <div style="max-width: 460px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 32px 28px; text-align: center;">
             <div style="width: 44px; height: 44px; background: #4f46e5; border-radius: 12px; color: #ffffff; font-size: 20px; font-weight: 700; line-height: 44px; margin: 0 auto 14px;">N</div>
             <h1 style="font-size: 20px; color: #14141f; margin: 0 0 8px;">Confirm your email</h1>
-            <p style="color: #55556b; font-size: 15px; line-height: 1.5; margin: 0 0 20px;">Type this code into NexaPOS, then you can pay for your license.</p>
+            <p style="color: #55556b; font-size: 15px; line-height: 1.5; margin: 0 0 20px;">$whatNext</p>
             <div style="font-size: 34px; font-weight: 700; letter-spacing: 8px; color: #4f46e5; background: #f0efff; border-radius: 10px; padding: 14px 0; margin: 0 0 20px;">$spaced</div>
             <p style="color: #999999; font-size: 12px; line-height: 1.5; margin: 0;">It works for {$minutes} minutes. If you did not ask for it, ignore this email - nothing happens unless the code is entered.</p>
           </div>

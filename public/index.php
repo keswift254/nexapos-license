@@ -189,6 +189,88 @@ if ($action === 'health' && $method === 'GET') {
 }
 
 /**
+ * The website's email check (owner, 2026-12-13): nexapos.cc shows the download links only
+ * after the visitor has confirmed their email with a 4-digit code (EmailCheck, the same
+ * codes the app uses before paying). The browser is the "device": the page keeps a random
+ * id and sends it as browser_id; codes and confirmations are stored under "site-" + that id.
+ */
+function siteEmailDevice(array $body): ?string
+{
+    $browserId = trim((string) ($body['browser_id'] ?? ''));
+    return preg_match('/^[A-Za-z0-9_-]{16,58}$/', $browserId) === 1 ? 'site-' . $browserId : null;
+}
+
+/**
+ * Has the visitor proven [$email] is theirs - by the code they typed now, or by a code
+ * confirmed in this browser within the last day? Null when yes; otherwise the answer to
+ * send back (email_code_required tells the page to show the code step).
+ */
+function siteEmailProblem(PDO $pdo, array $config, array $body, string $email): ?array
+{
+    $device = siteEmailDevice($body);
+    $check = new EmailCheck($pdo, $config);
+    $code = trim((string) ($body['code'] ?? ''));
+    if ($device !== null && $code !== '') {
+        [$payload, $status] = $check->verify(['device_id' => $device, 'email' => $email, 'code' => $code]);
+        if ($status === 200 && ($payload['confirmed'] ?? false) === true) {
+            return null;
+        }
+        return [$payload + ['email_code_required' => true], $status];
+    }
+    if ($device !== null && $check->confirmedRecently($email, $device)) {
+        return null;
+    }
+    return [['success' => false, 'email_code_required' => true, 'message' => 'Confirm your email with the 4-digit code we email you first.'], 422];
+}
+
+/** One more registration or lookup from this connection - false once it made 5 in the last hour. */
+function leadAttemptAllowed(PDO $pdo): bool
+{
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    if ($ip === '') {
+        return true;
+    }
+    $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+    $recent->execute([$ip]);
+    if ((int) $recent->fetchColumn() >= 5) {
+        return false;
+    }
+    $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)')->execute([$ip]);
+    return true;
+}
+
+/**
+ * The website asks for a code. purpose "register" (the Get NexaPOS form) mails a code to
+ * any address; purpose "lookup" (Already registered?) first checks the email is on file -
+ * which the lookup always told, and still under the same per-connection limit - so no code
+ * is mailed for an address that would lead nowhere. confirmed:true = this browser already
+ * confirmed this email today, no code needed.
+ */
+if ($action === 'site_email_code' && $method === 'POST') {
+    $body = requestBody();
+    $email = strtolower(trim((string) ($body['email'] ?? '')));
+    $device = siteEmailDevice($body);
+    if ($device === null) {
+        jsonResponse(['success' => false, 'message' => 'Reload the page and try again.'], 422);
+    }
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        jsonResponse(['success' => false, 'message' => 'Enter a valid email address.'], 422);
+    }
+    if (($body['purpose'] ?? '') === 'lookup') {
+        if (!leadAttemptAllowed($pdo)) {
+            jsonResponse(['success' => false, 'message' => 'Too many attempts from this connection. Try again later.'], 429);
+        }
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM leads WHERE email = ?');
+        $stmt->execute([$email]);
+        if ((int) $stmt->fetchColumn() === 0) {
+            jsonResponse(['success' => false, 'message' => "We don't have that email on file. Register below instead."], 404);
+        }
+    }
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->send(['device_id' => $device, 'email' => $email], callerIp(), true);
+    jsonResponse($payload, $status);
+}
+
+/**
  * Public registration from the marketing/download site - a lead, not a
  * gate. See leads' own schema comment: purchase and key issuance stay
  * manual, this just tells the vendor who downloaded and how to follow
@@ -213,6 +295,13 @@ if ($action === 'register_lead' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Enter a valid phone number starting with 07 or 01 (10 digits).'], 422);
     }
 
+    // The email must be confirmed with a code first (see siteEmailProblem) - before the
+    // per-connection limit below, so a mistyped code does not use up a registration.
+    $problem = siteEmailProblem($pdo, $licenseConfig, $body, $email);
+    if ($problem !== null) {
+        jsonResponse($problem[0], $problem[1]);
+    }
+
     // This is the one action on this server callable cross-origin by
     // anyone (see the CORS comment above) with no auth of any kind - and
     // a successful call sends two real emails (vendor notification +
@@ -221,15 +310,8 @@ if ($action === 'register_lead' && $method === 'POST') {
     // vendor's inbox. leads.email being UNIQUE already stops the same
     // address being hit twice; this stops the same submitter from just
     // moving on to a new address each time.
-    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-    if ($ip !== '') {
-        $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
-        $recent->execute([$ip]);
-        if ((int) $recent->fetchColumn() >= 5) {
-            jsonResponse(['success' => false, 'message' => 'Too many registrations from this connection. Try again later.'], 429);
-        }
-        $log = $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)');
-        $log->execute([$ip]);
+    if (!leadAttemptAllowed($pdo)) {
+        jsonResponse(['success' => false, 'message' => 'Too many registrations from this connection. Try again later.'], 429);
     }
 
     // leads.email is UNIQUE - catching the constraint violation is the
@@ -240,7 +322,9 @@ if ($action === 'register_lead' && $method === 'POST') {
         $insert->execute([$name, $email, $businessName !== '' ? $businessName : null, $phone]);
     } catch (\PDOException $e) {
         if ((int) $e->getCode() === 23000) {
-            jsonResponse(['success' => false, 'message' => 'This email is already registered. Check your inbox, or contact us on WhatsApp if you need help.'], 409);
+            // Already registered - and the visitor has just proven the email is theirs, so
+            // they simply get the downloads (no second welcome email).
+            jsonResponse(['success' => true, 'already_registered' => true]);
         }
         throw $e;
     }
@@ -301,21 +385,12 @@ if ($action === 'check_lead' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Enter a valid email address.'], 422);
     }
 
-    // Shares register_lead's own IP throttle pool (same table, same
-    // limit) rather than a separate counter - confirming/denying
-    // whether an email is registered is itself a small enumeration
-    // surface worth rate limiting, same spirit as that existing check,
-    // and a combined per-IP budget across both lead actions is simpler
-    // than maintaining two.
-    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-    if ($ip !== '') {
-        $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
-        $recent->execute([$ip]);
-        if ((int) $recent->fetchColumn() >= 5) {
-            jsonResponse(['success' => false, 'message' => 'Too many attempts from this connection. Try again later.'], 429);
-        }
-        $log = $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)');
-        $log->execute([$ip]);
+    // Only for the person who owns the email: the code mailed by site_email_code (which
+    // also carries the per-connection limit this lookup used to have), or this browser
+    // confirmed it today.
+    $problem = siteEmailProblem($pdo, $licenseConfig, $body, $email);
+    if ($problem !== null) {
+        jsonResponse($problem[0], $problem[1]);
     }
 
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM leads WHERE email = ?');

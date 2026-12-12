@@ -997,6 +997,74 @@ r=$(post checkout_start "{\"device_id\":\"$EDEV\",\"plan_id\":\"m6\",\"email\":\
 check "switch ON: a confirmation older than a day must be done again" "$(jget "$r" email_code_required)" "true"
 rm -f "$REQFLAG"
 
+section "website email check: nexapos.cc shows the downloads only after a 4-digit code (2026-12-13)"
+sql "DELETE FROM $DB.lead_attempts; UPDATE $DB.license_email_codes SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1';"
+BID="browserA${TS}xyz"; BID2="browserB${TS}xyz"; BID3="browserC${TS}xyz"
+SEMAIL="site-$TS@example.com"
+lead() { post register_lead "{\"name\":\"Ann\",\"email\":\"$1\",\"business_name\":\"Ann Shop\",\"phone\":\"0712345678\",\"browser_id\":\"$2\",\"code\":\"$3\"}"; }
+r=$(post register_lead "{\"name\":\"Ann\",\"email\":\"$SEMAIL\",\"phone\":\"0712345678\"}")
+check "register without a code (old page): refused, the page is told to ask for the code" "$(jget "$r" email_code_required)" "true"
+check "...nothing was registered" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "0"
+check "...and no welcome email" "$(mail_count "$SEMAIL")" "0"
+r=$(post site_email_code "{\"browser_id\":\"short\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "send: a bad browser id is refused" "$r" "Reload the page"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"not-an-email\",\"purpose\":\"register\"}")
+check "send: a bad email is refused" "$r" "valid email"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "send (register): a code is emailed" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/false"
+SC=$(ecode "$SEMAIL")
+check "send: 4 digits" "${#SC}" "4"
+check "send: the email says to type it on the website" "$(jget "$(mail_last "$SEMAIL")" text)" "Type it on nexapos.cc"
+check "send: ...in the HTML too" "$(jget "$(mail_last "$SEMAIL")" html)" "on nexapos.cc"
+check_not "send: the response never carries the code" "$r" "\"$SC\""
+check "DB: stored under site- + the browser id" "$(sql "SELECT COUNT(*) FROM $DB.license_email_codes WHERE device_id='site-$BID';")" "1"
+WS=$([ "$SC" = "1111" ] && echo 2222 || echo 1111)
+r=$(lead "$SEMAIL" "$BID" "$WS")
+check "register with a wrong code: refused" "$r" "not right"
+check "...and the page keeps the code step" "$(jget "$r" email_code_required)" "true"
+check "...nothing registered" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "0"
+r=$(lead "$SEMAIL" "$BID2" "$SC")
+check "register with the right code but from ANOTHER browser: refused" "$r" "not right"
+r=$(lead "$SEMAIL" "$BID" "$SC")
+check "register with the right code: registered" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/"
+check "DB: the lead is saved once" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "1"
+check "the welcome email is sent" "$(jget "$(mail_last "$SEMAIL")" subject)" "Welcome to NexaPOS"
+N=$(mail_count "$SEMAIL")
+r=$(lead "$SEMAIL" "$BID" "")
+check "register again in the same browser today (no code): just the downloads" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/true"
+check "...no second welcome email" "$(mail_count "$SEMAIL")" "$N"
+r=$(lead "$SEMAIL" "$BID3" "")
+check "the same email from a new browser needs its own code" "$(jget "$r" email_code_required)" "true"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "asking again in the confirmed browser: no new code needed" "$(jget "$r" confirmed)" "true"
+check "...and no email" "$(mail_count "$SEMAIL")" "$N"
+
+# Already registered? (lookup)
+r=$(post site_email_code "{\"browser_id\":\"$BID3\",\"email\":\"nobody-$TS@example.com\",\"purpose\":\"lookup\"}")
+check "lookup: an email not on file is told so" "$r" "don't have that email"
+check "...and no code is mailed to it" "$(mail_count "nobody-$TS@example.com")" "0"
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\"}")
+check "lookup without a code: refused (nobody can test emails without the inbox)" "$(jget "$r" email_code_required)" "true"
+r=$(post check_lead "{\"email\":\"$SEMAIL\"}")
+check "lookup from the old page (no browser id): refused" "$(jget "$r" email_code_required)" "true"
+r=$(post site_email_code "{\"browser_id\":\"$BID3\",\"email\":\"$SEMAIL\",\"purpose\":\"lookup\"}")
+check "lookup: a code is emailed for a registered email" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/false"
+LC2=$(ecode "$SEMAIL")
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\",\"code\":\"$LC2\"}")
+check "lookup with the right code: the downloads" "$(jget "$r" success)" "true"
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\"}")
+check "lookup again in that browser today: no code needed" "$(jget "$r" success)" "true"
+r=$(post check_lead "{\"email\":\"check@example.com\",\"browser_id\":\"$EDEV\"}")
+check "an email confirmed in the APP does not count on the website" "$(jget "$r" email_code_required)" "true"
+r=$(post checkout_start "{\"device_id\":\"site-$BID\",\"plan_id\":\"m3\",\"email\":\"$SEMAIL\"}")
+check "(switch OFF) a website confirmation is not an app device either - nothing special happens" "$(jget "$r" success)" "true"
+echo on > "$REQFLAG"
+r=$(post checkout_start "{\"device_id\":\"dev-site-x-$TS\",\"plan_id\":\"m3\",\"email\":\"$SEMAIL\"}")
+check "switch ON: a website confirmation does not let an app device pay unconfirmed" "$(jget "$r" email_code_required)" "true"
+rm -f "$REQFLAG"
+for i in 1 2 3 4 5 6; do r=$(post site_email_code "{\"browser_id\":\"$BID2\",\"email\":\"nobody2-$TS@example.com\",\"purpose\":\"lookup\"}"); done
+check "lookups are limited per connection (5 an hour, shared with registrations)" "$r" "Too many attempts"
+
 section "signed releases: set_latest_version stores the signature, latest_version serves it"
 SIG='OS+ifipPSr5nQzJYDfvd5KlR79MYveX+//57K8Rhf1rsNtk3O7e3vtdQ8l14r/vEjn6KbWhvFN/XkGkqIyPoCQ=='
 H64=ab220a797bdad6b1b37c7cfcdf5129ac93a42a4c13cd9b28f57d69bf57b37d5a
