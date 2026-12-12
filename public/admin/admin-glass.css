@@ -1,65 +1,49 @@
-/* NexaPOS glass design for the admin pages (owner, 2026-12-13): the same black-and-gold flowing background and
-   frosted glass cards as nexapos.cc. Loaded after each page's own styles; it changes colours and surfaces only - no
-   layout or behaviour. Served from this folder because the admin pages only allow their own files. */
+/* NexaPOS glass design for the admin pages (owner, 2026-12-13): the same flowing indigo background and frosted glass
+   cards as nexapos.cc, in the pages' own NexaPOS indigo colours (owner: keep the original colours so it matches the
+   app). Light or dark follows the computer, as before. Loaded after each page's own styles; surfaces and shapes only -
+   no layout or behaviour. Served from this folder because the admin pages only allow their own files. */
 
-:root, :root:root {
-  color-scheme: dark;
-  --bg: #050505;
-  --bg-accent: none;
-  --card-bg: rgba(18, 17, 15, 0.82);
-  --card-border: rgba(255, 255, 255, 0.11);
-  --text: #f6f4ef;
-  --muted: #b4afa3;
-  --field-bg: rgba(0, 0, 0, 0.38);
-  --field-border: rgba(255, 255, 255, 0.13);
-  --field-focus: #f7c531;
-  --accent: #f7c531;
-  --accent-hover: #ffd85c;
-  --accent-soft: rgba(247, 197, 49, 0.14);
-  --accent-soft-text: #ffd85c;
-  --danger: #e5484d;
-  --danger-hover: #f2555a;
-  --danger-soft: rgba(229, 72, 77, 0.16);
-  --danger-soft-text: #ffb1b1;
-  --success-soft: rgba(52, 199, 89, 0.15);
-  --success-text: #8ee6a5;
-  --err-soft: rgba(229, 72, 77, 0.16);
-  --err-text: #ffb1b1;
-  --warn-soft: rgba(247, 197, 49, 0.13);
-  --warn-text: #ffd85c;
-  --row-border: rgba(255, 255, 255, 0.07);
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.8);
-  --shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.45), 0 24px 48px -20px rgba(0, 0, 0, 0.9);
-  --glass: linear-gradient(150deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.015) 45%), rgba(14, 13, 11, 0.58);
-  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+:root {
+  --glass: linear-gradient(150deg, rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.55) 55%), rgba(255, 255, 255, 0.35);
+  --glass-border: rgba(255, 255, 255, 0.85);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --field-glass: rgba(255, 255, 255, 0.72);
+  --glow: rgba(79, 70, 229, 0.45);
+  --page-bg: #eef0fa url("glass-bg-light.svg") center / cover no-repeat;
   --cut: 20px;
 }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --glass: linear-gradient(150deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02) 45%), rgba(17, 19, 34, 0.6);
+    --glass-border: rgba(255, 255, 255, 0.1);
+    --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --field-glass: rgba(0, 0, 0, 0.3);
+    --glow: rgba(99, 102, 241, 0.6);
+    --page-bg: #07080f url("glass-bg.svg") center / cover no-repeat;
+  }
+}
 
-html { background: #050505; }
-body { background: transparent; color: var(--text); }
+body { background: transparent; }
 body::before {
   content: ""; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: -1;
-  background: #050505 url("glass-bg.svg") center / cover no-repeat;
+  background: var(--page-bg);
 }
-::selection { background: rgba(247, 197, 49, 0.35); }
-a { color: var(--accent); }
 
-/* Headings: white with a gold word */
-h1 .gold, .gold { color: var(--accent); }
-.page-head .logo { filter: drop-shadow(0 0 10px rgba(247, 197, 49, 0.45)); }
+/* A word of the heading in the accent colour */
+h1 .gold { color: var(--accent); }
 
 /* Frosted glass cards and tiles */
 .card, .tile {
   background: var(--glass);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
-  border: 1px solid var(--card-border);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid var(--glass-border);
   box-shadow: var(--shadow), var(--glass-edge);
 }
-.card:hover { box-shadow: var(--shadow-hover), var(--glass-edge); }
-button.tile:hover:not(:disabled) { background: var(--glass); border-color: rgba(247, 197, 49, 0.55); }
+.card:hover { box-shadow: var(--shadow-hover, var(--shadow)), var(--glass-edge); }
+button.tile:hover:not(:disabled) { background: var(--glass); }
 
-/* The sign-in card (dashboard) and the generator's cards: cut top-left and bottom-right corners with a gold line */
+/* The sign-in card (dashboard) and the generator's cards: cut top-left and bottom-right corners with an accent line */
 #setupCard, body.generator .card {
   position: relative;
   border-radius: 6px;
@@ -68,40 +52,21 @@ button.tile:hover:not(:disabled) { background: var(--glass); border-color: rgba(
 }
 #setupCard::before, #setupCard::after, body.generator .card::before, body.generator .card::after {
   content: ""; position: absolute; width: calc(var(--cut) * 1.42); height: 1px; pointer-events: none;
-  background: linear-gradient(90deg, rgba(247, 197, 49, 0), rgba(247, 197, 49, 0.9), rgba(247, 197, 49, 0));
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
 }
 #setupCard::before, body.generator .card::before { top: 0; left: 0; transform-origin: 0 0; transform: translate(0, var(--cut)) rotate(-45deg); }
 #setupCard::after, body.generator .card::after { right: 0; bottom: 0; transform-origin: 100% 100%; transform: translate(0, calc(var(--cut) * -1)) rotate(-45deg); }
 #setupCard { padding: 28px 26px 26px; }
 
-/* Fields: dark glass, gold focus glow */
-input, select, textarea { background: var(--field-bg); border-color: var(--field-border); color: var(--text); }
-input:focus, select:focus, textarea:focus { border-color: var(--field-focus); box-shadow: 0 0 0 3px rgba(247, 197, 49, 0.18); }
-input::placeholder, textarea::placeholder { color: rgba(246, 244, 239, 0.36); }
-select option { background: #15140f; color: var(--text); }
-input[type=checkbox], input[type=radio] { accent-color: #f7c531; }
+/* Fields: see-through, with the page's own focus ring */
+.card input:not([type=checkbox]):not([type=radio]), .card select, .card textarea { background: var(--field-glass); }
 
-/* Main buttons: gold with dark writing and a soft glow; the page's other button styles keep their own colours */
-button { background: linear-gradient(180deg, #ffd65a, #f2b818); color: #141109; }
-button:hover:not(:disabled) { background: linear-gradient(180deg, #ffe07a, #f7c531); box-shadow: 0 10px 24px -12px rgba(247, 197, 49, 0.85); }
+/* The sign-in button: full width with an arrow and a soft indigo glow */
+#loadBtn { width: 100%; padding: 13px; margin-top: 4px; font-size: 15px; box-shadow: 0 12px 28px -12px var(--glow); }
 #loadBtn::after { content: "  \2192"; }
-#loadBtn { width: 100%; padding: 13px; margin-top: 4px; font-size: 15px; }
 #lastLoaded:empty { display: none; }
-button.danger, .delete-btn { background: var(--danger); color: #fff; }
-button.danger:hover:not(:disabled), .delete-btn:hover:not(:disabled) { background: var(--danger-hover); box-shadow: none; }
-button.secondary, .copy-btn, #refreshBtn { background: var(--accent-soft); color: var(--accent-soft-text); }
-button.secondary:hover:not(:disabled), .copy-btn:hover:not(:disabled), #refreshBtn:hover:not(:disabled) { background: rgba(247, 197, 49, 0.24); box-shadow: none; }
-.icon-btn, .secondary-btn, .th-sort, .chip { box-shadow: none; }
-.icon-btn:hover:not(:disabled), .secondary-btn:hover:not(:disabled), .th-sort:hover:not(:disabled) { box-shadow: none; }
-.chip.on { background: var(--accent); border-color: var(--accent); color: #141109; }
-
-/* Tables and dialogs */
-th { color: var(--muted); }
-tbody tr:hover { background: rgba(247, 197, 49, 0.05); }
-dialog { background: rgba(16, 15, 13, 0.97); color: var(--text); border: 1px solid var(--card-border); }
-dialog::backdrop { background: rgba(0, 0, 0, 0.65); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
-details.card > summary:hover { background: rgba(255, 255, 255, 0.03); }
+body.generator #generateBtn { box-shadow: 0 12px 28px -12px var(--glow); }
 
 @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-  .card, .tile { background: rgba(20, 19, 16, 0.95); }
+  .card, .tile { background: var(--card-bg); }
 }
