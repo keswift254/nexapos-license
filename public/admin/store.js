@@ -80,6 +80,21 @@ function say(id, kind, text) {
   box.className = 'msg' + (kind && text ? ' ' + kind : '');
 }
 function imageUrl(id) { return API + '?action=store_image&id=' + encodeURIComponent(id); }
+
+/** A customer's review photo, loaded with the admin key (the public link shows it only while its review is shown). */
+function privatePhoto(id) {
+  const img = el('img', { alt: 'Review photo' });
+  const link = el('a', { target: '_blank', rel: 'noopener' }, [img]);
+  fetch(API + '?action=store_admin_image&id=' + encodeURIComponent(id), { headers: { 'X-Admin-Secret': adminSecret() }, cache: 'no-store' })
+    .then((res) => (res.ok ? res.blob() : null))
+    .then((blob) => {
+      if (!blob) { img.alt = 'Photo not found'; return; }
+      const url = URL.createObjectURL(blob);
+      img.src = url;
+      link.href = url;
+    }, () => { img.alt = 'Photo could not be loaded'; });
+  return link;
+}
 function pill(status, words) { return el('span', { class: 'pill ' + status, text: words || STATUS_LABEL[status] || status }); }
 
 // ---- the admin secret ----------------------------------------------------------------------------------------------------
@@ -638,7 +653,7 @@ async function loadReviews() {
       el('td', { text: '★'.repeat(r.rating) + '☆'.repeat(5 - r.rating) }),
       el('td', {}, [
         el('div', { class: 'pre', text: r.auto ? 'Automatic rating (no review within 5 days of delivery)' : (r.body || '(no text)') }),
-        (r.images || []).length ? el('div', { class: 'review-photos' }, r.images.map((id) => el('a', { href: imageUrl(id), target: '_blank', rel: 'noopener' }, [el('img', { src: imageUrl(id), alt: 'Review photo' })]))) : null,
+        (r.images || []).length ? el('div', { class: 'review-photos' }, r.images.map((id) => privatePhoto(id))) : null,
         el('div', { class: 'muted small', text: [r.username ? '@' + r.username + ' (shown as ' + r.shown_as + ')' : '', r.name, r.email].filter(Boolean).join(' · ') }),
       ]),
       el('td', {}, [pill(r.status, r.status === 'visible' ? 'Shown' : 'Hidden')]),
@@ -733,8 +748,8 @@ async function savePastSale() {
   button.disabled = false;
   if (!data.success) { say('pastMsg', 'err', data.message || 'It could not be saved.'); return; }
   document.getElementById('pastDialog').close();
+  await loadOrders();   // (it clears the orders message, so the note comes after)
   say('ordersMsg', 'ok', 'Saved as order ' + data.order.number + (body.invite ? ' - the buyer was emailed an invitation to review.' : '.'));
-  loadOrders();
   refreshOverview();
 }
 

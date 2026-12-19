@@ -26,14 +26,22 @@ use License\Services\Store;
 use License\Services\TrialRefused;
 use License\Services\Trials;
 
-function jsonResponse(array $payload, int $status = 200): void
+function jsonResponse(array $payload, int $status = 200, int $publicSeconds = 0): void
 {
     while (ob_get_level() > 0) {
         ob_end_clean();
     }
     http_response_code($status);
     header('Content-Type: application/json');
-    header('Cache-Control: no-store, max-age=0');
+    if ($publicSeconds > 0 && $status === 200) {
+        // (2026-12-19) the same answer for every visitor (the shop's items): browsers and the LiteSpeed server may keep it
+        // for a few seconds, so many visitors at once do not each ask the database. Never used for anything personal.
+        header('Cache-Control: public, max-age=' . $publicSeconds);
+        header('X-LiteSpeed-Cache-Control: public,max-age=' . $publicSeconds);
+    } else {
+        header('Cache-Control: no-store, max-age=0');
+        header('X-LiteSpeed-Cache-Control: no-cache');
+    }
     echo json_encode($payload);
     exit;
 }
@@ -1424,21 +1432,28 @@ if (str_starts_with($action, 'store_')) {
     $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig));
     $body = $method === 'POST' ? requestBody() : [];
 
-    if ($action === 'store_image' && $method === 'GET') {
-        $image = $store->image((int) ($_GET['id'] ?? 0));
+    if (($action === 'store_image' || $action === 'store_admin_image') && $method === 'GET') {
+        $owner = $action === 'store_admin_image';
+        if ($owner) {
+            requireAdmin($licenseConfig);
+        }
+        $image = $store->image((int) ($_GET['id'] ?? 0), $owner);
         while (ob_get_level() > 0) {
             ob_end_clean();
         }
         if ($image === null) {
             http_response_code(404);
+            header('Cache-Control: no-store');
             header('Content-Type: text/plain');
             echo 'Not found';
             exit;
         }
-        // a photo never changes under its id: kept by browsers for a year; never run as anything but a picture
+        // a photo never changes under its id: the owner's photos are kept by browsers for a year; a customer's review photo
+        // for an hour (a review the owner hides takes its photos away soon); one seen through the admin key is never kept
+        // by anyone in between. Never run as anything but a picture.
         header_remove('Access-Control-Allow-Methods');
         header('Content-Type: ' . $image['mime']);
-        header('Cache-Control: public, max-age=31536000, immutable');
+        header($owner ? 'Cache-Control: private, no-store' : ($image['customer'] ? 'Cache-Control: public, max-age=3600' : 'Cache-Control: public, max-age=31536000, immutable'));
         header('X-Content-Type-Options: nosniff');
         header("Content-Security-Policy: default-src 'none'; sandbox");
         header('Content-Length: ' . strlen($image['bytes']));
@@ -1447,11 +1462,11 @@ if (str_starts_with($action, 'store_')) {
     }
     if ($action === 'store_products' && $method === 'GET') {
         [$payload, $status] = $store->products();
-        jsonResponse($payload, $status);
+        jsonResponse($payload, $status, 30);
     }
     if ($action === 'store_product' && $method === 'GET') {
         [$payload, $status] = $store->product((int) ($_GET['id'] ?? 0));
-        jsonResponse($payload, $status);
+        jsonResponse($payload, $status, 30);
     }
     if ($action === 'store_sign_in_code' && $method === 'POST') {
         [$payload, $status] = $store->signInCode($body, callerIp());

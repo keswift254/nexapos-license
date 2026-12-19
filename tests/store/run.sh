@@ -215,6 +215,10 @@ r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":6}"); check "6 stars
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":4,\"body\":\"Prints well <b>fast</b>\"}"); check "a review" "$(jget "$r" success)" "true"
 r=$(cpost store_upload_review_image "{\"data\":\"$PNG\"}"); RP1=$(jget "$r" id); check "a customer adds a photo for a review" "$(jget "$r" success)" "true"
 RP2=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id)
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "a customer's photo not yet on a review is not public (no picture hosting)" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_admin_image&id=$RP1"); check "...the admin link needs the secret" "$code" "401"
+code=$(curl -s -o /dev/null -w "%{http_code}" -H "X-Admin-Secret: $SECRET" "$LI?action=store_admin_image&id=$RP1"); check "...the owner can see it" "$code" "200"
+h=$(curl -s -D - -o /dev/null -H "X-Admin-Secret: $SECRET" "$LI?action=store_admin_image&id=$RP1"); check "...never kept in between" "$h" "private, no-store"
 r=$(curl -s -X POST "$LI?action=store_upload_review_image" -H "Content-Type: application/json" -d "{\"data\":\"$PNG\"}"); check "...only when signed in" "$r" "Sign in again"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":5,\"body\":\"x\",\"images\":[$IMG1]}"); check "a product's photo cannot go on a review" "$r" "could not be found"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":5,\"body\":\"x\",\"images\":[1,2,3,4,5]}"); check "at most 4 photos" "$r" "At most 4 photos"
@@ -230,11 +234,16 @@ UN=$(jget "$(cget store_me)" customer.username); check "the customer has a usern
 check "...the review shows it partly hidden" "$(jget "$r" product.review_list.0.name)" "bu•••${UN: -2}"
 check_not "...never the email" "$r" "buyer@example.com"; check_not "...nor the name" "$r" "Wanjiru"; check_not "...nor the whole username" "$r" "$UN"
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "the review photo is served" "$code" "200"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_image&id=$RP1"); check "...kept for an hour only" "$h" "max-age=3600"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_image&id=$IMG1"); check "a product photo is kept for a year" "$h" "max-age=31536000, immutable"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_products"); check "the shop's items may be kept 30 seconds" "$h" "public, max-age=30"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_my_orders" -H "Authorization: Bearer $TOKEN"); check "...a customer's own orders never" "$h" "no-store"
 r=$(cget store_my_orders); check "the customer's own review comes back with its photos" "$(jget "$r" reviewable.0.images)" "[$RP2,$RP1]"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":5,\"body\":\"Prints well, fast\",\"images\":[$RP1]}"); check "a photo taken off the review is deleted" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id = $RP2")" "0"
 r=$(cpost store_save_review "{\"product_id\":$P2,\"rating\":5}"); check "the scanner was not delivered: no review" "$r" "once it has been delivered"
 RID=$(sql "SELECT id FROM $DB.store_reviews LIMIT 1")
 r=$(apost store_admin_review "{\"id\":$RID,\"do\":\"hide\"}"); r=$(get store_product "id=$P1"); check "a hidden review is not shown" "$(jget "$r" product.reviews)" "0"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "...nor its photo" "$code" "404"
 r=$(aget store_admin_reviews); check "the owner still sees it" "$r" '"status":"hidden"'
 check "...with its photo" "$(jget "$r" reviews.0.images)" "[$RP1]"; check "...and the whole username" "$(jget "$r" reviews.0.username)" "$UN"
 r=$(apost store_admin_review "{\"id\":$RID,\"do\":\"delete\"}"); check "deleted" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews")" "0"
@@ -294,6 +303,9 @@ check "...paid by M-Pesa" "$(jget "$r" orders.0.receipt.method)" "M-Pesa"; check
 r=$(aget store_admin_orders "q=$NM1"); check "the owner sees the M-Pesa payment on the order" "$(jget "$r" orders.0.mpesa.0.code)" "QAB1CDE2FG"
 check "...matched automatically" "$(jget "$r" orders.0.mpesa.0.how)" "auto"
 r=$(apost store_admin_check_mpesa '{}'); check "checking again pays nothing twice" "$(jget "$r" matched)" "0"
+sql "UPDATE $DB.store_settings SET value = UNIX_TIMESTAMP() WHERE name = 'mpesa_checked_at'"
+r=$(cpost store_check_order "{\"number\":\"$(sql "SELECT number FROM $DB.store_orders ORDER BY id DESC LIMIT 1")\"}")
+check "a customer's check right after another does not ask the sync server again" "$(sql "SELECT value > UNIX_TIMESTAMP() - 5 FROM $DB.store_settings WHERE name = 'mpesa_checked_at'")" "1"
 check "...one record" "$(sql "SELECT COUNT(*) FROM $DB.store_mpesa WHERE code='QAB1CDE2FG'")" "1"
 
 NM2=$(order_confirmed); NM3=$(order_confirmed)

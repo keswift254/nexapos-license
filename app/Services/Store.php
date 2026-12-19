@@ -73,7 +73,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v3_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v4_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -558,12 +558,20 @@ final class Store
     }
 
     /** @return array{mime: string, bytes: string}|null */
-    public function image(int $id): ?array
+    /**
+     * A photo for everyone: the owner's photos (products), and a customer's photo only once it is on a review that is shown.
+     * A customer's photo that was never posted, or is on a hidden review, is not served (the shop cannot be used to host
+     * pictures, and a hidden review's photo is hidden too). $owner = the admin page, which sees every photo.
+     */
+    public function image(int $id, bool $owner = false): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT mime, bytes FROM store_images WHERE id = ?');
+        $stmt = $this->pdo->prepare(
+            'SELECT i.mime, i.bytes, i.customer_id FROM store_images i LEFT JOIN store_reviews r ON r.id = i.review_id
+             WHERE i.id = ?' . ($owner ? '' : " AND (i.customer_id IS NULL OR r.status = 'visible')")
+        );
         $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $row ? ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes']] : null;
+        return $row ? ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes'], 'customer' => $row['customer_id'] !== null] : null;
     }
 
     // ---- signing in ---------------------------------------------------------------------------------------------------
@@ -1354,14 +1362,16 @@ final class Store
      * Matches the till phone's new payments to orders waiting for payment, when certain. At most every 30 seconds
      * (any page that shows orders asks); [$force] asks now. @return int orders marked paid
      */
-    public function matchMpesa(bool $force = false): int
+    public function matchMpesa(bool $force = false, bool $owner = false): int
     {
         $shopId = $this->inboxShopId();
         if ($shopId <= 0) {
             return 0;
         }
         $last = (int) ($this->setting('mpesa_checked_at') ?? 0);
-        if (!$force && time() - $last < self::MPESA_CHECK_EVERY_SECONDS) {
+        // a customer waiting on their order asks sooner (5 s), but never more: many customers, or one asking in a loop,
+        // cannot make this server ask the sync server more than once every 5 seconds
+        if (!$owner && time() - $last < ($force ? 5 : self::MPESA_CHECK_EVERY_SECONDS)) {
             return 0;
         }
         $this->saveSetting('mpesa_checked_at', (string) time());
@@ -1573,7 +1583,7 @@ final class Store
         if ($this->inboxShopId() <= 0) {
             return self::fail('Choose the shop whose till phone receives the website payments first (Settings).');
         }
-        return [['success' => true, 'matched' => $this->matchMpesa(true)], 200];
+        return [['success' => true, 'matched' => $this->matchMpesa(true, true)], 200];
     }
 
     /** The owner types an M-Pesa code on an order (a payment the automatic check was not sure about). @return array{0: array, 1: int} */
