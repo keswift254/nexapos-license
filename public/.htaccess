@@ -18,7 +18,7 @@ Redirect 301 /generator.html /admin/generator.html
 
     # The admin pages hold the admin secret. Only their own script files may run (no inline script, no
     # onclick="..."), they may only talk to NexaPOS's own servers and download hosts, and no other site may frame them.
-    <FilesMatch "^(dashboard|generator)\.html$">
+    <FilesMatch "^(dashboard|generator|store)\.html$">
         Header always set Content-Security-Policy "default-src 'none'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' https://license.nexapos.cc https://sync.nexapos.cc https://pub-2a7877d5b6bf40a18da4c1d6ed977081.r2.dev https://nexapos-downloads.condojuniur.workers.dev; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         Header always set X-Frame-Options "DENY"
         Header always set Referrer-Policy "no-referrer"

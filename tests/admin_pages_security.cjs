@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {execFileSync} = require('node:child_process');
 
-const pages = ['dashboard', 'generator'];
+const pages = ['dashboard', 'generator', 'store'];
 const read = (path) => fs.readFileSync(path, 'utf8');
 
 /** The source of one top-level function of a script, found by its name and matching braces. */
@@ -62,7 +62,7 @@ test('every control that had an inline handler is still wired to the same action
     generator: [
       'expiryPreset change onExpiryPresetChange()', 'durationPreset change onDurationPresetChange()', 'generateBtn click generateKey()',
       'revokeBtn click revokeKey()', 'unrevokeBtn click unrevokeLicense()', 'extendBtn click extendLicense()',
-      'setExpiryBtn click setLicenseExpiry()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
+      'setExpiryBtn click setLicenseExpiry()', 'setNeverExpiresBtn click setLicenseNeverExpires()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
       'moveBtn click moveLicense()', 'purchasesBtn click loadPurchases()', 'plansBtn click loadPlans()',
       'copyReleaseTextBtn click copyReleaseText()', 'publishSignature input showSignatureState()',
       ...['windowsInstaller:publishWindowsInstallerUrl', 'android:publishAndroidUrl', 'windowsLegacy:publishWindowsLegacyUrl',
@@ -75,6 +75,14 @@ test('every control that had an inline handler is still wired to the same action
       'publishIncludeLegacy change toggleLegacyPublish()', 'publishIncludePatches change togglePatchPublish()',
       'hashFilesBtn click hashBothPublishFiles()', 'publishBtn click publishVersion()',
       "resetAuthenticatorBtn click supportRecovery('reset_authenticator')", "supportAccessBtn click supportRecovery('issue_support_access')",
+    ],
+    store: [
+      'loadBtn click signIn()', "adminSecret keydown if (event.key === 'Enter') signIn()", 'signOutBtn click signOut()', 'refreshBtn click refresh()',
+      'orderFilter change loadOrders()', 'orderSearch input clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300)',
+      "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change showPaymentBox()', 'orderSaveBtn click saveOrder()',
+      'addProductBtn click openProduct(null)', "productDialogClose click document.getElementById('productDialog').close()",
+      "productPhotoBtn click document.getElementById('productPhotoFile').click()", 'productPhotoFile change addPhotos()',
+      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDeleteBtn click deleteProduct()',
     ],
   };
   for (const page of pages) {
@@ -144,7 +152,7 @@ test('the license host sends a strict CSP and frame ban for the admin pages, and
   assert.ok(scriptSrc && !/unsafe-inline|unsafe-eval|\*/.test(scriptSrc), `script-src is not strict: ${scriptSrc}`);
   assert.match(csp, /frame-ancestors 'none'/);
   assert.match(csp, /default-src 'none'/);
-  assert.match(htaccess, /FilesMatch "\^\(dashboard\|generator\)\\\.html\$"/);
+  assert.match(htaccess, /FilesMatch "\^\(dashboard\|generator\|store\)\\\.html\$"/);
   assert.match(htaccess, /X-Frame-Options "DENY"/);
   assert.match(htaccess, /Redirect 301 \/dashboard\.html \/admin\/dashboard\.html/);
   assert.match(htaccess, /Redirect 301 \/generator\.html \/admin\/generator\.html/);

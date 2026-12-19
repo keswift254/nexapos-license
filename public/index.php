@@ -22,6 +22,7 @@ use License\Services\Paystack;
 use License\Services\Plans;
 use License\Services\Purchases;
 use License\Services\Recovery;
+use License\Services\Store;
 use License\Services\TrialRefused;
 use License\Services\Trials;
 
@@ -1319,6 +1320,17 @@ if ($action === 'checkout_status' && ($method === 'POST' || $method === 'GET')) 
 }
 
 if ($action === 'paystack_webhook' && $method === 'POST') {
+    // A shop payment (nxs-...): the same signature check, then the shop records it.
+    $rawWebhook = (string) file_get_contents('php://input');
+    $webhookEvent = json_decode($rawWebhook, true);
+    if (is_array($webhookEvent) && preg_match('/^nxs-[0-9a-f]{20}$/', (string) ($webhookEvent['data']['reference'] ?? '')) === 1) {
+        $paystackForShop = new Paystack($licenseConfig);
+        if (!$paystackForShop->validSignature($rawWebhook, headerValue('X-Paystack-Signature'))) {
+            jsonResponse(['success' => false, 'message' => 'Bad signature.'], 401);
+        }
+        (new Store($pdo, $licenseConfig, $paystackForShop))->webhookEvent($webhookEvent);
+        jsonResponse(['success' => true]);
+    }
     // The raw body, exactly as sent: the signature is over these bytes, not over
     // whatever json_decode makes of them.
     [$payload, $status] = purchasesService($pdo, $licenseConfig)->webhook(
@@ -1402,6 +1414,104 @@ if ($action === 'transfer_license' && $method === 'POST') {
     requireAdmin($licenseConfig);
     [$payload, $status] = recoveryService($pdo, $licenseConfig)->transfer(requestBody(), callerIp());
     jsonResponse($payload, $status);
+}
+
+/**
+ * The nexapos.cc shop (Services/Store.php). The shop window and photos are public; a customer's own actions carry
+ * "Authorization: Bearer <token>" from store_sign_in; the owner's actions (store_admin_*) need the admin secret.
+ */
+if (str_starts_with($action, 'store_')) {
+    $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig));
+    $body = $method === 'POST' ? requestBody() : [];
+
+    if ($action === 'store_image' && $method === 'GET') {
+        $image = $store->image((int) ($_GET['id'] ?? 0));
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        if ($image === null) {
+            http_response_code(404);
+            header('Content-Type: text/plain');
+            echo 'Not found';
+            exit;
+        }
+        // a photo never changes under its id: kept by browsers for a year; never run as anything but a picture
+        header_remove('Access-Control-Allow-Methods');
+        header('Content-Type: ' . $image['mime']);
+        header('Cache-Control: public, max-age=31536000, immutable');
+        header('X-Content-Type-Options: nosniff');
+        header("Content-Security-Policy: default-src 'none'; sandbox");
+        header('Content-Length: ' . strlen($image['bytes']));
+        echo $image['bytes'];
+        exit;
+    }
+    if ($action === 'store_products' && $method === 'GET') {
+        [$payload, $status] = $store->products();
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_product' && $method === 'GET') {
+        [$payload, $status] = $store->product((int) ($_GET['id'] ?? 0));
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_in_code' && $method === 'POST') {
+        [$payload, $status] = $store->signInCode($body, callerIp());
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_in' && $method === 'POST') {
+        [$payload, $status] = $store->signIn($body);
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_out' && $method === 'POST') {
+        [$payload, $status] = $store->signOut(headerValue('Authorization'));
+        jsonResponse($payload, $status);
+    }
+
+    $customerActions = [
+        'store_me' => 'GET', 'store_update_me' => 'POST', 'store_place_order' => 'POST', 'store_my_orders' => 'GET',
+        'store_pay_order' => 'POST', 'store_check_order' => 'POST', 'store_cancel_order' => 'POST',
+        'store_save_review' => 'POST', 'store_delete_review' => 'POST',
+    ];
+    if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
+        $customer = $store->customerFor(headerValue('Authorization'));
+        if ($customer === null) {
+            jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'Sign in again.'], 401);
+        }
+        [$payload, $status] = match ($action) {
+            'store_me' => $store->me($customer),
+            'store_update_me' => $store->updateMe($customer, $body),
+            'store_place_order' => $store->placeOrder($customer, $body, callerIp()),
+            'store_my_orders' => $store->myOrders($customer),
+            'store_pay_order' => $store->payOrder($customer, $body),
+            'store_check_order' => $store->checkOrder($customer, $body),
+            'store_cancel_order' => $store->cancelOrder($customer, $body),
+            'store_save_review' => $store->saveReview($customer, $body),
+            'store_delete_review' => $store->deleteMyReview($customer, $body),
+        };
+        jsonResponse($payload, $status);
+    }
+
+    $adminActions = [
+        'store_admin_overview' => 'GET', 'store_admin_orders' => 'GET', 'store_admin_update_order' => 'POST',
+        'store_admin_products' => 'GET', 'store_admin_save_product' => 'POST', 'store_admin_delete_product' => 'POST',
+        'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
+        'store_admin_customers' => 'GET',
+    ];
+    if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
+        requireAdmin($licenseConfig);
+        [$payload, $status] = match ($action) {
+            'store_admin_overview' => $store->adminOverview(),
+            'store_admin_orders' => $store->adminOrders($_GET),
+            'store_admin_update_order' => $store->adminUpdateOrder($body),
+            'store_admin_products' => $store->adminProducts(),
+            'store_admin_save_product' => $store->adminSaveProduct($body),
+            'store_admin_delete_product' => $store->adminDeleteProduct($body),
+            'store_admin_upload_image' => $store->adminUploadImage($body),
+            'store_admin_reviews' => $store->adminReviews(),
+            'store_admin_review' => $store->adminReview($body),
+            'store_admin_customers' => $store->adminCustomers(),
+        };
+        jsonResponse($payload, $status);
+    }
 }
 
 jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);

@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>NexaPOS Shop Admin</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f2f3f8;
+    --card-bg: #ffffff;
+    --text: #14162b;
+    --muted: #6b7280;
+    --field-bg: #ffffff;
+    --field-border: #dfe2ec;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: #eef2ff;
+    --accent-soft-text: #3730a3;
+    --danger: #dc2626;
+    --danger-soft: #fee2e2;
+    --danger-soft-text: #991b1b;
+    --success-soft: #dcfce7;
+    --success-text: #166534;
+    --warn-soft: #fef9c3;
+    --warn-text: #854d0e;
+    --row-border: rgba(15, 23, 42, 0.08);
+    --shadow: 0 1px 2px rgba(15,23,42,0.04), 0 10px 24px -12px rgba(15,23,42,0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0c14; --card-bg: #161826; --text: #eceefa; --muted: #9aa0b4; --field-bg: #10121d; --field-border: rgba(255,255,255,0.12);
+      --accent: #6366f1; --accent-hover: #818cf8; --accent-soft: rgba(99,102,241,0.16); --accent-soft-text: #c7d2fe;
+      --danger: #f87171; --danger-soft: rgba(239,68,68,0.15); --danger-soft-text: #fca5a5;
+      --success-soft: rgba(34,197,94,0.15); --success-text: #86efac; --warn-soft: rgba(234,179,8,0.15); --warn-text: #fde047;
+      --row-border: rgba(255,255,255,0.08);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; color: var(--text); background: var(--bg); font: 15px/1.5 -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+  [hidden] { display: none !important; }
+  .page { max-width: 1200px; margin: 0 auto; }
+  .page-head { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
+  .page-head .logo { font-size: 30px; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; }
+  h2 { margin: 0 0 10px; font-size: 18px; }
+  .sub { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+  .sub a { color: var(--accent); }
+  .card { background: var(--card-bg); border-radius: 14px; padding: 18px; margin-bottom: 16px; box-shadow: var(--shadow); }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 5px; }
+  label.check { display: flex; gap: 8px; align-items: center; font-weight: 400; }
+  input, select, textarea { width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--field-border); background: var(--field-bg); color: var(--text); font: inherit; }
+  label.check input { width: auto; }
+  textarea { min-height: 80px; resize: vertical; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+  button { font: inherit; font-weight: 600; border-radius: 9px; border: 1px solid transparent; padding: 8px 14px; cursor: pointer; background: var(--accent); color: #fff; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: 0.55; cursor: default; }
+  button.ghost { background: transparent; color: var(--text); border-color: var(--field-border); }
+  button.ghost:hover:not(:disabled) { background: var(--accent-soft); }
+  button.danger { background: transparent; color: var(--danger); border-color: var(--field-border); }
+  button.danger:hover:not(:disabled) { background: var(--danger-soft); }
+  button.small { padding: 5px 10px; font-size: 13px; }
+  .msg { font-size: 14px; margin-top: 10px; min-height: 1em; }
+  .msg.err { color: var(--danger); }
+  .msg.ok { color: var(--success-text); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .grow { flex: 1; min-width: 180px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile { background: var(--card-bg); border-radius: 12px; padding: 14px; box-shadow: var(--shadow); border: 0; color: var(--text); text-align: left; cursor: pointer; }
+  .tile .n { font-size: 24px; font-weight: 700; display: block; }
+  .tile .w { font-size: 13px; color: var(--muted); }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  .tabs button { background: var(--card-bg); color: var(--muted); border-color: var(--field-border); border-radius: 999px; }
+  .tabs button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 8px; border-bottom: 1px solid var(--row-border); }
+  td { padding: 10px 8px; border-bottom: 1px solid var(--row-border); vertical-align: top; }
+  tr.click { cursor: pointer; }
+  tr.click:hover td { background: var(--accent-soft); }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: var(--accent-soft); color: var(--accent-soft-text); white-space: nowrap; }
+  .pill.requested, .pill.pending_payment, .pill.awaiting_payment { background: var(--warn-soft); color: var(--warn-text); }
+  .pill.paid, .pill.processing, .pill.shipped, .pill.delivered, .pill.active, .pill.visible { background: var(--success-soft); color: var(--success-text); }
+  .pill.cancelled, .pill.hidden { background: var(--danger-soft); color: var(--danger-soft-text); }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  .thumb { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; background: var(--accent-soft); display: block; }
+  .empty { padding: 30px; text-align: center; color: var(--muted); }
+  dialog { width: min(760px, 96vw); max-height: 92vh; border: 0; border-radius: 16px; padding: 0; color: var(--text); background: var(--card-bg); box-shadow: 0 30px 60px -20px rgba(0,0,0,0.5); }
+  dialog::backdrop { background: rgba(10, 11, 20, 0.55); }
+  .dlg-head { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 18px; background: var(--card-bg); border-bottom: 1px solid var(--row-border); z-index: 1; }
+  .dlg-body { padding: 4px 18px 18px; }
+  .line { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; }
+  .history { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; }
+  .history li { padding: 5px 0 5px 12px; border-left: 2px solid var(--row-border); }
+  .history .note { display: block; color: var(--muted); white-space: pre-wrap; }
+  .pre { white-space: pre-wrap; }
+  .warn-box { background: var(--warn-soft); color: var(--warn-text); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin-top: 10px; }
+  .photos { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+  .photo { position: relative; width: 96px; }
+  .photo img { width: 96px; height: 96px; object-fit: cover; border-radius: 10px; display: block; background: var(--accent-soft); }
+  .photo .row { gap: 4px; margin-top: 4px; justify-content: center; }
+  .photo button { padding: 2px 7px; font-size: 12px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+  .after-sign-in { display: none; }
+  body.signed-in .after-sign-in { display: block; }
+  body.signed-in #setupCard { display: none; }
+  #setupCard { max-width: 460px; }
+  @media (max-width: 700px) {
+    body { padding: 12px; }
+    .two { grid-template-columns: 1fr; }
+    .hide-small { display: none; }
+    dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
+  }
+</style>
+<link rel="stylesheet" href="admin-glass.css">
+</head>
+<body>
+<div class="page">
+  <div class="page-head">
+    <div class="logo">🛍</div>
+    <div>
+      <h1>NexaPOS <span class="gold">Shop</span> Admin</h1>
+      <p class="sub">Orders, products, reviews and customers of the nexapos.cc shop. <a href="dashboard.html">Device dashboard</a> · <a href="https://nexapos.cc/shop/" target="_blank" rel="noopener">Open the shop</a></p>
+    </div>
+  </div>
+
+  <div class="card" id="setupCard">
+    <label for="adminSecret">Admin secret</label>
+    <input id="adminSecret" type="password" placeholder="paste your admin_secret here" autocomplete="current-password">
+    <label class="check"><input type="checkbox" id="keepSignedIn"> Keep me signed in on this computer for 12 hours (only on your own computer)</label>
+    <button id="loadBtn">Sign in</button>
+    <div class="msg err" id="loadMsg"></div>
+  </div>
+
+  <div class="after-sign-in">
+    <div class="tiles" id="tiles"></div>
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <div class="tabs" id="tabs">
+        <button type="button" data-tab="orders" class="on">Orders</button>
+        <button type="button" data-tab="products">Products</button>
+        <button type="button" data-tab="reviews">Reviews</button>
+        <button type="button" data-tab="customers">Customers</button>
+      </div>
+      <div class="row">
+        <button id="refreshBtn" type="button" class="ghost">Refresh</button>
+        <button id="signOutBtn" type="button" class="ghost">Sign out</button>
+      </div>
+    </div>
+
+    <section class="card" id="ordersPanel">
+      <div class="row">
+        <div class="grow"><label for="orderFilter">Show</label><select id="orderFilter"></select></div>
+        <div class="grow"><label for="orderSearch">Search (order number, email, name or phone)</label><input id="orderSearch" type="search" placeholder="Start typing..."></div>
+      </div>
+      <div class="msg err" id="ordersMsg"></div>
+      <div id="ordersList"></div>
+    </section>
+
+    <section class="card" id="productsPanel" hidden>
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Products</h2>
+        <button id="addProductBtn" type="button">+ Add a product</button>
+      </div>
+      <p class="muted small">"Copy for chat" copies the name, price, description and link, ready to paste into a website chat reply; "Photo" opens the picture so you can save it and attach it to the chat.</p>
+      <div class="msg" id="productsMsg"></div>
+      <div id="productsList"></div>
+    </section>
+
+    <section class="card" id="reviewsPanel" hidden>
+      <h2>Reviews</h2>
+      <div class="msg" id="reviewsMsg"></div>
+      <div id="reviewsList"></div>
+    </section>
+
+    <section class="card" id="customersPanel" hidden>
+      <h2>Customers</h2>
+      <div class="msg err" id="customersMsg"></div>
+      <div id="customersList"></div>
+    </section>
+  </div>
+</div>
+
+<dialog id="orderDialog" aria-labelledby="orderTitle">
+  <div class="dlg-head"><h2 id="orderTitle" style="margin:0">Order</h2><button id="orderDialogClose" type="button" class="ghost">Close</button></div>
+  <div class="dlg-body">
+    <div id="orderBody"></div>
+    <h2 style="margin-top:18px">Update this order</h2>
+    <div class="two">
+      <div><label for="orderStatus">Status</label><select id="orderStatus"></select></div>
+      <div><label class="check" style="margin-top:36px"><input type="checkbox" id="orderNotify" checked> Email the customer about this update</label></div>
+    </div>
+    <div id="paymentDetailsBox">
+      <label for="orderPaymentDetails">Payment details for the customer (shown on their account and emailed)</label>
+      <textarea id="orderPaymentDetails" maxlength="2000" placeholder="For example: Paybill 123456, account NX..., KSh 4,500. Delivery to Kisii included."></textarea>
+    </div>
+    <label for="orderNote">Note to the customer (optional, shown in the order's updates)</label>
+    <textarea id="orderNote" maxlength="1000" placeholder="For example: Rider Peter, 07XX XXX XXX, arrives this afternoon."></textarea>
+    <div class="row" style="margin-top:12px"><button id="orderSaveBtn" type="button">Save update</button></div>
+    <div class="msg" id="orderMsg"></div>
+  </div>
+</dialog>
+
+<dialog id="productDialog" aria-labelledby="productTitle">
+  <div class="dlg-head"><h2 id="productTitle" style="margin:0">Product</h2><button id="productDialogClose" type="button" class="ghost">Close</button></div>
+  <div class="dlg-body">
+    <label for="productName">Name</label>
+    <input id="productName" maxlength="150">
+    <label for="productDescription">Description</label>
+    <textarea id="productDescription" maxlength="5000" style="min-height:130px"></textarea>
+    <div class="two">
+      <div><label for="productPrice">Price (KSh)</label><input id="productPrice" inputmode="decimal" placeholder="4500"></div>
+      <div><label for="productStock">In stock (leave empty if you do not count it)</label><input id="productStock" inputmode="numeric" placeholder="10"></div>
+    </div>
+    <label for="productStatus">In the shop</label>
+    <select id="productStatus"><option value="active">Shown</option><option value="hidden">Hidden (not in the shop)</option></select>
+    <label>Photos (up to 8; the first one is the main photo)</label>
+    <div class="photos" id="productPhotos"></div>
+    <div class="row" style="margin-top:8px">
+      <button id="productPhotoBtn" type="button" class="ghost">+ Add photos</button>
+      <input id="productPhotoFile" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+    </div>
+    <div class="row" style="margin-top:18px;justify-content:space-between">
+      <button id="productSaveBtn" type="button">Save product</button>
+      <button id="productDeleteBtn" type="button" class="danger">Delete product</button>
+    </div>
+    <div class="msg" id="productMsg"></div>
+  </div>
+</dialog>
+
+<script src="store.js"></script>
+</body>
+</html>
