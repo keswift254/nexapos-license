@@ -441,6 +441,18 @@ check "...the username from the name given" "$(jget "$r" product.review_list.0.n
 r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "another past sale for the same buyer: same account" "$(sql "SELECT COUNT(*) FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")" "1"
 TOKEN=$TOKEN1
 
+echo "=== categories ==="
+r=$(apost store_admin_save_product "{\"name\":\"Case A\",\"price_cents\":50000,\"category\":\"Accessories\"}"); CA=$(jget "$r" id)
+check "a product gets a category" "$(sql "SELECT category FROM $DB.store_products WHERE id = $CA")" "Accessories"
+r=$(apost store_admin_save_product "{\"name\":\"Case B\",\"price_cents\":60000,\"category\":\"  accessories \"}"); CB=$(jget "$r" id)
+check "the same category typed differently takes the first spelling" "$(sql "SELECT category FROM $DB.store_products WHERE id = $CB")" "Accessories"
+r=$(apost store_admin_save_product "{\"id\":$CB,\"name\":\"Case B\",\"price_cents\":60000}"); check "saving without a category keeps it" "$(sql "SELECT category FROM $DB.store_products WHERE id = $CB")" "Accessories"
+r=$(apost store_admin_save_product "{\"id\":$CB,\"name\":\"Case B\",\"price_cents\":60000,\"category\":\"\"}"); check "...an empty one takes it away" "$(sql "SELECT category = '' FROM $DB.store_products WHERE id = $CB")" "1"
+r=$(get store_products); check "the shop sends each item's category" "$r" '"category":"Accessories"'
+check "...and when it was added" "$r" '"added_at":"'
+r=$(aget store_admin_products); check "the owner sees it too" "$r" '"category":"Accessories"'
+apost store_admin_delete_product "{\"id\":$CA}" >/dev/null; apost store_admin_delete_product "{\"id\":$CB}" >/dev/null
+
 echo "=== deleting a product; photos; signing out ==="
 r=$(apost store_admin_delete_product "{\"id\":$P1}"); check "deleted" "$(jget "$r" success)" "true"
 check_not "gone from the shop" "$(get store_products)" "Receipt printer"

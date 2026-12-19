@@ -73,7 +73,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v4_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v5_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -87,6 +87,7 @@ final class Store
                 price_cents INT NOT NULL,
                 stock INT NULL,
                 options TEXT NULL,
+                category VARCHAR(40) NOT NULL DEFAULT \'\',
                 status VARCHAR(10) NOT NULL DEFAULT \'active\',
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -256,6 +257,11 @@ final class Store
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_order_events ADD COLUMN label VARCHAR(60) NULL AFTER status');
         }
+        // (2026-12-19) a category for each product ("Phones"), so the shop can be browsed by kind
+        $column->execute(['store_products', 'category']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec("ALTER TABLE store_products ADD COLUMN category VARCHAR(40) NOT NULL DEFAULT '' AFTER options");
+        }
         // (2026-12-19) an automatic 5-star rating, clearly marked, when no review came within 5 days of delivery
         $column->execute(['store_reviews', 'auto']);
         if ($column->fetchColumn() === false) {
@@ -349,7 +355,7 @@ final class Store
     {
         $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.status = 'active' AND p.deleted_at IS NULL ORDER BY p.id DESC"
@@ -367,7 +373,7 @@ final class Store
     {
         $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.id = ? AND p.status = 'active' AND p.deleted_at IS NULL"
@@ -416,6 +422,8 @@ final class Store
             'description' => (string) $row['description'],
             'price_cents' => (int) $row['price_cents'],
             'options' => self::storedOptions($row['options'] ?? null),
+            'category' => (string) ($row['category'] ?? ''),
+            'added_at' => (string) ($row['created_at'] ?? ''),
             'in_stock' => $stock === null || $stock > 0,
             // the count only when few are left ("Only 3 left"); otherwise the shop does not show it
             'few_left' => $stock !== null && $stock > 0 && $stock <= 5 ? $stock : null,
@@ -2018,7 +2026,7 @@ final class Store
         return [['success' => true, 'products' => array_map(static fn (array $p): array => [
             'id' => (int) $p['id'], 'name' => (string) $p['name'], 'description' => (string) $p['description'],
             'price_cents' => (int) $p['price_cents'], 'stock' => $p['stock'] === null ? null : (int) $p['stock'],
-            'options' => self::storedOptions($p['options']),
+            'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'],
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
         ], $rows)], 200];
@@ -2027,12 +2035,26 @@ final class Store
     /** Add (no id) or change a product. */
     public function adminSaveProduct(array $body): array
     {
-        foreach (['name', 'description'] as $field) {
+        foreach (['name', 'description', 'category'] as $field) {
             if (!self::validUtf8($body[$field] ?? null)) {
                 return self::fail('Some of the text could not be read. Type it again.');
             }
         }
         $id = $body['id'] ?? null;
+        // the category is changed only when the page sends it; typed like one already used ("phones") it takes that
+        // one's spelling ("Phones"), so the shop does not show the same category twice
+        $category = null;
+        if (array_key_exists('category', $body)) {
+            $category = self::line($body['category'] ?? '', 40);
+            if ($category !== '') {
+                $same = $this->pdo->prepare("SELECT category FROM store_products WHERE deleted_at IS NULL AND category <> '' AND LOWER(category) = LOWER(?) ORDER BY id LIMIT 1");
+                $same->execute([$category]);
+                $existing = $same->fetchColumn();
+                if (is_string($existing) && $existing !== '') {
+                    $category = $existing;
+                }
+            }
+        }
         $name = self::line($body['name'] ?? '', 120);
         $description = self::text($body['description'] ?? '', 5000);
         $price = $body['price_cents'] ?? null;
@@ -2071,8 +2093,8 @@ final class Store
         $this->pdo->beginTransaction();
         try {
             if ($id === null) {
-                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
-                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $status]);
+                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $status]);
                 $id = (int) $this->pdo->lastInsertId();
             } else {
                 if (!is_int($id)) {
@@ -2082,6 +2104,9 @@ final class Store
                 $update->execute([$name, $description, $price, $stock, $status, $id]);
                 if ($optionsJson !== null) {
                     $this->pdo->prepare('UPDATE store_products SET options = ? WHERE id = ?')->execute([$optionsJson === '' ? null : $optionsJson, $id]);
+                }
+                if ($category !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET category = ? WHERE id = ?')->execute([$category, $id]);
                 }
                 $exists = $this->pdo->prepare('SELECT 1 FROM store_products WHERE id = ? AND deleted_at IS NULL');
                 $exists->execute([$id]);

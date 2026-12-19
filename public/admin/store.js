@@ -371,7 +371,7 @@ async function loadProducts() {
   for (const p of products) {
     body.appendChild(el('tr', {}, [
       el('td', {}, [p.images.length ? el('img', { class: 'thumb', src: imageUrl(p.images[0]), alt: '' }) : el('span', { class: 'thumb' })]),
-      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
+      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
       el('td', { text: money(p.price_cents) }),
       el('td', { text: p.stock === null ? 'Not counted' : String(p.stock) }),
       el('td', {}, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')]),
@@ -407,6 +407,10 @@ function openProduct(id) {
   document.getElementById('productTitle').textContent = p ? 'Edit ' + p.name : 'Add a product';
   document.getElementById('productName').value = p ? p.name : '';
   document.getElementById('productDescription').value = p ? p.description : '';
+  document.getElementById('productCategory').value = p ? p.category || '' : '';
+  const list = document.getElementById('categoryList');
+  clear(list);
+  [...new Set(products.map((x) => x.category).filter(Boolean))].sort((a, b) => a.localeCompare(b)).forEach((c) => list.appendChild(el('option', { value: c })));
   document.getElementById('productPrice').value = p ? String(p.price_cents / 100) : '';
   document.getElementById('productStock').value = p && p.stock !== null ? String(p.stock) : '';
   document.getElementById('productStatus').value = p ? p.status : 'active';
@@ -522,6 +526,7 @@ async function saveProduct() {
   const body = {
     name: document.getElementById('productName').value,
     description: document.getElementById('productDescription').value,
+    category: document.getElementById('productCategory').value,
     price_cents: Math.round(Number(priceText) * 100),
     stock: stockText === '' ? null : Number(stockText),
     status: document.getElementById('productStatus').value,

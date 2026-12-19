@@ -269,6 +269,9 @@
   <div class="dlg-body">
     <label for="productName">Name</label>
     <input id="productName" maxlength="150">
+    <label for="productCategory">Category (for example Phones, Accessories; leave empty for none)</label>
+    <input id="productCategory" maxlength="40" list="categoryList" autocomplete="off">
+    <datalist id="categoryList"></datalist>
     <label for="productDescription">Description</label>
     <textarea id="productDescription" maxlength="5000" style="min-height:130px"></textarea>
     <div class="two">
