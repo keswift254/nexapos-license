@@ -13,7 +13,8 @@ SECRET=scratch-admin-secret-not-real
 KEY=sk_test_fake_key
 TS=$(date +%s)
 DB="nexapos_store_$TS"
-FP_PORT=8991; LI_PORT=8992; OFF_PORT=8993; SY_PORT=8994
+FP_PORT=8991; LI_PORT=8992; OFF_PORT=8993; SY_PORT=8994; DA_PORT=8995
+DA="http://127.0.0.1:$DA_PORT"
 FP="http://127.0.0.1:$FP_PORT"
 LI="http://127.0.0.1:$LI_PORT/index.php"
 OFF="http://127.0.0.1:$OFF_PORT/index.php"
@@ -37,23 +38,26 @@ cpost() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -H
 stock_of() { sql "SELECT IFNULL(stock,'none') FROM $DB.store_products WHERE id=$1"; }
 
 cleanup() {
-  kill_port $FP_PORT; kill_port $LI_PORT; kill_port $OFF_PORT; kill_port $SY_PORT
+  kill_port $FP_PORT; kill_port $LI_PORT; kill_port $OFF_PORT; kill_port $SY_PORT; kill_port $DA_PORT
+  rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_daraja_state_$DA_PORT.json 2>/dev/null
   rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_sync_state_$SY_PORT.json 2>/dev/null
   sql "DROP DATABASE IF EXISTS $DB;"
   rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_paystack_state_$FP_PORT.json 2>/dev/null
 }
 trap cleanup EXIT
-for p in $FP_PORT $LI_PORT $OFF_PORT $SY_PORT; do kill_port $p; done
+for p in $FP_PORT $LI_PORT $OFF_PORT $SY_PORT $DA_PORT; do kill_port $p; done
+rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_daraja_state_$DA_PORT.json 2>/dev/null
 rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_sync_state_$SY_PORT.json 2>/dev/null
 rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_paystack_state_$FP_PORT.json 2>/dev/null
 sleep 1
 FAKE_PAYSTACK_HTTPS=1 "$PHP" -S 127.0.0.1:$FP_PORT "$FAKE" >/tmp/store_fp.log 2>&1 &
+"$PHP" -S 127.0.0.1:$DA_PORT "$(cd "$HERE" && (pwd -W 2>/dev/null || pwd))/fake_daraja.php" >/tmp/store_da.log 2>&1 &
 FAKE_SYNC_SECRET="$SECRET" "$PHP" -S 127.0.0.1:$SY_PORT "$(cd "$HERE" && (pwd -W 2>/dev/null || pwd))/fake_sync.php" >/tmp/store_sy.log 2>&1 &
 start_license() { local port=$1; shift
   env DB_NAME="$DB" LICENSE_ADMIN_SECRET="$SECRET" PAYSTACK_BASE_URL="$FP" BREVO_API_KEY=fake-brevo-key MAIL_FROM=noreply@nexapos.test BREVO_BASE_URL="$FP" NOTIFY_EMAIL=owner@nexapos.test NEXAPOS_PLATFORM_BASE_URL="http://127.0.0.1:$SY_PORT/index.php" "$@" \
     "$PHP" -S 127.0.0.1:$port -t "$LIC/public" >/tmp/store_li_$port.log 2>&1 &
 }
-start_license $LI_PORT PAYSTACK_SECRET_KEY=$KEY PURCHASE_VERIFY_EVERY_SECONDS=0
+start_license $LI_PORT PAYSTACK_SECRET_KEY=$KEY PURCHASE_VERIFY_EVERY_SECONDS=0 DARAJA_CONSUMER_KEY=testkey DARAJA_CONSUMER_SECRET=testsecret DARAJA_SHORTCODE=174379 DARAJA_TILL=5551234 DARAJA_PASSKEY=testpasskey DARAJA_BASE_URL="$DA" LICENSE_PUBLIC_BASE_URL="http://127.0.0.1:$LI_PORT/index.php"
 start_license $OFF_PORT
 sleep 3
 get health >/dev/null; sleep 1
@@ -452,6 +456,109 @@ r=$(get store_products); check "the shop sends each item's category" "$r" '"cate
 check "...and when it was added" "$r" '"added_at":"'
 r=$(aget store_admin_products); check "the owner sees it too" "$r" '"category":"Accessories"'
 apost store_admin_delete_product "{\"id\":$CA}" >/dev/null; apost store_admin_delete_product "{\"id\":$CB}" >/dev/null
+
+echo "=== the M-Pesa PIN prompt (Daraja) ==="
+da_last() { jget "$(curl -s "$DA/_test/last")" "last.$1"; }
+da_set() { curl -s "$DA/_test/set?checkout=$1&state=$2" >/dev/null; }
+r=$(aget store_admin_mpesa_settings); check "the owner sees the Daraja settings are there" "$(jget "$r" daraja.configured)" "true"; check "...off until switched on" "$(jget "$r" daraja.enabled)" "false"
+check "...and the till number" "$(jget "$r" daraja.till)" "5551234"; check_not "...never the keys" "$r" "testsecret"; check_not "...nor the passkey" "$r" "testpasskey"
+r=$(curl -s -H "X-Admin-Secret: $SECRET" "$OFF?action=store_admin_mpesa_settings"); check "a server without the settings names what is missing" "$r" '"missing":["consumer_key","consumer_secret","shortcode","till","passkey"]'
+r=$(curl -s -X POST -H "Content-Type: application/json" -H "X-Admin-Secret: $SECRET" "$OFF?action=store_admin_save_daraja" -d '{"enabled":true}'); check "...and cannot switch it on" "$r" "daraja.local.php"
+r=$(curl -s -X POST -H "Content-Type: application/json" "$LI?action=store_admin_save_daraja" -d '{"enabled":true}'); check "switching it needs the admin secret" "$r" "admin secret"
+r=$(get store_products); check "the shop does not offer the prompt while it is off" "$(jget "$r" mpesa_prompt)" "false"
+r=$(apost store_admin_save_product '{"name":"Earbuds","price_cents":250050,"stock":5}'); PD=$(jget "$r" id)
+r=$(apost store_admin_save_product '{"name":"Laptop to order","price_cents":5000000,"confirm_first":true}'); PC=$(jget "$r" id)
+check "an item can wait for the owner's confirmation" "$(sql "SELECT confirm_first FROM $DB.store_products WHERE id = $PC")" "1"
+r=$(apost store_admin_save_product "{\"id\":$PC,\"name\":\"Laptop to order\",\"price_cents\":5000000}"); check "...kept when the page does not send it" "$(sql "SELECT confirm_first FROM $DB.store_products WHERE id = $PC")" "1"
+OLD_TOKEN=$TOKEN; B4="browser4-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"payer@example.com\",\"browser_id\":\"$B4\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"payer@example.com\",\"browser_id\":\"$B4\",\"code\":\"$(ecode payer@example.com)\"}")" token)
+DD='"delivery":{"name":"Payer","phone":"0711222333","address":"Moi Avenue","town":"Nairobi"}'
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "paying by prompt while it is off: refused" "$r" "not available right now"
+r=$(apost store_admin_save_daraja '{"enabled":"yes"}'); check "the switch takes true or false only" "$r" "on or off"
+r=$(apost store_admin_save_daraja '{"enabled":true}'); check "the owner switches it on" "$(jget "$r" daraja.enabled)" "true"
+r=$(get store_products); check "the shop offers the prompt" "$(jget "$r" mpesa_prompt)" "true"; check "...and says which items wait for the owner" "$r" '"confirm_first":true'
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"items\":[{\"product_id\":$PC,\"quantity\":1}],$DD}"); check "an item the owner confirms first cannot be paid at once" "$r" "We confirm Laptop to order with you before you pay"
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"12345\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "a bad M-Pesa phone: refused" "$r" "M-Pesa phone number"
+STOCK0=$(stock_of $PD)
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"+254 722 000 111\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}")
+NM=$(jget "$r" order.number); check "the order waits for the payment" "$(jget "$r" order.status)" "pending_payment"
+check "...the prompt went to the phone" "$(jget "$r" prompt.ok)" "true"; check "...told where" "$(jget "$r" prompt.message)" "0722•••111"
+check "...paid to the till" "$(da_last body.PartyB)" "5551234"; check "...as Buy Goods" "$(da_last body.TransactionType)" "CustomerBuyGoodsOnline"
+check "...whole shillings, rounded up (KSh 2,500.50 -> 2,501)" "$(da_last body.Amount)" "2501"; check "...from that phone" "$(da_last body.PhoneNumber)" "254722000111"
+check "...with the order number as reference" "$(da_last body.AccountReference)" "${NM/-/}"
+CB=$(da_last body.CallBackURL); check "...and our notice address" "$CB" "action=store_pay_notice&k="
+check_not "...which has no word Safaricom refuses" "$CB" "mpesa"
+CO=$(da_last checkout); NK=${CB##*k=}
+check "the stock is not taken before the payment" "$(stock_of $PD)" "$STOCK0"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NM\"}"); check "a second prompt at once: refused" "$r" "just sent"
+r=$(cpost store_check_order "{\"number\":\"$NM\"}"); check "while the customer has not paid: still waiting" "$(jget "$r" order.status)" "pending_payment"
+check "...the page says so" "$(jget "$r" order.mpesa_prompt.status)" "waiting"; check_not "...the notice key is never shown" "$r" "$NK"
+r=$(curl -s -X POST "$LI?action=store_pay_notice&k=wrong" -d '{}'); check "a notice with the wrong key: refused" "$r" "Rejected"
+NOTICE="{\"Body\":{\"stkCallback\":{\"MerchantRequestID\":\"m\",\"CheckoutRequestID\":\"$CO\",\"ResultCode\":0,\"ResultDesc\":\"ok\",\"CallbackMetadata\":{\"Item\":[{\"Name\":\"Amount\",\"Value\":2501},{\"Name\":\"MpesaReceiptNumber\",\"Value\":\"TLK1ABC2DE\"},{\"Name\":\"PhoneNumber\",\"Value\":254722000111}]}}}}"
+r=$(curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE"); check "a notice is accepted" "$r" '"ResultCode":0'
+check "...but its word alone does not pay the order (Safaricom says still waiting)" "$(sql "SELECT status FROM $DB.store_orders WHERE number = '$NM'")" "pending_payment"
+da_set "$CO" paid
+r=$(curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE")
+check "once Safaricom confirms it, the order is paid" "$(sql "SELECT status FROM $DB.store_orders WHERE number = '$NM'")" "paid"
+check "...the stock is taken" "$(stock_of $PD)" "$((STOCK0 - 1))"
+check "...the receipt code is kept" "$(sql "SELECT CONCAT(code, '/', how, '/', inbox_claimed) FROM $DB.store_mpesa WHERE code = 'TLK1ABC2DE'")" "TLK1ABC2DE/daraja/0"
+M=$(mail_last payer@example.com); check "...the customer gets a receipt" "$(jget "$M" text)" "TLK1ABC2DE"
+r=$(cget store_my_orders); check "...My account shows the receipt" "$r" '"method":"M-Pesa","reference":"TLK1ABC2DE"'
+curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE" >/dev/null
+check "a repeated notice pays nothing twice" "$(sql "SELECT COUNT(*) FROM $DB.store_order_events e JOIN $DB.store_orders o ON o.id = e.order_id WHERE o.number = '$NM' AND e.status = 'paid'")" "1"
+r=$(aget store_admin_orders "status=paid"); check "the owner sees the prompt on the order" "$r" '"receipt":"TLK1ABC2DE"'
+till_pays TLK1ABC2DE 250100 "PAYER" "254722***111"
+apost store_admin_check_mpesa '{}' >/dev/null
+check "the till phone's message of that payment is marked used for the order" "$(used_by TLK1ABC2DE)" "Website order $NM"
+check "...once" "$(sql "SELECT inbox_claimed FROM $DB.store_mpesa WHERE code = 'TLK1ABC2DE'")" "1"
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"0744555666\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); N3=$(jget "$r" order.number); CO3=$(da_last checkout)
+da_set "$CO3" paid
+r=$(cpost store_check_order "{\"number\":\"$N3\"}"); check "paid without Safaricom's notice (status check only)" "$(jget "$r" order.status)" "paid"
+check "...no receipt code yet" "$(sql "SELECT receipt FROM $DB.store_daraja WHERE checkout_id = '$CO3'")" ""
+till_pays TLK9NOTICE 250100 "PAYER THREE" "254744***666"
+till_pays TLK9OTHERX 250100 "SOMEONE ELSE" "254799***000"
+apost store_admin_check_mpesa '{}' >/dev/null
+check "...the till phone's message of it is found by amount + phone + time" "$(sql "SELECT receipt FROM $DB.store_daraja WHERE checkout_id = '$CO3'")" "TLK9NOTICE"
+check "...and marked used for the order" "$(used_by TLK9NOTICE)" "Website order $N3"
+check "...the other payment of the same amount stays free" "$(used_by TLK9OTHERX)" ""
+r=$(cget store_my_orders); check "...the customer's receipt shows the code" "$r" '"reference":"TLK9NOTICE"'
+
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); N2=$(jget "$r" order.number); CO2=$(da_last checkout)
+check "the prompt goes to the delivery phone when no other is given" "$(da_last body.PhoneNumber)" "254711222333"
+da_set "$CO2" failed
+r=$(cpost store_check_order "{\"number\":\"$N2\"}"); check "a cancelled prompt: the page says it did not go through" "$(jget "$r" order.mpesa_prompt.message)" "did not go through (Request cancelled by user)"
+check "...the order still waits" "$(jget "$r" order.status)" "pending_payment"; check "...and can be prompted again" "$(jget "$r" order.can_prompt_mpesa)" "true"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$N2\",\"phone\":\"0733444555\"}"); check "the customer asks again from another phone" "$(jget "$r" success)" "true"; check "...told where" "$(jget "$r" message)" "0733•••555"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$N2\",\"phone\":\"0711000000\"}"); check "...not again within a minute" "$r" "just sent"
+sql "UPDATE $DB.store_daraja SET created_at = DATE_SUB(created_at, INTERVAL 2 MINUTE) WHERE status = 'waiting'"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$N2\",\"phone\":\"0711000000\"}"); check "Safaricom refusing a prompt: told plainly" "$r" "could not be sent just now"
+sql "INSERT INTO $DB.store_daraja (order_id, checkout_id, phone, amount_shillings, status, created_at, updated_at) SELECT id, CONCAT('x', UUID()), '254711222333', 1, 'failed', UTC_TIMESTAMP(), UTC_TIMESTAMP() FROM $DB.store_orders WHERE number = '$N2'"
+sql "INSERT INTO $DB.store_daraja (order_id, checkout_id, phone, amount_shillings, status, created_at, updated_at) SELECT id, CONCAT('y', UUID()), '254711222333', 1, 'failed', UTC_TIMESTAMP(), UTC_TIMESTAMP() FROM $DB.store_orders WHERE number = '$N2'"
+sql "INSERT INTO $DB.store_daraja (order_id, checkout_id, phone, amount_shillings, status, created_at, updated_at) SELECT id, CONCAT('z', UUID()), '254711222333', 1, 'failed', UTC_TIMESTAMP(), UTC_TIMESTAMP() FROM $DB.store_orders WHERE number = '$N2'"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$N2\"}"); check "at most 5 prompts an hour for one order" "$r" "Too many prompts"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NM\"}"); check "a paid order cannot be prompted" "$r" "not waiting for a payment"
+sql "INSERT INTO $DB.store_daraja (order_id, checkout_id, phone, amount_shillings, status, created_at, updated_at) SELECT o.id, CONCAT('p', n.i, UUID()), '254755666777', 1, 'failed', UTC_TIMESTAMP(), UTC_TIMESTAMP() FROM $DB.store_orders o JOIN (SELECT 1 i UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6) n WHERE o.number = '$NM'"
+r=$(TOKEN=$OLD_TOKEN cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"0755666777\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "a phone that had 6 prompts this hour gets no more, whoever asks" "$(jget "$r" prompt.message)" "Too many M-Pesa prompts"
+check "...the order is still saved, to pay later" "$(jget "$r" order.status)" "pending_payment"
+r=$(TOKEN=$OLD_TOKEN cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"0766777888\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "...that customer can still prompt another phone" "$(jget "$r" prompt.ok)" "true"
+r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"mpesa_phone\":\"0766777999\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "a customer with 10 prompts this hour gets no more, on any phone" "$(jget "$r" prompt.message)" "Too many M-Pesa prompts"
+sql "UPDATE $DB.store_daraja SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR) WHERE phone = '254755666777' OR order_id = (SELECT id FROM $DB.store_orders WHERE number = '$NM')"
+
+OTHER=$(TOKEN=""; curl -s -X POST "$LI?action=store_mpesa_prompt" -H "Content-Type: application/json" -d "{\"number\":\"$N2\"}"); check "prompting needs the customer's sign-in" "$OTHER" "Sign in"
+apost store_admin_update_order "{\"number\":\"$N2\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"notify\":false}" >/dev/null
+r=$(cpost store_pay_mpesa "{\"number\":\"$N2\",\"message\":\"TLK1ABC2DE Confirmed. Ksh2,501.00 paid to SHOP\"}"); check "the prompt's receipt cannot be pasted for another order" "$r" "already used"
+echo "--- the owner's KSh 1 test"
+r=$(apost store_admin_daraja_test '{"phone":"0700"}'); check "the test needs the owner's phone" "$r" "your M-Pesa phone number"
+r=$(apost store_admin_daraja_test '{"phone":"0712345678"}'); TC=$(jget "$r" checkout_id); check "a KSh 1 prompt to the owner" "$(jget "$r" message)" "KSh 1 prompt was sent to 0712•••678"
+check "...for KSh 1" "$(da_last body.Amount)" "1"
+r=$(apost store_admin_daraja_test '{"phone":"0712345678"}'); check "...not twice in half a minute" "$r" "half a minute"
+r=$(apost store_admin_daraja_test_check "{\"checkout_id\":\"$TC\"}"); check "before the PIN: still waiting" "$(jget "$r" status)" "waiting"
+da_set "$TC" paid
+r=$(apost store_admin_daraja_test_check "{\"checkout_id\":\"$TC\"}"); check "after it: it works" "$(jget "$r" message)" "It works"
+r=$(apost store_admin_daraja_test_check '{"checkout_id":"nope"}'); check "an unknown test: not found" "$r" "not found"
+apost store_admin_save_daraja '{"enabled":false}' >/dev/null; r=$(get store_products); check "switched off: the shop stops offering it" "$(jget "$r" mpesa_prompt)" "false"
+TOKEN=$OLD_TOKEN
 
 echo "=== deleting a product; photos; signing out ==="
 r=$(apost store_admin_delete_product "{\"id\":$P1}"); check "deleted" "$(jget "$r" success)" "true"

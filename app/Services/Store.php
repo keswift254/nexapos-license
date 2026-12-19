@@ -63,6 +63,7 @@ final class Store
         private PDO $pdo,
         private array $config,
         private ?Paystack $paystack = null,
+        private ?Daraja $daraja = null,
     ) {
         self::ensureTables($pdo);
     }
@@ -73,7 +74,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v5_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v6_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -88,6 +89,7 @@ final class Store
                 stock INT NULL,
                 options TEXT NULL,
                 category VARCHAR(40) NOT NULL DEFAULT \'\',
+                confirm_first TINYINT(1) NOT NULL DEFAULT 0,
                 status VARCHAR(10) NOT NULL DEFAULT \'active\',
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -214,8 +216,27 @@ final class Store
                 payer_phone VARCHAR(20) NOT NULL DEFAULT \'\',
                 received_at VARCHAR(25) NOT NULL DEFAULT \'\',
                 how VARCHAR(10) NOT NULL,
+                inbox_claimed TINYINT(1) NOT NULL DEFAULT 1,
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 INDEX (order_id)
+            )',
+            // (2026-12-19) each M-Pesa PIN prompt sent with Daraja (order_id NULL = the owner's KSh 1 test)
+            'CREATE TABLE IF NOT EXISTS store_daraja (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                order_id INT NULL,
+                checkout_id VARCHAR(80) NOT NULL UNIQUE,
+                merchant_id VARCHAR(80) NOT NULL DEFAULT \'\',
+                phone VARCHAR(15) NOT NULL,
+                amount_shillings INT NOT NULL,
+                status VARCHAR(10) NOT NULL DEFAULT \'waiting\',
+                result_code VARCHAR(20) NOT NULL DEFAULT \'\',
+                result_desc VARCHAR(200) NOT NULL DEFAULT \'\',
+                receipt VARCHAR(16) NOT NULL DEFAULT \'\',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_checked_at TIMESTAMP NULL,
+                INDEX (order_id),
+                INDEX (status, created_at)
             )',
             // a customer pasting M-Pesa messages: counted so a code cannot be guessed
             'CREATE TABLE IF NOT EXISTS store_mpesa_tries (
@@ -256,6 +277,16 @@ final class Store
         $column->execute(['store_order_events', 'label']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_order_events ADD COLUMN label VARCHAR(60) NULL AFTER status');
+        }
+        // (2026-12-19) Daraja: items the owner confirms before the customer pays; a prompt's receipt still to be marked
+        // used in the till phone's inbox
+        $column->execute(['store_products', 'confirm_first']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_products ADD COLUMN confirm_first TINYINT(1) NOT NULL DEFAULT 0 AFTER category');
+        }
+        $column->execute(['store_mpesa', 'inbox_claimed']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_mpesa ADD COLUMN inbox_claimed TINYINT(1) NOT NULL DEFAULT 1 AFTER how');
         }
         // (2026-12-19) a category for each product ("Phones"), so the shop can be browsed by kind
         $column->execute(['store_products', 'category']);
@@ -355,7 +386,7 @@ final class Store
     {
         $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.status = 'active' AND p.deleted_at IS NULL ORDER BY p.id DESC"
@@ -365,7 +396,7 @@ final class Store
         foreach ($rows as $row) {
             $products[] = $this->publicProduct($row, $images[(int) $row['id']] ?? []);
         }
-        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystackOffered(), 'products' => $products], 200];
+        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystackOffered(), 'mpesa_prompt' => $this->darajaReady(), 'products' => $products], 200];
     }
 
     /** @return array{0: array, 1: int} */
@@ -373,7 +404,7 @@ final class Store
     {
         $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.id = ? AND p.status = 'active' AND p.deleted_at IS NULL"
@@ -424,6 +455,7 @@ final class Store
             'options' => self::storedOptions($row['options'] ?? null),
             'category' => (string) ($row['category'] ?? ''),
             'added_at' => (string) ($row['created_at'] ?? ''),
+            'confirm_first' => (int) ($row['confirm_first'] ?? 0) === 1,
             'in_stock' => $stock === null || $stock > 0,
             // the count only when few are left ("Only 3 left"); otherwise the shop does not show it
             'few_left' => $stock !== null && $stock > 0 && $stock <= 5 ? $stock : null,
@@ -761,11 +793,21 @@ final class Store
     public function placeOrder(array $customer, array $body, string $ip): array
     {
         $method = (string) ($body['payment'] ?? '');
-        if (!in_array($method, ['paystack', 'request'], true)) {
+        if (!in_array($method, ['paystack', 'request', 'mpesa'], true)) {
             return self::fail('Choose how you will pay.');
         }
         if ($method === 'paystack' && !$this->paystackOffered()) {
             return self::fail('Paying online is not available right now. Send an order request instead.', 503);
+        }
+        if ($method === 'mpesa' && !$this->darajaReady()) {
+            return self::fail('Paying with M-Pesa here is not available right now. Send an order request instead.', 503);
+        }
+        $promptPhone = null;
+        if ($method === 'mpesa') {
+            $promptPhone = self::mpesaPhone(($body['mpesa_phone'] ?? '') !== '' ? $body['mpesa_phone'] : (is_array($body['delivery'] ?? null) ? ($body['delivery']['phone'] ?? '') : ''));
+            if ($promptPhone === null) {
+                return self::fail('Enter the M-Pesa phone number to pay from, like 0712345678.');
+            }
         }
         $delivery = is_array($body['delivery'] ?? null) ? $body['delivery'] : [];
         foreach (['name', 'phone', 'address', 'town', 'notes'] as $field) {
@@ -814,7 +856,7 @@ final class Store
             return self::fail('Too many orders in a short time. Try again later, or chat with us.', 429);
         }
 
-        $find = $this->pdo->prepare('SELECT id, name, price_cents, stock, options FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
+        $find = $this->pdo->prepare('SELECT id, name, price_cents, stock, options, confirm_first FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
         $find->execute(array_keys($wanted));
         $products = [];
         foreach ($find->fetchAll(PDO::FETCH_ASSOC) as $p) {
@@ -827,6 +869,9 @@ final class Store
             }
             if ($p['stock'] !== null && (int) $p['stock'] < $qty) {
                 return self::fail((int) $p['stock'] <= 0 ? $p['name'] . ' is out of stock.' : 'Only ' . (int) $p['stock'] . ' ' . $p['name'] . ' left.');
+            }
+            if ($method === 'mpesa' && (int) $p['confirm_first'] === 1) {
+                return self::fail('We confirm ' . $p['name'] . ' with you before you pay. Send an order request instead.');
             }
         }
         // one line per product and choice (the same phone in 256GB and in 512GB is two lines)
@@ -851,7 +896,7 @@ final class Store
             return self::fail('This order cannot be placed. Chat with us.');
         }
 
-        $status = $method === 'paystack' ? 'pending_payment' : 'requested';
+        $status = $method === 'request' ? 'requested' : 'pending_payment';
         $this->pdo->beginTransaction();
         try {
             $number = $this->newNumber();
@@ -882,8 +927,13 @@ final class Store
                 "Thank you - we got your order request.\n\nWe will confirm it and send you the payment details. You can follow it on " . $this->siteBase() . "/account/\n\nOrder: $number\n" . $summary);
             return [['success' => true, 'order' => $this->orderView($this->orderByNumber($number))], 200];
         }
-        // Paystack: start the payment straight away
         $order = $this->orderByNumber($number);
+        // M-Pesa: the PIN prompt on the customer's phone straight away (if it cannot be sent, the order waits on My account)
+        if ($method === 'mpesa') {
+            $prompt = $this->sendPrompt($order, $promptPhone);
+            return [['success' => true, 'order' => $this->orderView($this->orderByNumber($number)), 'prompt' => $prompt], 200];
+        }
+        // Paystack: start the payment straight away
         [$payment, $code] = $this->startPayment($order, (string) $customer['email']);
         if ($code !== 200) {
             return [$payment + ['order' => $this->orderView($order)], $code];
@@ -967,6 +1017,8 @@ final class Store
             'can_pay_online' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->paystackOffered(),
             'can_cancel' => in_array($status, ['pending_payment', 'requested', 'awaiting_payment'], true),
             'can_pay_mpesa' => $status === 'awaiting_payment' && $this->inboxShopId() > 0,
+            'can_prompt_mpesa' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->darajaReady(),
+            'mpesa_prompt' => $this->lastPrompt((int) $order['id']),
             'receipt' => $this->receiptInfo($order),
         ];
         if ($forOwner) {
@@ -981,6 +1033,9 @@ final class Store
             $m = $this->pdo->prepare('SELECT code, amount_cents, payer_name, payer_phone, received_at, how, created_at FROM store_mpesa WHERE order_id = ? ORDER BY id');
             $m->execute([$order['id']]);
             $view['mpesa'] = $m->fetchAll(PDO::FETCH_ASSOC);
+            $d = $this->pdo->prepare('SELECT phone, amount_shillings, status, result_code, result_desc, receipt, created_at FROM store_daraja WHERE order_id = ? ORDER BY id');
+            $d->execute([$order['id']]);
+            $view['prompts'] = $d->fetchAll(PDO::FETCH_ASSOC);
         }
         return $view;
     }
@@ -1112,6 +1167,7 @@ final class Store
             return self::fail('Order not found.', 404);
         }
         $this->checkPayments($order);
+        $this->checkPrompts((int) $order['id']);
         if ($order['status'] === 'awaiting_payment') {
             $this->matchMpesa(true);
         }
@@ -1384,18 +1440,75 @@ final class Store
         }
         $this->saveSetting('mpesa_checked_at', (string) time());
         $open = $this->pdo->query("SELECT o.*, c.phone AS customer_phone FROM store_orders o JOIN store_customers c ON c.id = o.customer_id WHERE o.status = 'awaiting_payment' ORDER BY o.id")->fetchAll(PDO::FETCH_ASSOC);
-        if ($open === []) {
+        // M-Pesa codes paid through a Daraja prompt (last 7 days) whose till-phone message is not yet marked used: marked
+        // used now for their order, so no till can sell something else against the same payment
+        $prompted = [];
+        foreach ($this->pdo->query("SELECT m.code, m.order_id, m.created_at, o.number, o.total_cents FROM store_mpesa m JOIN store_orders o ON o.id = m.order_id
+                                    WHERE m.how = 'daraja' AND m.inbox_claimed = 0 AND m.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 DAY)")->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $prompted[(string) $row['code']] = $row;
+        }
+        // prompts Safaricom confirmed without sending the receipt code (its notice never came): their till-phone message is
+        // found by amount + phone + time, so it too is marked used and the order gets its receipt code
+        $noCode = $this->pdo->query("SELECT d.*, o.number, o.total_cents FROM store_daraja d JOIN store_orders o ON o.id = d.order_id
+                                     WHERE d.status = 'paid' AND d.receipt = '' AND d.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 DAY)")->fetchAll(PDO::FETCH_ASSOC);
+        if ($open === [] && $prompted === [] && $noCode === []) {
             return 0;
         }
-        $oldest = min(array_map(static fn (array $o): int => (int) strtotime($o['created_at'] . ' UTC'), $open)) - 600;
+        $times = array_merge(array_map(static fn (array $o): int => (int) strtotime($o['created_at'] . ' UTC'), $open),
+            array_map(static fn (array $r): int => (int) strtotime($r['created_at'] . ' UTC'), array_values($prompted)),
+            array_map(static fn (array $r): int => (int) strtotime($r['created_at'] . ' UTC'), $noCode));
+        $oldest = min($times) - 600;
         [$status, $data] = $this->platform('store_inbox_payments', ['shop_id' => $shopId, 'since' => gmdate('Y-m-d H:i:s', $oldest)]);
         if ($status !== 200 || !is_array($data['payments'] ?? null)) {
             error_log('[nexapos_license] Store M-Pesa inbox could not be read (HTTP ' . $status . ').');
             return 0;
         }
         $matched = 0;
-        foreach ($data['payments'] as $payment) {
-            if (!is_array($payment)) {
+        $payments = array_values(array_filter($data['payments'], 'is_array'));
+        foreach ($noCode as $row) {
+            $start = (int) strtotime($row['created_at'] . ' UTC') - 120;
+            $hits = array_values(array_filter($payments, static function (array $p) use ($row, $start, $prompted): bool {
+                $received = strtotime((string) ($p['received_at'] ?? ''));
+                $phone = self::phoneKey((string) ($p['payer_phone'] ?? ''));
+                return !isset($prompted[(string) ($p['code'] ?? '')]) && ($p['amount_cents'] ?? null) === (int) $row['amount_shillings'] * 100
+                    && $received !== false && $received >= $start && $received <= $start + 86400
+                    && $phone !== null && self::samePhone($phone, (string) $row['phone']);
+            }));
+            // only when it is certain: exactly one payment fits, and it fits no other prompt
+            if (count($hits) !== 1) {
+                continue;
+            }
+            $code = (string) $hits[0]['code'];
+            $others = array_filter($noCode, static fn (array $r): bool => (int) $r['id'] !== (int) $row['id'] && (int) $r['amount_shillings'] === (int) $row['amount_shillings']
+                && ($p = self::phoneKey((string) ($hits[0]['payer_phone'] ?? ''))) !== null && self::samePhone($p, (string) $r['phone']));
+            $known = $this->pdo->prepare('SELECT COUNT(*) FROM store_mpesa WHERE code = ?');
+            $known->execute([$code]);
+            if ($others !== [] || (int) $known->fetchColumn() > 0) {
+                continue;
+            }
+            $set = $this->pdo->prepare("UPDATE store_daraja SET receipt = ? WHERE id = ? AND receipt = ''");
+            $set->execute([$code, $row['id']]);
+            if ($set->rowCount() !== 1) {
+                continue;
+            }
+            $this->recordPromptReceipt(['id' => (int) $row['order_id']], $row, $code);
+            $this->event((int) $row['order_id'], $this->statusOf((int) $row['order_id']), 'M-Pesa receipt: ' . $code . ' (found on your till phone).', false);
+            $prompted[$code] = ['code' => $code, 'order_id' => $row['order_id'], 'created_at' => $row['created_at'], 'number' => $row['number'], 'total_cents' => $row['total_cents']];
+        }
+        foreach ($payments as $payment) {
+            $code = (string) ($payment['code'] ?? '');
+            if (isset($prompted[$code])) {
+                $row = $prompted[$code];
+                [$claimStatus] = $this->platform('store_inbox_claim', [], [
+                    'shop_id' => $shopId, 'code' => $code, 'order_number' => (string) $row['number'], 'amount_cents' => (int) $row['total_cents'],
+                ]);
+                if ($claimStatus === 200 || $claimStatus === 409) {
+                    $this->pdo->prepare('UPDATE store_mpesa SET inbox_claimed = 1 WHERE code = ?')->execute([$code]);
+                }
+                if ($claimStatus === 409) {
+                    error_log('[nexapos_license] Store: M-Pesa ' . $code . ' (paid by prompt for ' . $row['number'] . ') was already used by a till.');
+                    $this->event((int) $row['order_id'], $this->statusOf((int) $row['order_id']), 'M-Pesa ' . $code . ' was also used for a sale at a till - check for a double use.', false);
+                }
                 continue;
             }
             $order = self::orderForPayment($payment, $open);
@@ -1443,6 +1556,13 @@ final class Store
     private function useMpesa(array $order, array $payment, string $how): ?string
     {
         $code = (string) ($payment['code'] ?? '');
+        // a code already on an order here (a Daraja prompt's receipt, or pasted before) is never used for another one
+        $known = $this->pdo->prepare('SELECT order_id FROM store_mpesa WHERE code = ?');
+        $known->execute([$code]);
+        $knownOrder = $known->fetchColumn();
+        if ($knownOrder !== false) {
+            return (int) $knownOrder === (int) $order['id'] ? null : 'This M-Pesa payment was already used for another purchase.';
+        }
         [$status, $data] = $this->platform('store_inbox_claim', [], [
             'shop_id' => $this->inboxShopId(), 'code' => $code, 'order_number' => (string) $order['number'], 'amount_cents' => (int) $order['total_cents'],
         ]);
@@ -1551,7 +1671,7 @@ final class Store
             'paystack_offered' => $this->setting('paystack_offered') === '1', 'paystack_ready' => $this->paystack?->enabled() ?? false,
             'shops' => $status === 200 && is_array($data['shops'] ?? null) ? $data['shops'] : null,
             'problem' => $status === 200 ? null : 'The sync server could not be asked for the shops with a till phone (HTTP ' . $status . ').',
-            'checked_at' => $last > 0 ? gmdate('Y-m-d H:i:s', $last) : null], 200];
+            'checked_at' => $last > 0 ? gmdate('Y-m-d H:i:s', $last) : null, 'daraja' => $this->darajaStatus()], 200];
     }
 
     /** @return array{0: array, 1: int} */
@@ -1640,8 +1760,13 @@ final class Store
         $p = $this->pdo->prepare("SELECT reference, amount_minor FROM store_payments WHERE order_id = ? AND status = 'paid' ORDER BY id LIMIT 1");
         $p->execute([$order['id']]);
         $paystack = $p->fetch(PDO::FETCH_ASSOC);
+        $d = $this->pdo->prepare("SELECT receipt, amount_shillings FROM store_daraja WHERE order_id = ? AND status = 'paid' ORDER BY id LIMIT 1");
+        $d->execute([$order['id']]);
+        $prompt = $d->fetch(PDO::FETCH_ASSOC);
         if ($mpesa) {
             [$method, $reference, $amount] = ['M-Pesa', (string) $mpesa['code'], (int) $mpesa['amount_cents']];
+        } elseif ($prompt) {
+            [$method, $reference, $amount] = ['M-Pesa', (string) $prompt['receipt'], (int) $prompt['amount_shillings'] * 100];
         } elseif ($paystack) {
             [$method, $reference, $amount] = ['Paystack', (string) $paystack['reference'], (int) $paystack['amount_minor']];
         } else {
@@ -1829,6 +1954,366 @@ final class Store
         return [['success' => true, 'order' => $this->orderView($this->orderByNumber($number), true)], 200];
     }
 
+    // ---- the M-Pesa PIN prompt (Safaricom Daraja, 2026-12-19) ---------------------------------------------------------
+    public const PROMPTS_PER_ORDER_PER_HOUR = 5;
+    private const PROMPTS_PER_CUSTOMER_PER_HOUR = 10;
+    private const PROMPTS_PER_PHONE_PER_HOUR = 6;
+    public const PROMPT_WAIT_SECONDS = 60;
+
+    /** Whether checkout offers the prompt: the owner's keys are on the server AND the owner switched it on. */
+    public function darajaReady(): bool
+    {
+        return ($this->daraja?->configured() ?? false) && $this->setting('daraja_enabled') === '1';
+    }
+
+    private function statusOf(int $orderId): string
+    {
+        $s = $this->pdo->prepare('SELECT status FROM store_orders WHERE id = ?');
+        $s->execute([$orderId]);
+        return (string) $s->fetchColumn();
+    }
+
+    /** 2547XXXXXXXX / 2541XXXXXXXX, as Daraja wants a phone, or null. */
+    private static function mpesaPhone(mixed $value): ?string
+    {
+        $local = self::phone($value);
+        return $local === null ? null : '254' . substr($local, 1);
+    }
+
+    /** "0712•••678" for showing a prompt's phone. */
+    private static function maskedPhone(string $phone): string
+    {
+        $local = '0' . substr($phone, 3);
+        return substr($local, 0, 4) . '•••' . substr($local, -3);
+    }
+
+    /** An access token (kept in the database for its hour, less a minute), or null when Safaricom refuses or is away. */
+    private function darajaToken(): ?string
+    {
+        $until = (int) ($this->setting('daraja_token_until') ?? 0);
+        $token = (string) ($this->setting('daraja_token') ?? '');
+        if ($token !== '' && $until > time() + 60) {
+            return $token;
+        }
+        $fresh = $this->daraja?->newToken();
+        if ($fresh === null) {
+            return null;
+        }
+        $this->saveSetting('daraja_token', $fresh['token']);
+        $this->saveSetting('daraja_token_until', (string) (time() + $fresh['expires_in']));
+        return $fresh['token'];
+    }
+
+    /** The secret part of the address Safaricom calls back (made once, kept in the database). */
+    private function noticeKey(): string
+    {
+        $key = (string) ($this->setting('daraja_notice_key') ?? '');
+        if (strlen($key) !== 48) {
+            $key = bin2hex(random_bytes(24));
+            $this->saveSetting('daraja_notice_key', $key);
+        }
+        return $key;
+    }
+
+    private function noticeUrl(): string
+    {
+        // (the address avoids words Safaricom refuses in callback addresses, like "mpesa")
+        return (string) ($this->config['public_base_url'] ?? 'https://license.nexapos.cc/index.php') . '?action=store_pay_notice&k=' . $this->noticeKey();
+    }
+
+    /**
+     * Send the PIN prompt for [$order] to [$phone] (254...). One prompt waits at a time per order (a minute), and at most
+     * PROMPTS_PER_ORDER_PER_HOUR an hour. @return array{ok:bool, message:string}
+     */
+    private function sendPrompt(array $order, string $phone): array
+    {
+        if (!in_array($order['status'], ['pending_payment', 'awaiting_payment'], true)) {
+            return ['ok' => false, 'message' => 'This order is not waiting for a payment.'];
+        }
+        $recent = $this->pdo->prepare('SELECT COUNT(*) AS n, MAX(CASE WHEN status = \'waiting\' THEN created_at END) AS waiting_since FROM store_daraja WHERE order_id = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+        $recent->execute([$order['id']]);
+        $r = $recent->fetch(PDO::FETCH_ASSOC);
+        if ($r['waiting_since'] !== null && time() - (int) strtotime($r['waiting_since'] . ' UTC') < self::PROMPT_WAIT_SECONDS) {
+            return ['ok' => false, 'message' => 'A prompt was just sent. Check your phone and enter your M-Pesa PIN, or wait a minute to send another.'];
+        }
+        if ((int) $r['n'] >= self::PROMPTS_PER_ORDER_PER_HOUR) {
+            return ['ok' => false, 'message' => 'Too many prompts for this order. Wait a while, or chat with us.'];
+        }
+        // nobody can use the shop to flood a phone with prompts: limits per customer (any orders) and per phone (any customers)
+        $byCustomer = $this->pdo->prepare('SELECT COUNT(*) FROM store_daraja d JOIN store_orders o ON o.id = d.order_id WHERE o.customer_id = ? AND d.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+        $byCustomer->execute([$order['customer_id']]);
+        $byPhone = $this->pdo->prepare('SELECT COUNT(*) FROM store_daraja WHERE phone = ? AND order_id IS NOT NULL AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+        $byPhone->execute([$phone]);
+        if ((int) $byCustomer->fetchColumn() >= self::PROMPTS_PER_CUSTOMER_PER_HOUR || (int) $byPhone->fetchColumn() >= self::PROMPTS_PER_PHONE_PER_HOUR) {
+            return ['ok' => false, 'message' => 'Too many M-Pesa prompts in a short time. Wait a while, or chat with us.'];
+        }
+        $shillings = intdiv((int) $order['total_cents'] + 99, 100);
+        $answer = $this->daraja?->prompt($phone, $shillings, str_replace('-', '', (string) $order['number']), 'Order', $this->noticeUrl(), $this->darajaToken())
+            ?? ['ok' => false, 'message' => '', 'http' => 0];
+        if (!$answer['ok']) {
+            if ($answer['http'] === 401) {
+                $this->saveSetting('daraja_token_until', '0'); // a refused token is not used again
+            }
+            return ['ok' => false, 'message' => 'The M-Pesa prompt could not be sent just now. Try again in a minute, or chat with us.'];
+        }
+        $this->pdo->prepare('INSERT INTO store_daraja (order_id, checkout_id, merchant_id, phone, amount_shillings, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, \'waiting\', UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+            ->execute([$order['id'], $answer['checkout_id'], substr($answer['merchant_id'], 0, 80), $phone, $shillings]);
+        return ['ok' => true, 'message' => 'Check your phone (' . self::maskedPhone($phone) . ') and enter your M-Pesa PIN to pay ' . self::money($shillings * 100) . '.'];
+    }
+
+    /** The latest prompt of an order, for the customer's page. */
+    private function lastPrompt(int $orderId): ?array
+    {
+        $d = $this->pdo->prepare('SELECT phone, amount_shillings, status, result_desc, receipt, created_at FROM store_daraja WHERE order_id = ? ORDER BY id DESC LIMIT 1');
+        $d->execute([$orderId]);
+        $row = $d->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return null;
+        }
+        return ['status' => (string) $row['status'], 'phone' => self::maskedPhone((string) $row['phone']), 'amount_cents' => (int) $row['amount_shillings'] * 100,
+            'message' => self::promptWords((string) $row['status'], (string) $row['result_desc']), 'at' => (string) $row['created_at']];
+    }
+
+    private static function promptWords(string $status, string $desc): string
+    {
+        return match ($status) {
+            'paid' => 'Paid with M-Pesa.',
+            'waiting' => 'Waiting for you to enter your M-Pesa PIN on your phone.',
+            default => 'The M-Pesa payment did not go through' . ($desc !== '' ? ' (' . mb_substr($desc, 0, 120) . ')' : '') . '. You can try again.',
+        };
+    }
+
+    /** Ask Safaricom about this order's waiting prompts (each at most every 5 seconds). */
+    private function checkPrompts(int $orderId): void
+    {
+        if (!($this->daraja?->configured() ?? false)) {
+            return;
+        }
+        $d = $this->pdo->prepare("SELECT * FROM store_daraja WHERE order_id = ? AND status = 'waiting' AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)
+                                  AND (last_checked_at IS NULL OR last_checked_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 SECOND)) ORDER BY id DESC LIMIT 3");
+        $d->execute([$orderId]);
+        foreach ($d->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $this->settlePrompt($row);
+        }
+    }
+
+    /** Prompts nobody is watching (the customer closed the page, no notice came): asked about when the owner looks. */
+    private function sweepPrompts(): void
+    {
+        if (!($this->daraja?->configured() ?? false)) {
+            return;
+        }
+        $last = (int) ($this->setting('daraja_swept_at') ?? 0);
+        if (time() - $last < 30) {
+            return;
+        }
+        $this->saveSetting('daraja_swept_at', (string) time());
+        $rows = $this->pdo->query("SELECT * FROM store_daraja WHERE status = 'waiting' AND order_id IS NOT NULL AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 SECOND)
+                                   AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY) ORDER BY id LIMIT 10")->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as $row) {
+            $this->settlePrompt($row);
+        }
+    }
+
+    /** Ask Safaricom how one prompt ended and act on it. Only Safaricom's own answer marks an order paid. */
+    private function settlePrompt(array $row): void
+    {
+        $this->pdo->prepare('UPDATE store_daraja SET last_checked_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$row['id']]);
+        $answer = $this->daraja?->query((string) $row['checkout_id'], $this->darajaToken()) ?? ['state' => 'unknown', 'code' => '', 'message' => ''];
+        // still on the phone, or no answer from Safaricom now: asked again later (only Safaricom's answer decides -
+        // an unanswered prompt comes back from Safaricom as failed, "timed out")
+        if ($answer['state'] === 'waiting' || $answer['state'] === 'unknown') {
+            return;
+        }
+        if ($answer['state'] === 'failed') {
+            $this->pdo->prepare("UPDATE store_daraja SET status = 'failed', result_code = ?, result_desc = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND status = 'waiting'")
+                ->execute([substr($answer['code'], 0, 20), mb_substr($answer['message'], 0, 200), $row['id']]);
+            return;
+        }
+        // paid: exactly once (two checks at once cannot both pay the order)
+        $mark = $this->pdo->prepare("UPDATE store_daraja SET status = 'paid', result_code = '0', result_desc = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND status = 'waiting'");
+        $mark->execute([mb_substr($answer['message'], 0, 200), $row['id']]);
+        if ($mark->rowCount() !== 1 || $row['order_id'] === null) {
+            return;
+        }
+        $order = $this->orderById((int) $row['order_id']);
+        if ($order === null) {
+            return;
+        }
+        $fresh = $this->pdo->prepare('SELECT receipt FROM store_daraja WHERE id = ?');
+        $fresh->execute([$row['id']]);
+        $receipt = (string) $fresh->fetchColumn();
+        $note = 'Paid with M-Pesa' . ($receipt !== '' ? ' ' . $receipt : '') . ': ' . self::money((int) $row['amount_shillings'] * 100) . ' (PIN prompt to ' . self::maskedPhone((string) $row['phone']) . ').';
+        if ($receipt !== '') {
+            $this->recordPromptReceipt($order, $row, $receipt);
+        }
+        if (in_array($order['status'], self::PAID_STATUSES, true) || $order['status'] === 'cancelled') {
+            $this->event((int) $order['id'], (string) $order['status'], $note . ' The order was already ' . ($order['status'] === 'cancelled' ? 'cancelled' : 'marked paid') . ' - check for a refund or double payment.', false);
+            $this->mail($this->ownerEmail(), 'Check shop order ' . $order['number'] . ': an extra M-Pesa payment', $note . "\nThe order was already " . $order['status'] . '. Check it on the shop admin page.');
+            return;
+        }
+        $this->moveTo($order, 'paid', $note, false);
+        $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $email = (string) $c->fetchColumn();
+        $this->mail($this->ownerEmail(), 'Shop payment received: ' . $order['number'] . ' ' . self::money((int) $row['amount_shillings'] * 100),
+            'Order ' . $order['number'] . " was paid with M-Pesa.\n" . $note . "\nCustomer: $email\n\nDeliver it and update the order on the shop admin page.");
+        $this->sendReceipt((int) $order['id'], $email);
+    }
+
+    private function orderById(int $id): ?array
+    {
+        $o = $this->pdo->prepare('SELECT * FROM store_orders WHERE id = ?');
+        $o->execute([$id]);
+        $row = $o->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    /** The receipt code on the order's M-Pesa list (and later marked used in the till phone's inbox). */
+    private function recordPromptReceipt(array $order, array $row, string $receipt): void
+    {
+        $this->pdo->prepare("INSERT IGNORE INTO store_mpesa (order_id, code, amount_cents, payer_name, payer_phone, received_at, how, inbox_claimed, created_at) VALUES (?, ?, ?, '', ?, ?, 'daraja', 0, UTC_TIMESTAMP())")
+            ->execute([$order['id'], $receipt, (int) $row['amount_shillings'] * 100, '0' . substr((string) $row['phone'], 3), gmdate('Y-m-d\TH:i:s\Z')]);
+    }
+
+    /**
+     * Safaricom's notice that a prompt ended (public address, secret key in it). Its words are not trusted: it only says
+     * which prompt to ask about, and gives the receipt code. Always answered "accepted" (Safaricom does not retry).
+     */
+    public function payNotice(string $key, string $raw): array
+    {
+        $accepted = [['ResultCode' => 0, 'ResultDesc' => 'Accepted'], 200];
+        if (!hash_equals($this->noticeKey(), $key)) {
+            return [['ResultCode' => 1, 'ResultDesc' => 'Rejected'], 403];
+        }
+        $data = json_decode($raw, true);
+        $cb = is_array($data) ? ($data['Body']['stkCallback'] ?? null) : null;
+        if (!is_array($cb) || !is_string($cb['CheckoutRequestID'] ?? null)) {
+            return $accepted;
+        }
+        $find = $this->pdo->prepare('SELECT * FROM store_daraja WHERE checkout_id = ?');
+        $find->execute([$cb['CheckoutRequestID']]);
+        $row = $find->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return $accepted;
+        }
+        if ((string) ($cb['ResultCode'] ?? '') === '0') {
+            $items = [];
+            foreach ((array) ($cb['CallbackMetadata']['Item'] ?? []) as $item) {
+                if (is_array($item) && isset($item['Name'])) {
+                    $items[(string) $item['Name']] = $item['Value'] ?? null;
+                }
+            }
+            $receipt = strtoupper((string) ($items['MpesaReceiptNumber'] ?? ''));
+            if (preg_match('/^[A-Z0-9]{8,12}$/', $receipt) === 1 && (int) ($items['Amount'] ?? -1) === (int) $row['amount_shillings']) {
+                $set = $this->pdo->prepare("UPDATE store_daraja SET receipt = ? WHERE id = ? AND receipt = ''");
+                $set->execute([$receipt, $row['id']]);
+                // already marked paid by an earlier check: the receipt is added now (once - a repeated notice adds nothing)
+                if ($set->rowCount() === 1 && $row['status'] === 'paid' && $row['order_id'] !== null && ($order = $this->orderById((int) $row['order_id'])) !== null) {
+                    $this->recordPromptReceipt($order, $row, $receipt);
+                    $this->event((int) $order['id'], (string) $order['status'], 'M-Pesa receipt: ' . $receipt . '.', false);
+                }
+            }
+        }
+        if ($row['status'] === 'waiting') {
+            $this->settlePrompt($row);
+        }
+        return $accepted;
+    }
+
+    /** "Pay with M-Pesa" on the customer's order: a new PIN prompt. @return array{0: array, 1: int} */
+    public function promptOrder(array $customer, array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''), (int) $customer['id']);
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if (!$this->darajaReady()) {
+            return self::fail('Paying with M-Pesa here is not available right now. Use the payment details on the order, or chat with us.', 503);
+        }
+        if (!self::validUtf8($body['phone'] ?? null)) {
+            return self::fail('Enter the M-Pesa phone number to pay from, like 0712345678.');
+        }
+        $this->checkPrompts((int) $order['id']);
+        $order = $this->orderByNumber((string) $order['number']);
+        $phone = self::mpesaPhone(($body['phone'] ?? '') !== '' ? $body['phone'] : $order['delivery_phone']);
+        if ($phone === null) {
+            return self::fail('Enter the M-Pesa phone number to pay from, like 0712345678.');
+        }
+        $prompt = $this->sendPrompt($order, $phone);
+        return [['success' => $prompt['ok'], 'message' => $prompt['message'], 'order' => $this->orderView($this->orderByNumber((string) $order['number']))], $prompt['ok'] ? 200 : 422];
+    }
+
+    /** The owner's Daraja status: which settings are missing (names only), the switch, the till. */
+    private function darajaStatus(): array
+    {
+        return ['configured' => $this->daraja?->configured() ?? false, 'missing' => $this->daraja?->missing() ?? ['consumer_key', 'consumer_secret', 'shortcode', 'till', 'passkey'],
+            'enabled' => $this->setting('daraja_enabled') === '1', 'till' => $this->daraja?->till() ?? ''];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminSaveDaraja(array $body): array
+    {
+        if (!is_bool($body['enabled'] ?? null)) {
+            return self::fail('Choose on or off.');
+        }
+        if ($body['enabled'] && !($this->daraja?->configured() ?? false)) {
+            return self::fail('Add the Daraja settings on the server first (config/daraja.local.php): ' . implode(', ', $this->daraja?->missing() ?? []) . '.');
+        }
+        $this->saveSetting('daraja_enabled', $body['enabled'] ? '1' : '0');
+        return [['success' => true, 'daraja' => $this->darajaStatus()], 200];
+    }
+
+    /** A KSh 1 prompt to the owner's own phone, to try the keys. @return array{0: array, 1: int} */
+    public function adminDarajaTest(array $body): array
+    {
+        if (!($this->daraja?->configured() ?? false)) {
+            return self::fail('Add the Daraja settings on the server first (config/daraja.local.php).');
+        }
+        $phone = self::mpesaPhone($body['phone'] ?? '');
+        if ($phone === null) {
+            return self::fail('Enter your M-Pesa phone number, like 0712345678.');
+        }
+        $last = (int) ($this->setting('daraja_test_at') ?? 0);
+        if (time() - $last < 30) {
+            return self::fail('Wait half a minute between tests.', 429);
+        }
+        $this->saveSetting('daraja_test_at', (string) time());
+        $token = $this->darajaToken();
+        if ($token === null) {
+            return self::fail('Safaricom did not accept the consumer key and secret (or could not be reached). Check them in config/daraja.local.php.', 502);
+        }
+        $answer = $this->daraja->prompt($phone, 1, 'NEXAPOSTEST', 'Test', $this->noticeUrl(), $token);
+        if (!$answer['ok']) {
+            return self::fail('Safaricom refused the prompt: ' . mb_substr($answer['message'], 0, 200) . ' Check the shortcode, till number and passkey.', 502);
+        }
+        $this->pdo->prepare("INSERT INTO store_daraja (order_id, checkout_id, merchant_id, phone, amount_shillings, status, created_at, updated_at) VALUES (NULL, ?, ?, ?, 1, 'waiting', UTC_TIMESTAMP(), UTC_TIMESTAMP())")
+            ->execute([$answer['checkout_id'], substr($answer['merchant_id'], 0, 80), $phone]);
+        return [['success' => true, 'checkout_id' => $answer['checkout_id'], 'message' => 'A KSh 1 prompt was sent to ' . self::maskedPhone($phone) . '. Enter your PIN, then press Check the test.'], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminDarajaTestCheck(array $body): array
+    {
+        $find = $this->pdo->prepare('SELECT * FROM store_daraja WHERE checkout_id = ? AND order_id IS NULL');
+        $find->execute([(string) ($body['checkout_id'] ?? '')]);
+        $row = $find->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return self::fail('That test was not found.', 404);
+        }
+        if ($row['status'] === 'waiting') {
+            $this->settlePrompt($row);
+            $find->execute([(string) $body['checkout_id']]);
+            $row = $find->fetch(PDO::FETCH_ASSOC);
+        }
+        $words = match ((string) $row['status']) {
+            'paid' => 'It works: Safaricom confirmed the KSh 1 payment' . ($row['receipt'] !== '' ? ' (' . $row['receipt'] . ')' : '') . '. You can switch the prompt on for customers.',
+            'waiting' => 'Still waiting for the PIN on your phone. Press Check the test again in a few seconds.',
+            default => 'Not paid: ' . ($row['result_desc'] !== '' ? $row['result_desc'] : 'the prompt was cancelled or timed out') . '.',
+        };
+        return [['success' => true, 'status' => (string) $row['status'], 'message' => $words], 200];
+    }
+
     // ---- automatic ratings ------------------------------------------------------------------------------------------------
     public const AUTO_REVIEW_DAYS = 5;
     public const AUTO_REVIEW_WORDS = 'Automatic rating: no problem reported within 5 days of delivery';
@@ -1915,6 +2400,7 @@ final class Store
     public function adminOrders(array $query): array
     {
         $this->matchMpesa();
+        $this->sweepPrompts();
         $where = [];
         $args = [];
         $status = (string) ($query['status'] ?? '');
@@ -2026,7 +2512,7 @@ final class Store
         return [['success' => true, 'products' => array_map(static fn (array $p): array => [
             'id' => (int) $p['id'], 'name' => (string) $p['name'], 'description' => (string) $p['description'],
             'price_cents' => (int) $p['price_cents'], 'stock' => $p['stock'] === null ? null : (int) $p['stock'],
-            'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'],
+            'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'], 'confirm_first' => (int) $p['confirm_first'] === 1,
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
         ], $rows)], 200];
@@ -2041,6 +2527,14 @@ final class Store
             }
         }
         $id = $body['id'] ?? null;
+        // "confirm with me first" (an item the owner orders in): changed only when the page sends it
+        $confirmFirst = null;
+        if (array_key_exists('confirm_first', $body)) {
+            if (!is_bool($body['confirm_first'])) {
+                return self::fail('Choose whether you confirm this item first.');
+            }
+            $confirmFirst = $body['confirm_first'];
+        }
         // the category is changed only when the page sends it; typed like one already used ("phones") it takes that
         // one's spelling ("Phones"), so the shop does not show the same category twice
         $category = null;
@@ -2093,8 +2587,8 @@ final class Store
         $this->pdo->beginTransaction();
         try {
             if ($id === null) {
-                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
-                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $status]);
+                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $confirmFirst ? 1 : 0, $status]);
                 $id = (int) $this->pdo->lastInsertId();
             } else {
                 if (!is_int($id)) {
@@ -2107,6 +2601,9 @@ final class Store
                 }
                 if ($category !== null) {
                     $this->pdo->prepare('UPDATE store_products SET category = ? WHERE id = ?')->execute([$category, $id]);
+                }
+                if ($confirmFirst !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET confirm_first = ? WHERE id = ?')->execute([$confirmFirst ? 1 : 0, $id]);
                 }
                 $exists = $this->pdo->prepare('SELECT 1 FROM store_products WHERE id = ? AND deleted_at IS NULL');
                 $exists->execute([$id]);

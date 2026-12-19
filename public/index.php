@@ -22,6 +22,7 @@ use License\Services\Paystack;
 use License\Services\Plans;
 use License\Services\Purchases;
 use License\Services\Recovery;
+use License\Services\Daraja;
 use License\Services\Store;
 use License\Services\TrialRefused;
 use License\Services\Trials;
@@ -1336,7 +1337,7 @@ if ($action === 'paystack_webhook' && $method === 'POST') {
         if (!$paystackForShop->validSignature($rawWebhook, headerValue('X-Paystack-Signature'))) {
             jsonResponse(['success' => false, 'message' => 'Bad signature.'], 401);
         }
-        (new Store($pdo, $licenseConfig, $paystackForShop))->webhookEvent($webhookEvent);
+        (new Store($pdo, $licenseConfig, $paystackForShop, new Daraja($licenseConfig)))->webhookEvent($webhookEvent);
         jsonResponse(['success' => true]);
     }
     // The raw body, exactly as sent: the signature is over these bytes, not over
@@ -1429,7 +1430,7 @@ if ($action === 'transfer_license' && $method === 'POST') {
  * "Authorization: Bearer <token>" from store_sign_in; the owner's actions (store_admin_*) need the admin secret.
  */
 if (str_starts_with($action, 'store_')) {
-    $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig));
+    $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig), new Daraja($licenseConfig));
     $body = $method === 'POST' ? requestBody() : [];
 
     if (($action === 'store_image' || $action === 'store_admin_image') && $method === 'GET') {
@@ -1460,6 +1461,11 @@ if (str_starts_with($action, 'store_')) {
         echo $image['bytes'];
         exit;
     }
+    // Safaricom's notice that an M-Pesa PIN prompt ended (Daraja); the key in the address says it is ours to read
+    if ($action === 'store_pay_notice' && $method === 'POST') {
+        [$payload, $status] = $store->payNotice((string) ($_GET['k'] ?? ''), (string) file_get_contents('php://input'));
+        jsonResponse($payload, $status);
+    }
     if ($action === 'store_products' && $method === 'GET') {
         [$payload, $status] = $store->products();
         jsonResponse($payload, $status, 30);
@@ -1485,7 +1491,7 @@ if (str_starts_with($action, 'store_')) {
         'store_me' => 'GET', 'store_update_me' => 'POST', 'store_place_order' => 'POST', 'store_my_orders' => 'GET',
         'store_pay_order' => 'POST', 'store_check_order' => 'POST', 'store_cancel_order' => 'POST',
         'store_save_review' => 'POST', 'store_delete_review' => 'POST', 'store_pay_mpesa' => 'POST',
-        'store_upload_review_image' => 'POST',
+        'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST',
     ];
     if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
         $customer = $store->customerFor(headerValue('Authorization'));
@@ -1504,6 +1510,7 @@ if (str_starts_with($action, 'store_')) {
             'store_delete_review' => $store->deleteMyReview($customer, $body),
             'store_pay_mpesa' => $store->payWithMpesa($customer, $body),
             'store_upload_review_image' => $store->uploadReviewImage($customer, $body),
+            'store_mpesa_prompt' => $store->promptOrder($customer, $body),
         };
         jsonResponse($payload, $status);
     }
@@ -1514,6 +1521,7 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
         'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
         'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
+        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1533,6 +1541,9 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_check_mpesa' => $store->adminCheckMpesa(),
             'store_admin_use_mpesa' => $store->adminUseMpesa($body),
             'store_admin_record_past_sale' => $store->adminRecordPastSale($body),
+            'store_admin_save_daraja' => $store->adminSaveDaraja($body),
+            'store_admin_daraja_test' => $store->adminDarajaTest($body),
+            'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),
         };
         jsonResponse($payload, $status);
     }

@@ -15,7 +15,7 @@ const PHOTO_SIDE = 1600;
 
 // The owner's words for each status (the customer sees friendlier ones, sent by the server).
 const STATUS_LABEL = {
-  pending_payment: 'Waiting for Paystack payment',
+  pending_payment: 'Waiting for the online payment',
   requested: 'Order request - confirm it',
   awaiting_payment: 'Confirmed - waiting for payment',
   paid: 'Paid',
@@ -258,8 +258,15 @@ function drawOrder(o) {
   if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
   if (o.mpesa && o.mpesa.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
-    const how = { auto: 'matched automatically', customer: "from the customer's message", owner: 'code typed by you' };
+    const how = { auto: 'matched automatically', customer: "from the customer's message", owner: 'code typed by you', daraja: 'PIN prompt' };
     for (const m of o.mpesa) box.appendChild(el('div', { class: 'small' }, [el('code', { text: m.code }), ' · ' + money(m.amount_cents) + (m.payer_name ? ' from ' + m.payer_name : '') + (m.payer_phone ? ' (' + m.payer_phone + ')' : '') + ' · ' + (how[m.how] || m.how) + ' · ' + when(m.created_at)]));
+  }
+  if (o.prompts && o.prompts.length) {
+    box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa PIN prompts' }));
+    const words = { waiting: 'waiting for the PIN', paid: 'paid', failed: 'not paid' };
+    for (const d of o.prompts) box.appendChild(el('div', { class: 'small' }, [
+      (d.receipt ? el('code', { text: d.receipt }) : ''), (d.receipt ? ' · ' : '') + 'KSh ' + Number(d.amount_shillings).toLocaleString('en-KE') + ' to 0' + String(d.phone).slice(3)
+        + ' · ' + (words[d.status] || d.status) + (d.status === 'failed' && d.result_desc ? ' (' + d.result_desc + ')' : '') + ' · ' + when(d.created_at)]));
   }
   if (o.payments && o.payments.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Paystack payments' }));
@@ -414,6 +421,7 @@ function openProduct(id) {
   document.getElementById('productPrice').value = p ? String(p.price_cents / 100) : '';
   document.getElementById('productStock').value = p && p.stock !== null ? String(p.stock) : '';
   document.getElementById('productStatus').value = p ? p.status : 'active';
+  document.getElementById('productConfirmFirst').checked = !!(p && p.confirm_first);
   drawOptions(p ? p.options || {} : {});
   document.getElementById('productDeleteBtn').hidden = !p;
   say('productMsg', '', '');
@@ -530,6 +538,7 @@ async function saveProduct() {
     price_cents: Math.round(Number(priceText) * 100),
     stock: stockText === '' ? null : Number(stockText),
     status: document.getElementById('productStatus').value,
+    confirm_first: document.getElementById('productConfirmFirst').checked,
     images: editing.images,
   };
   const options = readOptions();
@@ -766,7 +775,55 @@ async function loadMpesa() {
   drawMpesa(data);
 }
 
+let darajaTestId = null;
+
+function drawDaraja(d) {
+  if (!d) return;
+  const box = document.getElementById('darajaEnabled');
+  box.checked = !!d.enabled;
+  box.disabled = !d.configured;
+  document.getElementById('darajaState').textContent = !d.configured
+    ? 'Not set up yet. On the server, the file config/daraja.local.php still needs: ' + d.missing.join(', ') + '.'
+    : (d.enabled ? 'On' : 'Ready, but off') + ' · paying your till ' + d.till + '.';
+  document.getElementById('darajaTestBtn').disabled = !d.configured;
+}
+
+async function saveDaraja() {
+  const button = document.getElementById('darajaSaveBtn');
+  button.disabled = true;
+  say('darajaMsg', '', 'Saving...');
+  const data = await api('store_admin_save_daraja', { enabled: document.getElementById('darajaEnabled').checked });
+  button.disabled = false;
+  if (!data.success) { say('darajaMsg', 'err', data.message || 'It could not be saved.'); return; }
+  drawDaraja(data.daraja);
+  say('darajaMsg', 'ok', data.daraja.enabled ? 'Saved. Customers can now pay with the M-Pesa prompt.' : 'Saved. The M-Pesa prompt is off.');
+}
+
+async function testDaraja() {
+  const button = document.getElementById('darajaTestBtn');
+  button.disabled = true;
+  say('darajaMsg', '', 'Sending the KSh 1 prompt...');
+  const data = await api('store_admin_daraja_test', { phone: document.getElementById('darajaTestPhone').value });
+  button.disabled = false;
+  if (!data.success) { say('darajaMsg', 'err', data.message || 'The test could not be sent.'); return; }
+  darajaTestId = data.checkout_id;
+  document.getElementById('darajaCheckBtn').hidden = false;
+  say('darajaMsg', 'ok', data.message);
+}
+
+async function checkDarajaTest() {
+  if (!darajaTestId) return;
+  const button = document.getElementById('darajaCheckBtn');
+  button.disabled = true;
+  say('darajaMsg', '', 'Asking Safaricom...');
+  const data = await api('store_admin_daraja_test_check', { checkout_id: darajaTestId });
+  button.disabled = false;
+  if (!data.success) { say('darajaMsg', 'err', data.message || 'It could not be checked.'); return; }
+  say('darajaMsg', data.status === 'paid' ? 'ok' : (data.status === 'failed' ? 'err' : ''), data.message);
+}
+
 function drawMpesa(data) {
+  drawDaraja(data.daraja);
   const select = clear(document.getElementById('mpesaShop'));
   select.appendChild(el('option', { value: '0', text: 'None - I confirm M-Pesa payments myself' }));
   for (const s of data.shops || []) {
@@ -834,6 +891,9 @@ async function checkMpesa() {
   on('mpesaCheckBtn', 'click', function (event) { checkMpesa(); });
   on('orderTemplate', 'change', function (event) { applyTemplate(); });
   on('recordPastBtn', 'click', function (event) { openPastSale(); });
+  on('darajaSaveBtn', 'click', function (event) { saveDaraja(); });
+  on('darajaTestBtn', 'click', function (event) { testDaraja(); });
+  on('darajaCheckBtn', 'click', function (event) { checkDarajaTest(); });
   on('pastDialogClose', 'click', function (event) { document.getElementById('pastDialog').close(); });
   on('addPastItemBtn', 'click', function (event) { addPastItem(); });
   on('pastSaveBtn', 'click', function (event) { savePastSale(); });

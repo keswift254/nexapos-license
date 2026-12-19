@@ -195,7 +195,18 @@
     </section>
 
     <section class="card" id="mpesaPanel" hidden>
-      <h2>M-Pesa payments from your till phone</h2>
+      <h2>M-Pesa PIN prompt at checkout (Safaricom Daraja)</h2>
+      <p class="muted small">Customers pay your till straight from the shop: they get the M-Pesa PIN prompt on their phone, and the order is marked paid once Safaricom confirms it. Items you tick "confirm with me first" on still come to you as order requests.</p>
+      <p class="small" id="darajaState"></p>
+      <label class="check"><input type="checkbox" id="darajaEnabled"> Offer "Pay now with M-Pesa" at checkout and on orders</label>
+      <div class="row" style="margin-top:8px"><button id="darajaSaveBtn" type="button">Save</button></div>
+      <h3 style="margin:16px 0 4px;font-size:16px">Try it with KSh 1</h3>
+      <p class="muted small" style="margin-top:0">Sends a KSh 1 prompt to your own phone, paid to your till, to check the settings work.</p>
+      <div class="row"><input id="darajaTestPhone" type="tel" maxlength="20" placeholder="07XX XXX XXX" style="max-width:220px" aria-label="Your M-Pesa phone number">
+        <button id="darajaTestBtn" type="button" class="ghost">Send the KSh 1 prompt</button>
+        <button id="darajaCheckBtn" type="button" class="ghost" hidden>Check the test</button></div>
+      <div class="msg" id="darajaMsg"></div>
+      <h2 style="margin-top:22px">M-Pesa payments from your till phone</h2>
       <p class="muted small">When a customer pays your till or paybill, the M-Pesa message reaches your till phone, which passes it on to your NexaPOS shop. Choose that shop here and website orders are marked paid by themselves - only when it is certain: a paybill payment whose account number is the order number, or the exact total of one waiting order paid from that order's phone. Otherwise the customer pastes the M-Pesa message they got on My account (only its code is used, checked against what your till phone received), or you type the code on the order. Each payment is used once: a till cannot use it on a sale afterwards.</p>
       <label for="mpesaShop">Shop whose till phone receives website payments</label>
       <select id="mpesaShop"></select>
@@ -288,6 +299,7 @@
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
     <label>Condition (tick the ones you sell)</label>
     <div id="optCondition" class="opt-rows"></div>
+    <label class="check"><input type="checkbox" id="productConfirmFirst"> Confirm with me first (for items you order in): customers send an order request instead of paying at once</label>
     <label for="productStatus">In the shop</label>
     <select id="productStatus"><option value="active">Shown</option><option value="hidden">Hidden (not in the shop)</option></select>
     <label>Photos (up to 8; the first one is the main photo) - add them, paste them (Ctrl+V) or drag them here</label>
