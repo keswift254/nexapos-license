@@ -47,7 +47,7 @@ final class Store
     /** Statuses in which money is known to have arrived (for the totals). */
     private const PAID_STATUSES = ['paid', 'processing', 'shipped', 'delivered'];
 
-    public const MAX_IMAGES = 8;
+    public const MAX_IMAGES = 11;   // (2026-12-20 owner: 11 photos a product)
     private const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
     private const MAX_LINES = 50;
     private const MAX_QUANTITY = 1000;
@@ -74,7 +74,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v8_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v9_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -338,6 +338,11 @@ final class Store
         if ((int) $column->fetchColumn() < 250) {
             $pdo->exec('ALTER TABLE store_order_items MODIFY name VARCHAR(250) NOT NULL');
         }
+        // (2026-12-20) the shipping time the owner gives each product ("2-3 days in Nairobi"), shown on its page
+        $column->execute(['store_products', 'shipping_time']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec("ALTER TABLE store_products ADD COLUMN shipping_time VARCHAR(80) NOT NULL DEFAULT '' AFTER category");
+        }
         // (2026-12-20) a sale the owner records by hand may have no account yet (attached later, when the buyer signs up)
         $nullable = $pdo->prepare('SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?');
         $nullable->execute(['store_orders', 'customer_id']);
@@ -424,9 +429,11 @@ final class Store
     {
         $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
-                    (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
+                    (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
+                    (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
+                     WHERE i.product_id = p.id AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) AS sold
              FROM store_products p WHERE p.status = 'active' AND p.deleted_at IS NULL ORDER BY p.id DESC"
         )->fetchAll(PDO::FETCH_ASSOC);
         $images = $this->imagesFor(array_map(static fn (array $r): int => (int) $r['id'], $rows));
@@ -442,9 +449,11 @@ final class Store
     {
         $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
-                    (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
+                    (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
+                    (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
+                     WHERE i.product_id = p.id AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) AS sold
              FROM store_products p WHERE p.id = ? AND p.status = 'active' AND p.deleted_at IS NULL"
         );
         $find->execute([$id]);
@@ -497,6 +506,11 @@ final class Store
             'in_stock' => $stock === null || $stock > 0,
             // the count only when few are left ("Only 3 left"); otherwise the shop does not show it
             'few_left' => $stock !== null && $stock > 0 && $stock <= 5 ? $stock : null,
+            // (2026-12-20, owner) how many are left (null: the owner does not count this product's stock) and how many
+            // were bought (paid orders and sales recorded by hand), shown next to "Add to cart"
+            'stock_left' => $stock === null ? null : max(0, $stock),
+            'sold' => (int) ($row['sold'] ?? 0),
+            'shipping_time' => (string) ($row['shipping_time'] ?? ''),
             'images' => $imageIds,
             'rating' => $row['rating'] === null ? null : round((float) $row['rating'], 1),
             'reviews' => (int) $row['reviews'],
@@ -507,7 +521,7 @@ final class Store
     // Stored as {"storage":[{"label":"256GB","extra_cents":0},...],"colour":[...],"condition":[...]}; a group with no choices is
     // left out. The customer picks one choice of each group; the item's price is the product's price plus the choices' extras.
     public const OPTION_GROUPS = ['storage' => 'Storage', 'colour' => 'Colour', 'condition' => 'Condition'];
-    public const CONDITIONS = ['80%', '90%', '95%', '99%'];
+    public const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
     private const MAX_CHOICES = 12;
 
     /** The options saved on a product (never fails: bad JSON reads as none). */
@@ -615,7 +629,7 @@ final class Store
                 return [null, 'Choose the ' . strtolower(self::OPTION_GROUPS[$group]) . ' of ' . $productName . ' again: remove it from your cart and add it once more.'];
             }
             $extra += $match['extra_cents'];
-            $words[] = $group === 'condition' ? $match['label'] . ' condition' : $match['label'];
+            $words[] = $group === 'condition' && $match['label'] !== 'Used' ? $match['label'] . ' condition' : $match['label'];   // "95% condition", "Good condition", "Used"
         }
         return [$extra, implode(', ', $words), implode("\x1F", $words)];
     }
@@ -3034,7 +3048,7 @@ final class Store
         return [['success' => true, 'products' => array_map(static fn (array $p): array => [
             'id' => (int) $p['id'], 'name' => (string) $p['name'], 'description' => (string) $p['description'],
             'price_cents' => (int) $p['price_cents'], 'stock' => $p['stock'] === null ? null : (int) $p['stock'],
-            'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'], 'confirm_first' => (int) $p['confirm_first'] === 1,
+            'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'], 'shipping_time' => (string) $p['shipping_time'], 'confirm_first' => (int) $p['confirm_first'] === 1,
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
         ], $rows)], 200];
@@ -3073,6 +3087,14 @@ final class Store
         }
         $name = self::line($body['name'] ?? '', 120);
         $description = self::text($body['description'] ?? '', 5000);
+        // (2026-12-20) the shipping time, one line ("2-3 days in Nairobi"); changed only when the page sends it
+        $shippingTime = null;
+        if (array_key_exists('shipping_time', $body)) {
+            if (!is_string($body['shipping_time']) || mb_strlen(trim($body['shipping_time'])) > 80) {
+                return self::fail('Keep the shipping time short: at most 80 characters.');
+            }
+            $shippingTime = self::line($body['shipping_time'], 80);
+        }
         $price = $body['price_cents'] ?? null;
         $stock = $body['stock'] ?? null;
         $status = (string) ($body['status'] ?? 'active');
@@ -3109,8 +3131,8 @@ final class Store
         $this->pdo->beginTransaction();
         try {
             if ($id === null) {
-                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
-                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $confirmFirst ? 1 : 0, $status]);
+                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, shipping_time, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $shippingTime ?? '', $confirmFirst ? 1 : 0, $status]);
                 $id = (int) $this->pdo->lastInsertId();
             } else {
                 if (!is_int($id)) {
@@ -3126,6 +3148,9 @@ final class Store
                 }
                 if ($confirmFirst !== null) {
                     $this->pdo->prepare('UPDATE store_products SET confirm_first = ? WHERE id = ?')->execute([$confirmFirst ? 1 : 0, $id]);
+                }
+                if ($shippingTime !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET shipping_time = ? WHERE id = ?')->execute([$shippingTime, $id]);
                 }
                 $exists = $this->pdo->prepare('SELECT 1 FROM store_products WHERE id = ? AND deleted_at IS NULL');
                 $exists->execute([$id]);

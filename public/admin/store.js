@@ -7,7 +7,7 @@
 
 const API = new URL('../index.php', location.href).href;
 const SHOP_URL = 'https://nexapos.cc/shop/';
-const MAX_PHOTOS = 8;
+const MAX_PHOTOS = 11;
 const PHOTO_SIDE = 1600;
 
 // The owner's words for each status (the customer sees friendlier ones, sent by the server).
@@ -29,7 +29,7 @@ let currentOrder = null;
 let editing = null;        // the product being edited: {id|null, images: [ids]}
 let searchTimer = null;
 let customerWords = {};     // what the customer reads for each stage (from the server)
-const CONDITIONS = ['80%', '90%', '95%', '99%'];
+const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];
 // ready-made order updates: [label, status ('' = keep), message]
 const TEMPLATES = [
   ['Payment received - preparing the order', 'processing', 'We have received your payment and are preparing your order.'],
@@ -395,7 +395,7 @@ async function loadProducts() {
   for (const p of products) {
     body.appendChild(el('tr', {}, [
       el('td', {}, [p.images.length ? el('img', { class: 'thumb', src: imageUrl(p.images[0]), alt: '' }) : el('span', { class: 'thumb' })]),
-      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
+      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + (p.shipping_time ? ' · ships: ' + p.shipping_time : '') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
       el('td', { text: money(p.price_cents) }),
       el('td', { text: p.stock === null ? 'Not counted' : String(p.stock) }),
       el('td', {}, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')]),
@@ -432,6 +432,7 @@ function openProduct(id) {
   document.getElementById('productName').value = p ? p.name : '';
   document.getElementById('productDescription').value = p ? p.description : '';
   document.getElementById('productCategory').value = p ? p.category || '' : '';
+  document.getElementById('productShippingTime').value = p ? p.shipping_time || '' : '';
   const list = document.getElementById('categoryList');
   clear(list);
   [...new Set(products.map((x) => x.category).filter(Boolean))].sort((a, b) => a.localeCompare(b)).forEach((c) => list.appendChild(el('option', { value: c })));
@@ -552,6 +553,7 @@ async function saveProduct() {
     name: document.getElementById('productName').value,
     description: document.getElementById('productDescription').value,
     category: document.getElementById('productCategory').value,
+    shipping_time: document.getElementById('productShippingTime').value.trim(),
     price_cents: Math.round(Number(priceText) * 100),
     stock: stockText === '' ? null : Number(stockText),
     status: document.getElementById('productStatus').value,
@@ -619,7 +621,7 @@ function drawOptions(options) {
     check.checked = !!have[label];
     conditions.appendChild(el('div', { class: 'opt-row cond-row' }, [
       el('label', { class: 'check', style: 'margin:0' }, [check, ' ' + label]),
-      el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: have[label] ? centsText(have[label].extra_cents) : '', 'aria-label': 'Price difference for ' + label + ' condition' }),
+      el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: have[label] ? centsText(have[label].extra_cents) : '', 'aria-label': 'Price difference for ' + (label === 'Used' ? 'used' : label + ' condition') }),
     ]));
   }
 }

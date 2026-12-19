@@ -314,6 +314,8 @@
       <div><label for="productPrice">Price (KSh)</label><input id="productPrice" inputmode="decimal" placeholder="4500"></div>
       <div><label for="productStock">In stock (leave empty if you do not count it)</label><input id="productStock" inputmode="numeric" placeholder="10"></div>
     </div>
+    <label for="productShippingTime">Shipping time (shown on the product page; leave empty for none)</label>
+    <input id="productShippingTime" maxlength="80" placeholder="For example: 1-2 days in Nairobi, 3-5 days elsewhere">
     <h2 style="margin-top:18px">Choices (for phones and similar)</h2>
     <p class="muted small" style="margin-top:0">Leave empty for products without choices. The customer must pick one of each group you fill in. "Price difference" is added to the price above (write a minus for less, e.g. -2000); leave it empty for the same price.</p>
     <label>Storage</label>
@@ -327,7 +329,7 @@
     <label class="check"><input type="checkbox" id="productConfirmFirst"> Confirm with me first (for items you order in): customers send an order request instead of paying at once</label>
     <label for="productStatus">In the shop</label>
     <select id="productStatus"><option value="active">Shown</option><option value="hidden">Hidden (not in the shop)</option></select>
-    <label>Photos (up to 8; the first one is the main photo) - add them, paste them (Ctrl+V) or drag them here</label>
+    <label>Photos (up to 11; the first one is the main photo) - add them, paste them (Ctrl+V) or drag them here</label>
     <div class="photos" id="productPhotos"></div>
     <div class="row" style="margin-top:8px">
       <button id="productPhotoBtn" type="button" class="ghost">+ Add photos</button>
@@ -342,6 +344,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261220.5"></script>
+<script src="store.js?v=20261220.6"></script>
 </body>
 </html>

@@ -91,7 +91,7 @@ r=$(apost store_admin_save_product '{"name":"A","price_cents":0}'); check "price
 r=$(apost store_admin_save_product '{"name":"A","price_cents":"100"}'); check "price as text: refused" "$r" "price above 0"
 r=$(apost store_admin_save_product '{"name":"A","price_cents":100,"stock":-1}'); check "stock below 0: refused" "$r" "Stock is a whole number"
 r=$(apost store_admin_save_product '{"name":"A","price_cents":100,"status":"gone"}'); check "odd status: refused" "$r" "shown or hidden"
-r=$(apost store_admin_save_product '{"name":"A","price_cents":100,"images":[1,2,3,4,5,6,7,8,9]}'); check "9 photos: refused" "$r" "At most 8"
+r=$(apost store_admin_save_product '{"name":"A","price_cents":100,"images":[1,2,3,4,5,6,7,8,9,10,11,12]}'); check "12 photos: refused" "$r" "At most 11"
 r=$(apost store_admin_save_product '{"name":"A","price_cents":100,"images":[424242]}'); check "an unknown photo: refused" "$r" "could not be found"
 r=$(apost store_admin_save_product "{\"name\":\"Receipt printer 58mm\",\"description\":\"Bluetooth thermal printer.\\nWorks with NexaPOS.\",\"price_cents\":450000,\"stock\":3,\"images\":[$IMG2,$IMG1]}")
 check "a product with stock and two photos" "$(jget "$r" success)" "true"; P1=$(jget "$r" id)
@@ -371,7 +371,7 @@ r=$(apost store_admin_update_order "{\"number\":\"$NM5\",\"status\":\"paid\",\"n
 M=$(mail_last second@example.com); check "...the customer gets a receipt" "$(jget "$M" subject)" "Receipt for your NexaPOS order $NM5"
 check "...saying the payment was confirmed by NexaPOS" "$(jget "$M" text)" "Payment confirmed by NexaPOS"; check "...with the owner's note" "$(jget "$M" text)" "Paid in cash at the shop."
 echo "=== choices: storage, colour, condition ==="
-r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"85%","extra_cents":0}]}}'); check "a condition that is not offered: refused" "$r" "Condition is one of 80%, 90%, 95%, 99%"
+r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"85%","extra_cents":0}]}}'); check "a condition that is not offered: refused" "$r" "Condition is one of 80%, 90%, 95%, 99%, Used, Good, Very good, Excellent"
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"storage":[{"label":"256GB","extra_cents":0},{"label":"256gb","extra_cents":5}]}}'); check "a choice twice: refused" "$r" "is there twice"
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"80%","extra_cents":-4000000}]}}'); check "a choice costing nothing: refused" "$r" "cheapest choice would cost nothing"
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"storage":[{"label":"","extra_cents":0}]}}'); check "a choice without a name: refused" "$r" "give every choice a name"
@@ -397,6 +397,30 @@ check "...other choices are another line" "$(jget "$r" order.items.1.name)" "Gal
 check "...the total adds up" "$(jget "$r" order.total_cents)" "17612000"
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PH,\"quantity\":2,\"options\":{\"storage\":\"256GB\",\"colour\":\"Mint\",\"condition\":\"99%\"}},{\"product_id\":$PH,\"quantity\":4,\"options\":{\"storage\":\"512GB\",\"colour\":\"Mint\",\"condition\":\"99%\"}}],$DEL}"); check "the stock counts every choice of the product together" "$r" "Only 5 Galaxy Z Flip5 left"
 check "the owner is told the choices" "$(jget "$(mail_last owner@nexapos.test)" text)" "Galaxy Z Flip5 (512GB, Graphite, 90% condition)"
+
+echo "=== (2026-12-20) Used condition, shipping time, how many bought and left ==="
+r=$(apost store_admin_save_product '{"name":"Old Phone","price_cents":900000,"stock":4,"shipping_time":"'"$(printf 'x%.0s' $(seq 1 81))"'"}'); check "a shipping time over 80 characters: refused" "$r" "at most 80 characters"
+r=$(apost store_admin_save_product '{"name":"Old Phone","price_cents":900000,"stock":4,"shipping_time":"  1-2 days in Nairobi  ","options":{"condition":[{"label":"Used","extra_cents":0},{"label":"95%","extra_cents":200000},{"label":"Very good","extra_cents":100000}]}}'); UP=$(jget "$r" id); check "a product with a Used condition and a shipping time is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$UP"); check "the shop shows the shipping time (trimmed)" "$(jget "$r" product.shipping_time)" "1-2 days in Nairobi"
+check "...the Used choice" "$(jget "$r" product.options.condition.0.label)" "Used"
+check "...how many are left" "$(jget "$r" product.stock_left)" "4"; check "...none bought yet" "$(jget "$r" product.sold)" "0"
+r=$(aget store_admin_products); check "the admin page gets the shipping time back" "$r" '"shipping_time":"1-2 days in Nairobi"'
+apost store_admin_save_product "{\"id\":$UP,\"name\":\"Old Phone\",\"price_cents\":900000,\"stock\":4}" >/dev/null
+check "saving without the shipping time keeps it" "$(jget "$(get store_product "id=$UP")" product.shipping_time)" "1-2 days in Nairobi"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$UP,\"quantity\":3,\"options\":{\"condition\":\"Used\"}}],$DEL}"); UNO=$(jget "$r" order.number)
+check "a Used one is ordered, named just Used" "$(jget "$r" order.items.0.name)" "Old Phone (Used)"
+check_not "...not 'Used condition'" "$r" "Used condition"
+apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 555123\"}" >/dev/null
+r=$(apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"paid\"}"); check "...paid" "$(jget "$r" order.status)" "paid"
+r=$(get store_product "id=$UP"); check "the shop counts it as bought" "$(jget "$r" product.sold)" "3"; check "...and 1 left" "$(jget "$r" product.stock_left)" "1"
+check "...the shop list says the same" "$(get store_products | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); foreach($d["products"] as $p){ if($p["id"]==$argv[1]) echo $p["sold"], "/", $p["stock_left"]; }' "$UP")" "3/1"
+apost store_admin_save_product "{\"id\":$UP,\"name\":\"Old Phone\",\"price_cents\":900000,\"stock\":1,\"shipping_time\":\"\"}" >/dev/null
+check "an empty shipping time takes it away" "$(jget "$(get store_product "id=$UP")" product.shipping_time)" ""
+check "another product shows its own count" "$(jget "$(get store_product "id=$PH")" product.stock_left)" "5"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$UP,\"quantity\":1,\"options\":{\"condition\":\"Very good\"}}],$DEL}"); check "Very good is named 'Very good condition'" "$(jget "$r" order.items.0.name)" "Old Phone (Very good condition)"
+check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cents)" "1000000"
+apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"cancelled\"}" >/dev/null
+check "a cancelled order no longer counts as bought" "$(jget "$(get store_product "id=$UP")" product.sold)" "0"
 
 echo "=== the estimated delivery date ==="
 TOMORROW=$("$PHP" -r 'echo gmdate("Y-m-d", time() + 86400);'); TOMORROW_W=$("$PHP" -r 'echo gmdate("D j M Y", time() + 86400);')
