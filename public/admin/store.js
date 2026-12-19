@@ -31,6 +31,20 @@ let products = [];
 let currentOrder = null;
 let editing = null;        // the product being edited: {id|null, images: [ids]}
 let searchTimer = null;
+let customerWords = {};     // what the customer reads for each stage (from the server)
+const CONDITIONS = ['80%', '90%', '95%', '99%'];
+// ready-made order updates: [label, status ('' = keep), message]
+const TEMPLATES = [
+  ['Payment received - preparing the order', 'processing', 'We have received your payment and are preparing your order.'],
+  ['Getting the item from our supplier', 'processing', 'We are getting your item from our supplier. We will update you as soon as it is with us.'],
+  ['Packed and ready to go', 'processing', 'Your order is packed and ready to go.'],
+  ['Handed to the courier', 'shipped', 'Your order has been handed to the courier.'],
+  ['Arrived in your town', 'shipped', 'Your order has arrived in your town. We will call you before delivering it.'],
+  ['Out for delivery today', 'shipped', 'Your order is out for delivery today. Please keep your phone on.'],
+  ['Ready for pick-up', 'shipped', 'Your order is ready for you to pick up. Chat with us to agree on the time and place.'],
+  ['Delayed', '', 'Sorry - your order is delayed. We will update you as soon as we know more.'],
+  ['Delivered - thank you', 'delivered', 'Your order was delivered. Thank you for shopping with NexaPOS!'],
+];
 
 // ---- small helpers -----------------------------------------------------------------------------------------------------
 function el(tag, attrs, children) {
@@ -136,6 +150,7 @@ async function signIn() {
 }
 
 function drawOverview(data) {
+  if (data.status_words) customerWords = data.status_words;
   const tiles = clear(document.getElementById('tiles'));
   const counts = data.counts || {};
   const tile = (n, words, filter) => {
@@ -148,7 +163,7 @@ function drawOverview(data) {
   tiles.appendChild(tile(counts.shipped || 0, 'On the way', 'shipped'));
   tiles.appendChild(tile(money(data.paid_this_month_cents), 'Paid this month', ''));
   tiles.appendChild(tile(money(data.paid_total_cents), 'Paid in total', ''));
-  if (!data.paystack) tiles.appendChild(el('div', { class: 'warn-box', text: 'Paystack is not set up on the licence server, so customers can only send order requests.' }));
+  if (data.paystack === false && data.paystack_ready === false) tiles.appendChild(el('div', { class: 'warn-box', text: 'Paystack is not set up on the licence server, so customers can only send order requests.' }));
 }
 
 async function refreshOverview() {
@@ -159,10 +174,11 @@ async function refreshOverview() {
 function showTab(name) {
   tab = name;
   for (const button of document.querySelectorAll('#tabs button')) button.classList.toggle('on', button.dataset.tab === name);
-  for (const panel of ['orders', 'products', 'reviews', 'customers']) document.getElementById(panel + 'Panel').hidden = panel !== name;
+  for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa']) document.getElementById(panel + 'Panel').hidden = panel !== name;
   if (name === 'orders') loadOrders();
   else if (name === 'products') loadProducts();
   else if (name === 'reviews') loadReviews();
+  else if (name === 'mpesa') loadMpesa();
   else loadCustomers();
 }
 
@@ -170,6 +186,9 @@ function refresh() { refreshOverview(); showTab(tab); }
 
 // ---- orders --------------------------------------------------------------------------------------------------------------
 function fillOrderFilter() {
+  const template = document.getElementById('orderTemplate');
+  template.appendChild(el('option', { value: '', text: 'Write my own update' }));
+  TEMPLATES.forEach((t, i) => template.appendChild(el('option', { value: String(i), text: t[0] })));
   const select = document.getElementById('orderFilter');
   select.appendChild(el('option', { value: 'open', text: 'Open orders (not delivered or cancelled)' }));
   select.appendChild(el('option', { value: '', text: 'All orders' }));
@@ -193,7 +212,7 @@ async function loadOrders() {
       el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.customer.email })]),
       el('td', { class: 'hide-small', text: items }),
       el('td', { text: money(o.total_cents) }),
-      el('td', {}, [pill(o.status), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : 'Request' })]),
+      el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : 'Request' })]),
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Order', 'Customer', 'Items', 'Total', 'Status'].map((h, i) => el('th', { class: i === 2 ? 'hide-small' : null, text: h })))]), body]));
@@ -214,13 +233,19 @@ function drawOrder(o) {
   currentOrder = o;
   document.getElementById('orderTitle').textContent = 'Order ' + o.number;
   const box = clear(document.getElementById('orderBody'));
-  box.appendChild(el('p', {}, [pill(o.status), ' ', el('span', { class: 'muted small', text: 'Placed ' + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : 'Order request') + (o.paid_at ? ' · paid ' + when(o.paid_at) : '') })]));
+  box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: 'Placed ' + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : 'Order request') + (o.paid_at ? ' · paid ' + when(o.paid_at) : '') })]));
   if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account.' }));
   for (const i of o.items) box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
   box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) })]));
   const d = o.delivery;
   box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Customer and delivery' }));
   box.appendChild(el('div', { class: 'pre', text: [o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
+  if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
+  if (o.mpesa && o.mpesa.length) {
+    box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
+    const how = { auto: 'matched automatically', customer: "from the customer's message", owner: 'code typed by you' };
+    for (const m of o.mpesa) box.appendChild(el('div', { class: 'small' }, [el('code', { text: m.code }), ' · ' + money(m.amount_cents) + (m.payer_name ? ' from ' + m.payer_name : '') + (m.payer_phone ? ' (' + m.payer_phone + ')' : '') + ' · ' + (how[m.how] || m.how) + ' · ' + when(m.created_at)]));
+  }
   if (o.payments && o.payments.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Paystack payments' }));
     for (const p of o.payments) box.appendChild(el('div', { class: 'small' }, [el('code', { text: p.reference }), ' · ' + money(p.amount_minor) + ' · ' + p.status + (p.paystack_status ? ' (' + p.paystack_status + ')' : '') + ' · ' + when(p.created_at)]));
@@ -233,6 +258,59 @@ function drawOrder(o) {
   box.appendChild(history);
   document.getElementById('orderStatus').value = o.status;
   document.getElementById('orderPaymentDetails').value = o.payment_details || '';
+  document.getElementById('orderMpesaCode').value = '';
+  document.getElementById('orderEta').value = o.eta_date || '';
+  document.getElementById('orderStatusLabel').value = o.status_label || '';
+  labelHint();
+  document.getElementById('orderTemplate').value = '';
+  document.getElementById('orderMpesaBox').hidden = !['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status);
+  showPaymentBox();
+}
+
+async function useMpesaCode() {
+  if (!currentOrder) return;
+  const code = document.getElementById('orderMpesaCode').value.trim();
+  if (!code) { say('orderMsg', 'err', 'Type the M-Pesa code first.'); return; }
+  const button = document.getElementById('orderMpesaBtn');
+  button.disabled = true;
+  say('orderMsg', '', 'Checking the payment...');
+  const data = await api('store_admin_use_mpesa', { number: currentOrder.number, code });
+  button.disabled = false;
+  if (!data.success) { say('orderMsg', 'err', data.message || 'It could not be used.'); return; }
+  drawOrder(data.order);
+  say('orderMsg', 'ok', 'Paid - the customer was emailed a receipt.');
+  loadOrders();
+  refreshOverview();
+}
+
+/**
+ * A ready-made update: its message goes in the box; its status too, unless the order is already further along. An order
+ * not paid yet keeps its status (only "Payment received" moves it on): the paid steps send the customer a receipt.
+ */
+function applyTemplate() {
+  const index = Number(document.getElementById('orderTemplate').value);
+  const t = document.getElementById('orderTemplate').value === '' ? null : TEMPLATES[index];
+  if (!t) return;
+  document.getElementById('orderNote').value = t[2];
+  const rank = { requested: 0, pending_payment: 0, awaiting_payment: 1, paid: 2, processing: 3, shipped: 4, delivered: 5 };
+  const now = currentOrder ? currentOrder.status : '';
+  const paid = now in rank && rank[now] >= 2;
+  if (t[1] && now in rank && rank[t[1]] >= rank[now] && (paid || index === 0)) {
+    document.getElementById('orderStatus').value = t[1];
+    stageChanged();
+  }
+}
+
+/** The standard words of the chosen stage show in the empty box, so the owner sees what the customer will read. */
+function labelHint() {
+  const stage = document.getElementById('orderStatus').value;
+  document.getElementById('orderStatusLabel').placeholder = customerWords[stage] || STATUS_LABEL[stage] || '';
+}
+
+/** A new stage starts with its standard words (the owner's own words were for the old stage). */
+function stageChanged() {
+  if (currentOrder && document.getElementById('orderStatus').value !== currentOrder.status) document.getElementById('orderStatusLabel').value = '';
+  labelHint();
   showPaymentBox();
 }
 
@@ -245,8 +323,13 @@ async function saveOrder() {
   if (!currentOrder) return;
   const status = document.getElementById('orderStatus').value;
   const details = document.getElementById('orderPaymentDetails').value;
-  const body = { number: currentOrder.number, status, note: document.getElementById('orderNote').value, notify: document.getElementById('orderNotify').checked };
+  const body = { number: currentOrder.number, status, status_label: document.getElementById('orderStatusLabel').value, note: document.getElementById('orderNote').value, notify: document.getElementById('orderNotify').checked };
   if (!document.getElementById('paymentDetailsBox').hidden && details !== (currentOrder.payment_details || '')) body.payment_details = details;
+  const eta = document.getElementById('orderEta').value;
+  if (eta !== (currentOrder.eta_date || '')) body.eta = eta;
+  const paidSteps = ['paid', 'processing', 'shipped', 'delivered'];
+  if (paidSteps.includes(status) && !paidSteps.includes(currentOrder.status)
+    && !confirm('Mark order ' + currentOrder.number + ' as paid (' + money(currentOrder.total_cents) + ')?' + (body.notify ? '\n\nThe customer is emailed a receipt.' : '') + '\n\nOnly do this once you have checked the money arrived.')) return;
   if (status === 'cancelled' && currentOrder.status !== 'cancelled' && !confirm('Cancel order ' + currentOrder.number + '? Its items go back on the stock.' + (['paid', 'processing', 'shipped', 'delivered'].includes(currentOrder.status) ? '\n\nIt was paid: refund the customer yourself (Paystack or M-Pesa).' : ''))) return;
   const button = document.getElementById('orderSaveBtn');
   button.disabled = true;
@@ -312,6 +395,7 @@ function openProduct(id) {
   document.getElementById('productPrice').value = p ? String(p.price_cents / 100) : '';
   document.getElementById('productStock').value = p && p.stock !== null ? String(p.stock) : '';
   document.getElementById('productStatus').value = p ? p.status : 'active';
+  drawOptions(p ? p.options || {} : {});
   document.getElementById('productDeleteBtn').hidden = !p;
   say('productMsg', '', '');
   drawPhotos();
@@ -323,6 +407,7 @@ function drawPhotos() {
   editing.images.forEach((id, i) => {
     box.appendChild(el('div', { class: 'photo' }, [
       el('img', { src: imageUrl(id), alt: 'Photo ' + (i + 1) }),
+      el('span', { class: 'photo-no', text: 'Photo ' + (i + 1) }),
       el('div', { class: 'row' }, [
         i > 0 ? el('button', { type: 'button', class: 'ghost', 'data-photo-left': i, title: 'Move earlier', text: '←' }) : null,
         el('button', { type: 'button', class: 'danger', 'data-photo-remove': i, title: 'Remove', text: '✕' }),
@@ -331,6 +416,7 @@ function drawPhotos() {
   });
   if (editing.images.length === 0) box.appendChild(el('span', { class: 'muted small', text: 'No photos yet.' }));
   document.getElementById('productPhotoBtn').disabled = editing.images.length >= MAX_PHOTOS;
+  refreshPhotoSelects();
 }
 
 /** A photo shrunk in the browser (longest side 1600 px, JPEG on white) as a data URL. */
@@ -360,6 +446,31 @@ async function addPhotos() {
   const input = document.getElementById('productPhotoFile');
   const files = Array.from(input.files || []);
   input.value = '';
+  await uploadPhotos(files);
+}
+
+/** Photos pasted (Ctrl+V) into the product window: only pictures are taken; pasted text goes into the field as usual. */
+function pastePhotos(event) {
+  const files = Array.from((event.clipboardData && event.clipboardData.files) || []).filter((f) => /^image\//.test(f.type));
+  if (files.length === 0) {
+    if (event.clipboardData && /<img\b/i.test(event.clipboardData.getData('text/html') || '') && !event.clipboardData.getData('text/plain')) {
+      say('productMsg', 'err', 'That picture could not be pasted from the web page. Save it to your computer first, then add it with "+ Add photos" (or drag it here).');
+    }
+    return;
+  }
+  event.preventDefault();
+  uploadPhotos(files);
+}
+
+/** Photos dragged from the computer onto the product window. */
+function dropPhotos(event) {
+  event.preventDefault();
+  const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []).filter((f) => /^image\//.test(f.type));
+  if (files.length === 0) { say('productMsg', 'err', 'Drop photo files (JPEG, PNG or WebP).'); return; }
+  uploadPhotos(files);
+}
+
+async function uploadPhotos(files) {
   for (const file of files) {
     if (editing.images.length >= MAX_PHOTOS) { say('productMsg', 'err', 'At most ' + MAX_PHOTOS + ' photos.'); break; }
     say('productMsg', '', 'Uploading ' + file.name + '...');
@@ -401,6 +512,9 @@ async function saveProduct() {
     status: document.getElementById('productStatus').value,
     images: editing.images,
   };
+  const options = readOptions();
+  if (typeof options === 'string') { say('productMsg', 'err', options); return; }
+  body.options = options;
   if (editing.id) body.id = editing.id;
   const button = document.getElementById('productSaveBtn');
   button.disabled = true;
@@ -412,6 +526,91 @@ async function saveProduct() {
   say('productsMsg', 'ok', 'Saved "' + body.name.trim() + '".');
   loadProducts();
   refreshOverview();
+}
+
+// ---- choices (storage, colour, condition) ----------------------------------------------------------------------------------
+function centsText(cents) { return cents ? String(cents / 100) : ''; }
+
+function optionRow(group, label, extra, imageId) {
+  const photo = group === 'colour' ? el('select', { class: 'opt-photo', 'aria-label': 'Photo shown for this colour' }) : null;
+  if (photo) fillPhotoSelect(photo, imageId || null);
+  return el('div', { class: 'opt-row' + (photo ? ' colour-row' : ''), 'data-group': group }, [
+    el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : 'Colour' }),
+    el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: centsText(extra), 'aria-label': 'Price difference in KSh' }),
+    photo,
+    el('button', { type: 'button', class: 'ghost', 'data-remove-option': '1', text: 'Remove' }),
+  ]);
+}
+
+/** "No photo", "Photo 1", "Photo 2"... (the product's photos as they are now); the chosen photo is kept if it is still there. */
+function fillPhotoSelect(select, imageId) {
+  clear(select);
+  select.appendChild(el('option', { value: '', text: 'No photo' }));
+  editing.images.forEach((id, i) => select.appendChild(el('option', { value: String(id), text: 'Photo ' + (i + 1) })));
+  select.value = imageId && editing.images.includes(imageId) ? String(imageId) : '';
+}
+
+function refreshPhotoSelects() {
+  for (const select of document.querySelectorAll('#optColour .opt-photo')) fillPhotoSelect(select, Number(select.value) || null);
+}
+
+function addOptionRow(group) {
+  const box = document.getElementById(group === 'storage' ? 'optStorage' : 'optColour');
+  box.appendChild(optionRow(group, '', 0));
+  box.lastChild.querySelector('input').focus();
+}
+
+function drawOptions(options) {
+  for (const [group, id] of [['storage', 'optStorage'], ['colour', 'optColour']]) {
+    const box = clear(document.getElementById(id));
+    for (const c of options[group] || []) box.appendChild(optionRow(group, c.label, c.extra_cents, c.image_id));
+  }
+  const conditions = clear(document.getElementById('optCondition'));
+  const have = {};
+  for (const c of options.condition || []) have[c.label] = c;
+  for (const label of CONDITIONS) {
+    const check = el('input', { type: 'checkbox', class: 'cond-on', 'data-label': label });
+    check.checked = !!have[label];
+    conditions.appendChild(el('div', { class: 'opt-row cond-row' }, [
+      el('label', { class: 'check', style: 'margin:0' }, [check, ' ' + label]),
+      el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: have[label] ? centsText(have[label].extra_cents) : '', 'aria-label': 'Price difference for ' + label + ' condition' }),
+    ]));
+  }
+}
+
+/** The choices as the server wants them, or the problem in words. */
+function readOptions() {
+  function cents(text, what) {
+    const t = text.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+    if (t === '') return 0;
+    if (!/^[-+]?\d+(\.\d{1,2})?$/.test(t)) return what + ': write the price difference in shillings, e.g. 5000 or -2000.';
+    return Math.round(Number(t) * 100);
+  }
+  const out = {};
+  for (const [group, id, words] of [['storage', 'optStorage', 'Storage'], ['colour', 'optColour', 'Colour']]) {
+    const list = [];
+    for (const row of document.getElementById(id).children) {
+      const label = row.querySelector('.opt-label').value.trim();
+      const extraText = row.querySelector('.opt-extra').value;
+      if (label === '' && extraText.trim() === '') continue;
+      if (label === '') return words + ': give every choice a name, or remove it.';
+      const extra = cents(extraText, words + ' ' + label);
+      if (typeof extra === 'string') return extra;
+      const photo = row.querySelector('.opt-photo');
+      list.push(Object.assign({ label, extra_cents: extra }, photo && photo.value ? { image_id: Number(photo.value) } : {}));
+    }
+    out[group] = list;
+  }
+  const conditions = [];
+  for (const row of document.getElementById('optCondition').children) {
+    const check = row.querySelector('.cond-on');
+    if (!check.checked) continue;
+    const extra = cents(row.querySelector('.opt-extra').value, 'Condition ' + check.dataset.label);
+    if (typeof extra === 'string') return extra;
+    conditions.push({ label: check.dataset.label, extra_cents: extra });
+  }
+  out.condition = conditions;
+  return out;
 }
 
 async function deleteProduct() {
@@ -437,7 +636,11 @@ async function loadReviews() {
     body.appendChild(el('tr', {}, [
       el('td', {}, [el('strong', { text: r.product }), el('div', { class: 'muted small', text: when(r.created_at) })]),
       el('td', { text: '★'.repeat(r.rating) + '☆'.repeat(5 - r.rating) }),
-      el('td', {}, [el('div', { class: 'pre', text: r.body || '(no text)' }), el('div', { class: 'muted small', text: (r.name || '') + ' · ' + r.email })]),
+      el('td', {}, [
+        el('div', { class: 'pre', text: r.auto ? 'Automatic rating (no review within 5 days of delivery)' : (r.body || '(no text)') }),
+        (r.images || []).length ? el('div', { class: 'review-photos' }, r.images.map((id) => el('a', { href: imageUrl(id), target: '_blank', rel: 'noopener' }, [el('img', { src: imageUrl(id), alt: 'Review photo' })]))) : null,
+        el('div', { class: 'muted small', text: [r.username ? '@' + r.username + ' (shown as ' + r.shown_as + ')' : '', r.name, r.email].filter(Boolean).join(' · ') }),
+      ]),
       el('td', {}, [pill(r.status, r.status === 'visible' ? 'Shown' : 'Hidden')]),
       el('td', {}, [el('div', { class: 'row' }, [
         el('button', { type: 'button', class: 'small ghost', 'data-review': r.id, 'data-do': r.status === 'visible' ? 'hide' : 'show', text: r.status === 'visible' ? 'Hide' : 'Show' }),
@@ -473,6 +676,117 @@ async function loadCustomers() {
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', ''].map((h) => el('th', { text: h })))]), body]));
 }
 
+// ---- sales made before the online shop ------------------------------------------------------------------------------------------
+let pastProducts = [];
+
+async function openPastSale() {
+  say('pastMsg', '', 'Loading the products...');
+  for (const id of ['pastEmail', 'pastName', 'pastPhone', 'pastNote']) document.getElementById(id).value = '';
+  const today = new Date();
+  const date = document.getElementById('pastDate');
+  date.max = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  date.value = '';
+  document.getElementById('pastInvite').checked = true;
+  clear(document.getElementById('pastItems'));
+  document.getElementById('pastDialog').showModal();
+  const data = await api('store_admin_products');
+  if (!data.success) { say('pastMsg', 'err', data.message); return; }
+  pastProducts = data.products;
+  if (pastProducts.length === 0) { say('pastMsg', 'err', 'Add the product to the shop first (Products tab; it can be hidden).'); return; }
+  say('pastMsg', '', '');
+  addPastItem();
+}
+
+function addPastItem() {
+  const product = el('select', { class: 'past-product', 'aria-label': 'Product' });
+  for (const p of pastProducts) product.appendChild(el('option', { value: String(p.id), text: p.name + (p.status === 'hidden' ? ' (hidden)' : '') }));
+  const price = el('input', { class: 'past-price', inputmode: 'decimal', placeholder: 'Price paid (KSh)', 'aria-label': 'Price paid each, in KSh' });
+  const fillPrice = () => { const p = pastProducts.find((x) => String(x.id) === product.value); price.value = p ? String(p.price_cents / 100) : ''; };
+  product.addEventListener('change', fillPrice);
+  fillPrice();
+  document.getElementById('pastItems').appendChild(el('div', { class: 'opt-row past-row' }, [
+    product,
+    el('input', { class: 'past-details', maxlength: '100', placeholder: 'Details, e.g. 256GB Mint', 'aria-label': 'Details (optional)' }),
+    el('input', { class: 'past-qty', inputmode: 'numeric', value: '1', 'aria-label': 'How many' }),
+    price,
+    el('button', { type: 'button', class: 'ghost', 'data-remove-option': '1', text: 'Remove' }),
+  ]));
+}
+
+async function savePastSale() {
+  const items = [];
+  for (const row of document.getElementById('pastItems').children) {
+    const qty = row.querySelector('.past-qty').value.trim();
+    const priceText = row.querySelector('.past-price').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+    if (!/^\d+$/.test(qty) || Number(qty) < 1) { say('pastMsg', 'err', 'How many: a whole number from 1.'); return; }
+    if (!/^\d+(\.\d{1,2})?$/.test(priceText)) { say('pastMsg', 'err', 'Write the price paid in shillings, for example 4500.'); return; }
+    items.push({ product_id: Number(row.querySelector('.past-product').value), details: row.querySelector('.past-details').value, quantity: Number(qty), price_cents: Math.round(Number(priceText) * 100) });
+  }
+  const body = {
+    email: document.getElementById('pastEmail').value, name: document.getElementById('pastName').value, phone: document.getElementById('pastPhone').value,
+    delivered_on: document.getElementById('pastDate').value, note: document.getElementById('pastNote').value, invite: document.getElementById('pastInvite').checked, items,
+  };
+  const button = document.getElementById('pastSaveBtn');
+  button.disabled = true;
+  say('pastMsg', '', 'Saving...');
+  const data = await api('store_admin_record_past_sale', body);
+  button.disabled = false;
+  if (!data.success) { say('pastMsg', 'err', data.message || 'It could not be saved.'); return; }
+  document.getElementById('pastDialog').close();
+  say('ordersMsg', 'ok', 'Saved as order ' + data.order.number + (body.invite ? ' - the buyer was emailed an invitation to review.' : '.'));
+  loadOrders();
+  refreshOverview();
+}
+
+// ---- M-Pesa ------------------------------------------------------------------------------------------------------------------
+async function loadMpesa() {
+  say('mpesaMsg', '', 'Loading...');
+  const data = await api('store_admin_mpesa_settings');
+  if (!data.success) { say('mpesaMsg', 'err', data.message); return; }
+  drawMpesa(data);
+}
+
+function drawMpesa(data) {
+  const select = clear(document.getElementById('mpesaShop'));
+  select.appendChild(el('option', { value: '0', text: 'None - I confirm M-Pesa payments myself' }));
+  for (const s of data.shops || []) {
+    select.appendChild(el('option', { value: String(s.id), text: (s.name || 'Shop') + ' (shop ' + s.id + ', ' + s.phones + (s.phones === 1 ? ' till phone' : ' till phones') + (s.last_used_at ? ', last message ' + when(s.last_used_at) : '') + ')' }));
+  }
+  if (data.shop_id && !(data.shops || []).some((s) => s.id === data.shop_id)) select.appendChild(el('option', { value: String(data.shop_id), text: 'Shop ' + data.shop_id + ' (no till phone right now)' }));
+  select.value = String(data.shop_id || 0);
+  const paystack = document.getElementById('paystackOffered');
+  paystack.checked = !!data.paystack_offered;
+  paystack.disabled = !data.paystack_ready;
+  document.getElementById('paystackNote').textContent = !data.paystack_ready ? 'Paystack is not set up on the licence server.'
+    : data.paystack_offered ? 'On: customers can pay with Paystack at checkout, or send an order request.' : 'Off: customers send an order request, you confirm it and give the payment details.';
+  if (data.problem) say('mpesaMsg', 'err', data.problem);
+  else say('mpesaMsg', '', data.shop_id ? 'On. Last checked ' + (data.checked_at ? when(data.checked_at) : 'never') + '. Orders are checked whenever you or a customer open them.' : ((data.shops || []).length ? 'Off.' : 'Off. No shop has a till phone passing M-Pesa messages on yet (NexaPOS app: Settings > M-Pesa Till Phone).'));
+}
+
+async function saveMpesa() {
+  const button = document.getElementById('mpesaSaveBtn');
+  button.disabled = true;
+  say('mpesaMsg', '', 'Saving...');
+  const body = { shop_id: Number(document.getElementById('mpesaShop').value) };
+  if (!document.getElementById('paystackOffered').disabled) body.paystack_offered = document.getElementById('paystackOffered').checked;
+  const data = await api('store_admin_save_mpesa_settings', body);
+  button.disabled = false;
+  if (!data.success) { say('mpesaMsg', 'err', data.message || 'It could not be saved.'); return; }
+  drawMpesa(data);
+  say('mpesaMsg', 'ok', 'Saved. ' + (data.shop_id ? 'Website M-Pesa payments are checked automatically.' : 'Automatic M-Pesa checks are off.') + (data.paystack_offered ? ' Paystack is offered.' : ' Paystack is not offered.'));
+}
+
+async function checkMpesa() {
+  const button = document.getElementById('mpesaCheckBtn');
+  button.disabled = true;
+  say('mpesaMsg', '', 'Checking...');
+  const data = await api('store_admin_check_mpesa', {});
+  button.disabled = false;
+  if (!data.success) { say('mpesaMsg', 'err', data.message || 'It could not be checked.'); return; }
+  say('mpesaMsg', 'ok', data.matched ? data.matched + (data.matched === 1 ? ' order was' : ' orders were') + ' marked paid.' : 'No new payments matched an order for certain.');
+  refreshOverview();
+}
+
 // ---- wiring (no inline handlers: the page's CSP refuses them) -----------------------------------------------------------
 (function wireControls() {
   function on(id, type, handler) { document.getElementById(id).addEventListener(type, handler); }
@@ -483,15 +797,28 @@ async function loadCustomers() {
   on('orderFilter', 'change', function (event) { loadOrders(); });
   on('orderSearch', 'input', function (event) { clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300); });
   on('orderDialogClose', 'click', function (event) { document.getElementById('orderDialog').close(); });
-  on('orderStatus', 'change', function (event) { showPaymentBox(); });
+  on('orderStatus', 'change', function (event) { stageChanged(); });
   on('orderSaveBtn', 'click', function (event) { saveOrder(); });
   on('addProductBtn', 'click', function (event) { openProduct(null); });
   on('productDialogClose', 'click', function (event) { document.getElementById('productDialog').close(); });
   on('productPhotoBtn', 'click', function (event) { document.getElementById('productPhotoFile').click(); });
   on('productPhotoFile', 'change', function (event) { addPhotos(); });
   on('productPhotos', 'click', function (event) { photoAction(event); });
+  on('productDialog', 'paste', function (event) { pastePhotos(event); });
+  on('productDialog', 'dragover', function (event) { event.preventDefault(); });
+  on('productDialog', 'drop', function (event) { dropPhotos(event); });
   on('productSaveBtn', 'click', function (event) { saveProduct(); });
   on('productDeleteBtn', 'click', function (event) { deleteProduct(); });
+  on('orderMpesaBtn', 'click', function (event) { useMpesaCode(); });
+  on('mpesaSaveBtn', 'click', function (event) { saveMpesa(); });
+  on('mpesaCheckBtn', 'click', function (event) { checkMpesa(); });
+  on('orderTemplate', 'change', function (event) { applyTemplate(); });
+  on('recordPastBtn', 'click', function (event) { openPastSale(); });
+  on('pastDialogClose', 'click', function (event) { document.getElementById('pastDialog').close(); });
+  on('addPastItemBtn', 'click', function (event) { addPastItem(); });
+  on('pastSaveBtn', 'click', function (event) { savePastSale(); });
+  on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
+  on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
 
   // Buttons drawn from the server's data carry data- attributes; one listener reads them back (never run as code).
   document.addEventListener('click', function (event) {
@@ -510,6 +837,8 @@ async function loadCustomers() {
     if (edit) { openProduct(Number(edit.dataset.editProduct)); return; }
     const copy = event.target.closest('[data-copy-product]');
     if (copy) { copyProduct(Number(copy.dataset.copyProduct), copy); return; }
+    const removeOption = event.target.closest('[data-remove-option]');
+    if (removeOption) { removeOption.closest('.opt-row').remove(); return; }
     const review = event.target.closest('[data-review]');
     if (review) reviewAction(Number(review.dataset.review), review.dataset.do);
   });

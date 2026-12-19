@@ -73,7 +73,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v1_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v3_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -86,6 +86,7 @@ final class Store
                 description TEXT NOT NULL,
                 price_cents INT NOT NULL,
                 stock INT NULL,
+                options TEXT NULL,
                 status VARCHAR(10) NOT NULL DEFAULT \'active\',
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -95,17 +96,21 @@ final class Store
             'CREATE TABLE IF NOT EXISTS store_images (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 product_id INT NULL,
+                customer_id INT NULL,
+                review_id INT NULL,
                 position INT NOT NULL DEFAULT 0,
                 mime VARCHAR(20) NOT NULL,
                 width INT NOT NULL,
                 height INT NOT NULL,
                 bytes MEDIUMBLOB NOT NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                INDEX (product_id, position)
+                INDEX (product_id, position),
+                INDEX (review_id, position)
             )',
             'CREATE TABLE IF NOT EXISTS store_customers (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 email VARCHAR(190) NOT NULL UNIQUE,
+                username VARCHAR(30) NULL UNIQUE,
                 name VARCHAR(120) NOT NULL DEFAULT \'\',
                 phone VARCHAR(20) NOT NULL DEFAULT \'\',
                 address VARCHAR(300) NOT NULL DEFAULT \'\',
@@ -134,6 +139,8 @@ final class Store
                 delivery_town VARCHAR(80) NOT NULL,
                 delivery_notes VARCHAR(500) NOT NULL DEFAULT \'\',
                 payment_details TEXT NULL,
+                eta_date DATE NULL,
+                status_label VARCHAR(60) NULL,
                 stock_taken TINYINT(1) NOT NULL DEFAULT 0,
                 ip_address VARCHAR(45) NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -146,10 +153,11 @@ final class Store
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 order_id INT NOT NULL,
                 product_id INT NULL,
-                name VARCHAR(120) NOT NULL,
+                name VARCHAR(250) NOT NULL,
                 unit_price_cents INT NOT NULL,
                 quantity INT NOT NULL,
                 line_total_cents INT NOT NULL,
+                auto_review_done TINYINT(1) NOT NULL DEFAULT 0,
                 INDEX (order_id),
                 INDEX (product_id)
             )',
@@ -157,6 +165,7 @@ final class Store
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 order_id INT NOT NULL,
                 status VARCHAR(20) NOT NULL,
+                label VARCHAR(60) NULL,
                 note VARCHAR(1000) NOT NULL DEFAULT \'\',
                 by_owner TINYINT(1) NOT NULL DEFAULT 0,
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -181,6 +190,7 @@ final class Store
                 product_id INT NOT NULL,
                 customer_id INT NOT NULL,
                 rating TINYINT NOT NULL,
+                auto TINYINT(1) NOT NULL DEFAULT 0,
                 body VARCHAR(2000) NOT NULL DEFAULT \'\',
                 status VARCHAR(10) NOT NULL DEFAULT \'visible\',
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -188,9 +198,76 @@ final class Store
                 UNIQUE KEY one_per_product (product_id, customer_id),
                 INDEX (status, id)
             )',
+            // (2026-12-19) the owner's choices, e.g. which NexaPOS shop's till phone receives the website's M-Pesa payments
+            'CREATE TABLE IF NOT EXISTS store_settings (
+                name VARCHAR(40) PRIMARY KEY,
+                value TEXT NULL
+            )',
+            // M-Pesa payments (from the till phone's messages) used on orders: one code, one order
+            'CREATE TABLE IF NOT EXISTS store_mpesa (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                order_id INT NOT NULL,
+                code VARCHAR(16) NOT NULL UNIQUE,
+                amount_cents BIGINT NOT NULL,
+                payer_name VARCHAR(120) NOT NULL DEFAULT \'\',
+                payer_phone VARCHAR(20) NOT NULL DEFAULT \'\',
+                received_at VARCHAR(25) NOT NULL DEFAULT \'\',
+                how VARCHAR(10) NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX (order_id)
+            )',
+            // a customer pasting M-Pesa messages: counted so a code cannot be guessed
+            'CREATE TABLE IF NOT EXISTS store_mpesa_tries (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                order_id INT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX (order_id, created_at)
+            )',
         ];
         foreach ($tables as $sql) {
             $pdo->exec($sql);
+        }
+        // (2026-12-19) storage / colour / condition choices on products; an item's name then carries the choice
+        $column = $pdo->prepare('SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?');
+        $column->execute(['store_products', 'options']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_products ADD COLUMN options TEXT NULL AFTER stock');
+        }
+        // (2026-12-19) photos with reviews: a customer's photo belongs to them (customer_id) and to their review (review_id)
+        $column->execute(['store_images', 'review_id']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_images ADD COLUMN customer_id INT NULL AFTER product_id, ADD COLUMN review_id INT NULL AFTER customer_id, ADD INDEX (review_id, position)');
+        }
+        // (2026-12-19) every customer has a username; reviews show it partly hidden (never the email)
+        $column->execute(['store_customers', 'username']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_customers ADD COLUMN username VARCHAR(30) NULL AFTER email, ADD UNIQUE KEY (username)');
+        }
+        $column->execute(['store_orders', 'eta_date']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN eta_date DATE NULL AFTER payment_details');
+        }
+        // (2026-12-19) the owner's own words for a status ("Clearing customs at Mombasa"), on the order and each update
+        $column->execute(['store_orders', 'status_label']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN status_label VARCHAR(60) NULL AFTER status');
+        }
+        $column->execute(['store_order_events', 'label']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_order_events ADD COLUMN label VARCHAR(60) NULL AFTER status');
+        }
+        // (2026-12-19) an automatic 5-star rating, clearly marked, when no review came within 5 days of delivery
+        $column->execute(['store_reviews', 'auto']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_reviews ADD COLUMN auto TINYINT(1) NOT NULL DEFAULT 0 AFTER rating');
+        }
+        $column->execute(['store_order_items', 'auto_review_done']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_order_items ADD COLUMN auto_review_done TINYINT(1) NOT NULL DEFAULT 0');
+        }
+        $column->execute(['store_order_items', 'name']);
+        if ((int) $column->fetchColumn() < 250) {
+            $pdo->exec('ALTER TABLE store_order_items MODIFY name VARCHAR(250) NOT NULL');
         }
         self::$tablesChecked = true;
         @file_put_contents($note, gmdate('c'));
@@ -228,6 +305,13 @@ final class Store
         return !is_string($value) || mb_check_encoding($value, 'UTF-8');
     }
 
+    /** "Mon 22 Dec 2026" from "2026-12-22". */
+    private static function day(string $ymd): string
+    {
+        $t = strtotime($ymd . ' 12:00 UTC');
+        return $t === false ? $ymd : gmdate('D j M Y', $t);
+    }
+
     /** "KSh 1,250" or "KSh 1,250.50". */
     public static function money(int $cents): string
     {
@@ -263,8 +347,9 @@ final class Store
     /** @return array{0: array, 1: int} */
     public function products(): array
     {
+        $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.status = 'active' AND p.deleted_at IS NULL ORDER BY p.id DESC"
@@ -274,14 +359,15 @@ final class Store
         foreach ($rows as $row) {
             $products[] = $this->publicProduct($row, $images[(int) $row['id']] ?? []);
         }
-        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystack?->enabled() ?? false, 'products' => $products], 200];
+        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystackOffered(), 'products' => $products], 200];
     }
 
     /** @return array{0: array, 1: int} */
     public function product(int $id): array
     {
+        $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews
              FROM store_products p WHERE p.id = ? AND p.status = 'active' AND p.deleted_at IS NULL"
@@ -292,18 +378,32 @@ final class Store
             return self::fail('This product is not available.', 404);
         }
         $reviews = $this->pdo->prepare(
-            "SELECT r.rating, r.body, r.created_at, c.name FROM store_reviews r JOIN store_customers c ON c.id = r.customer_id
+            "SELECT r.id, r.rating, r.auto, r.body, r.created_at, c.username,
+                    (SELECT MAX(e.created_at) FROM store_order_events e JOIN store_orders o ON o.id = e.order_id JOIN store_order_items i ON i.order_id = o.id
+                     WHERE o.customer_id = r.customer_id AND i.product_id = r.product_id AND e.status = 'delivered') AS delivered_at
+             FROM store_reviews r JOIN store_customers c ON c.id = r.customer_id
              WHERE r.product_id = ? AND r.status = 'visible' ORDER BY r.id DESC LIMIT 100"
         );
         $reviews->execute([$id]);
+        $rows = $reviews->fetchAll(PDO::FETCH_ASSOC);
+        $photos = $this->reviewImages(array_map(static fn (array $r): int => (int) $r['id'], $rows));
         $list = [];
-        foreach ($reviews->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            // only the first name of the customer is shown
-            $first = trim(explode(' ', trim((string) $r['name']))[0] ?? '');
-            $list[] = ['rating' => (int) $r['rating'], 'body' => (string) $r['body'], 'name' => $first !== '' ? $first : 'A customer', 'created_at' => (string) $r['created_at']];
+        foreach ($rows as $r) {
+            // only part of the customer's username is shown (never the email or the name)
+            $list[] = ['rating' => (int) $r['rating'], 'body' => (string) $r['body'], 'name' => self::maskedUsername($r['username']), 'auto' => (int) $r['auto'] === 1,
+                // every review comes from a delivered order: a verified purchase, with the day it was delivered
+                'verified' => $r['delivered_at'] !== null, 'delivered_at' => $r['delivered_at'] === null ? null : (string) $r['delivered_at'],
+                'created_at' => (string) $r['created_at'], 'images' => $photos[(int) $r['id']] ?? []];
+        }
+        $counts = $this->pdo->prepare("SELECT rating, COUNT(*) FROM store_reviews WHERE product_id = ? AND status = 'visible' GROUP BY rating");
+        $counts->execute([$id]);
+        $byStars = ['5' => 0, '4' => 0, '3' => 0, '2' => 0, '1' => 0];
+        foreach ($counts->fetchAll(PDO::FETCH_NUM) as [$stars, $n]) {
+            $byStars[(string) (int) $stars] = (int) $n;
         }
         $product = $this->publicProduct($row, $this->imagesFor([$id])[$id] ?? []);
         $product['review_list'] = $list;
+        $product['rating_counts'] = $byStars;
         return [['success' => true, 'product' => $product], 200];
     }
 
@@ -315,6 +415,7 @@ final class Store
             'name' => (string) $row['name'],
             'description' => (string) $row['description'],
             'price_cents' => (int) $row['price_cents'],
+            'options' => self::storedOptions($row['options'] ?? null),
             'in_stock' => $stock === null || $stock > 0,
             // the count only when few are left ("Only 3 left"); otherwise the shop does not show it
             'few_left' => $stock !== null && $stock > 0 && $stock <= 5 ? $stock : null,
@@ -322,6 +423,123 @@ final class Store
             'rating' => $row['rating'] === null ? null : round((float) $row['rating'], 1),
             'reviews' => (int) $row['reviews'],
         ];
+    }
+
+    // ---- product options (2026-12-19): storage, colour, condition ------------------------------------------------------
+    // Stored as {"storage":[{"label":"256GB","extra_cents":0},...],"colour":[...],"condition":[...]}; a group with no choices is
+    // left out. The customer picks one choice of each group; the item's price is the product's price plus the choices' extras.
+    public const OPTION_GROUPS = ['storage' => 'Storage', 'colour' => 'Colour', 'condition' => 'Condition'];
+    public const CONDITIONS = ['80%', '90%', '95%', '99%'];
+    private const MAX_CHOICES = 12;
+
+    /** The options saved on a product (never fails: bad JSON reads as none). */
+    private static function storedOptions(?string $json): array
+    {
+        $data = $json === null || $json === '' ? null : json_decode($json, true);
+        if (!is_array($data)) {
+            return [];
+        }
+        $out = [];
+        foreach (array_keys(self::OPTION_GROUPS) as $group) {
+            if (is_array($data[$group] ?? null) && $data[$group] !== []) {
+                $out[$group] = array_values(array_map(static fn (array $c): array => ['label' => (string) $c['label'], 'extra_cents' => (int) $c['extra_cents']]
+                    + (isset($c['image_id']) && is_int($c['image_id']) ? ['image_id' => $c['image_id']] : []), $data[$group]));
+            }
+        }
+        return $out;
+    }
+
+    /** The owner's options for a product, checked: [options, null] or [null, problem]. A colour may show one of [$imageIds]. */
+    private static function cleanOptions(mixed $value, int $price, array $imageIds = []): array
+    {
+        if ($value === null || $value === []) {
+            return [[], null];
+        }
+        if (!is_array($value) || self::isList($value)) {
+            return [null, 'The options could not be read.'];
+        }
+        $out = [];
+        $cheapest = $price;
+        $dearest = $price;
+        foreach ($value as $group => $choices) {
+            if (!isset(self::OPTION_GROUPS[$group])) {
+                return [null, 'Unknown option group.'];
+            }
+            $words = self::OPTION_GROUPS[$group];
+            if (!is_array($choices) || !self::isList($choices) || count($choices) > self::MAX_CHOICES) {
+                return [null, $words . ': at most ' . self::MAX_CHOICES . ' choices.'];
+            }
+            if ($choices === []) {
+                continue;
+            }
+            $seen = [];
+            $list = [];
+            foreach ($choices as $choice) {
+                if (!is_array($choice) || !self::validUtf8($choice['label'] ?? null)) {
+                    return [null, $words . ': a choice could not be read.'];
+                }
+                $label = self::line($choice['label'] ?? '', 40);
+                $extra = $choice['extra_cents'] ?? 0;
+                if ($label === '') {
+                    return [null, $words . ': give every choice a name (or remove it).'];
+                }
+                if ($group === 'condition' && !in_array($label, self::CONDITIONS, true)) {
+                    return [null, 'Condition is one of ' . implode(', ', self::CONDITIONS) . '.'];
+                }
+                if (isset($seen[mb_strtolower($label)])) {
+                    return [null, $words . ': "' . $label . '" is there twice.'];
+                }
+                if (!is_int($extra) || abs($extra) > self::MAX_PRICE_CENTS) {
+                    return [null, $words . ': the price difference of "' . $label . '" could not be read.'];
+                }
+                $image = $choice['image_id'] ?? null;
+                if ($image !== null && ($group !== 'colour' || !is_int($image) || !in_array($image, $imageIds, true))) {
+                    return [null, $words . ': the photo of "' . $label . '" is not one of this product\'s photos.'];
+                }
+                $seen[mb_strtolower($label)] = true;
+                $list[] = ['label' => $label, 'extra_cents' => $extra] + ($image !== null ? ['image_id' => $image] : []);
+            }
+            $extras = array_column($list, 'extra_cents');
+            $cheapest += min($extras);
+            $dearest += max($extras);
+            $out[$group] = $list;
+        }
+        if ($cheapest < 1) {
+            return [null, 'With these price differences the cheapest choice would cost nothing or less. Raise the price or the differences.'];
+        }
+        if ($dearest > self::MAX_PRICE_CENTS) {
+            return [null, 'With these price differences the dearest choice costs more than KSh 1,000,000.'];
+        }
+        return [$out, null];
+    }
+
+    /**
+     * What a customer chose for one cart line, checked against the product's options:
+     * [extra cents, words like "256GB, Mint, 95% condition", choice key] or [null, problem].
+     */
+    private static function chosenOptions(array $productOptions, mixed $chosen, string $productName): array
+    {
+        if ($productOptions === []) {
+            return [0, '', ''];
+        }
+        $chosen = is_array($chosen) ? $chosen : [];
+        $extra = 0;
+        $words = [];
+        foreach ($productOptions as $group => $choices) {
+            $label = $chosen[$group] ?? null;
+            $match = null;
+            foreach ($choices as $c) {
+                if (is_string($label) && $c['label'] === $label) {
+                    $match = $c;
+                }
+            }
+            if ($match === null) {
+                return [null, 'Choose the ' . strtolower(self::OPTION_GROUPS[$group]) . ' of ' . $productName . ' again: remove it from your cart and add it once more.'];
+            }
+            $extra += $match['extra_cents'];
+            $words[] = $group === 'condition' ? $match['label'] . ' condition' : $match['label'];
+        }
+        return [$extra, implode(', ', $words), implode("\x1F", $words)];
     }
 
     /** @return array<int, list<int>> product id => image ids in order */
@@ -435,13 +653,61 @@ final class Store
 
     private static function customerView(array $c): array
     {
-        return ['email' => (string) $c['email'], 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'address' => (string) $c['address'], 'town' => (string) $c['town']];
+        return ['email' => (string) $c['email'], 'username' => (string) ($c['username'] ?? ''), 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'address' => (string) $c['address'], 'town' => (string) $c['town']];
     }
 
     /** @return array{0: array, 1: int} */
     public function me(array $customer): array
     {
+        $customer['username'] = $this->usernameFor($customer);
         return [['success' => true, 'customer' => self::customerView($customer)], 200];
+    }
+
+    /**
+     * The customer's username, made the first time it is needed: the letters of their first name (or else of the start of
+     * their email, or "shopper") and 4 digits, e.g. "wanjiru4821". Unique; never changes.
+     */
+    private function usernameFor(array $customer): string
+    {
+        $have = $this->pdo->prepare('SELECT username FROM store_customers WHERE id = ?');
+        $have->execute([$customer['id']]);
+        $current = $have->fetchColumn();
+        if (is_string($current) && $current !== '') {
+            return $current;
+        }
+        $first = strtolower(explode(' ', trim((string) ($customer['name'] ?? '')))[0] ?? '');
+        $base = substr(preg_replace('/[^a-z]/', '', $first) ?? '', 0, 10);
+        if (strlen($base) < 2) {
+            $base = substr(preg_replace('/[^a-z]/', '', strtolower(explode('@', (string) ($customer['email'] ?? ''))[0])) ?? '', 0, 10);
+        }
+        if (strlen($base) < 2) {
+            $base = 'shopper';
+        }
+        for ($try = 0; $try < 25; $try++) {
+            $candidate = $base . random_int($try < 15 ? 1000 : 10000, $try < 15 ? 9999 : 999999);
+            try {
+                $set = $this->pdo->prepare('UPDATE store_customers SET username = ? WHERE id = ? AND username IS NULL');
+                $set->execute([$candidate, $customer['id']]);
+            } catch (\PDOException $e) {
+                if ((string) $e->getCode() === '23000') {
+                    continue; // taken: another number
+                }
+                throw $e;
+            }
+            $have->execute([$customer['id']]);
+            return (string) $have->fetchColumn();
+        }
+        throw new \RuntimeException('No free username.');
+    }
+
+    /** "wa•••21": enough to tell reviewers apart, not enough to find them. */
+    public static function maskedUsername(?string $username): string
+    {
+        $u = (string) $username;
+        if ($u === '') {
+            return 'A customer';
+        }
+        return strlen($u) <= 4 ? substr($u, 0, 1) . '•••' : substr($u, 0, 2) . '•••' . substr($u, -2);
     }
 
     /** @return array{0: array, 1: int} */
@@ -482,7 +748,7 @@ final class Store
         if (!in_array($method, ['paystack', 'request'], true)) {
             return self::fail('Choose how you will pay.');
         }
-        if ($method === 'paystack' && !($this->paystack?->enabled() ?? false)) {
+        if ($method === 'paystack' && !$this->paystackOffered()) {
             return self::fail('Paying online is not available right now. Send an order request instead.', 503);
         }
         $delivery = is_array($body['delivery'] ?? null) ? $body['delivery'] : [];
@@ -517,6 +783,9 @@ final class Store
             if (!is_int($id) || $id < 1 || !is_int($qty) || $qty < 1 || $qty > self::MAX_QUANTITY) {
                 return self::fail('Something in your cart could not be read. Remove it and add it again.');
             }
+            if (isset($item['options']) && (!is_array($item['options']) || !self::validUtf8(implode('', array_filter($item['options'], 'is_string'))))) {
+                return self::fail('Something in your cart could not be read. Remove it and add it again.');
+            }
             $wanted[$id] = ($wanted[$id] ?? 0) + $qty;
             if ($wanted[$id] > self::MAX_QUANTITY) {
                 return self::fail('That is too many of one item for one order.');
@@ -529,14 +798,12 @@ final class Store
             return self::fail('Too many orders in a short time. Try again later, or chat with us.', 429);
         }
 
-        $find = $this->pdo->prepare('SELECT id, name, price_cents, stock FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
+        $find = $this->pdo->prepare('SELECT id, name, price_cents, stock, options FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
         $find->execute(array_keys($wanted));
         $products = [];
         foreach ($find->fetchAll(PDO::FETCH_ASSOC) as $p) {
             $products[(int) $p['id']] = $p;
         }
-        $lines = [];
-        $total = 0;
         foreach ($wanted as $id => $qty) {
             $p = $products[$id] ?? null;
             if ($p === null) {
@@ -545,10 +812,25 @@ final class Store
             if ($p['stock'] !== null && (int) $p['stock'] < $qty) {
                 return self::fail((int) $p['stock'] <= 0 ? $p['name'] . ' is out of stock.' : 'Only ' . (int) $p['stock'] . ' ' . $p['name'] . ' left.');
             }
-            $lineTotal = (int) $p['price_cents'] * $qty;
-            $lines[] = ['product_id' => $id, 'name' => (string) $p['name'], 'unit' => (int) $p['price_cents'], 'qty' => $qty, 'total' => $lineTotal];
-            $total += $lineTotal;
         }
+        // one line per product and choice (the same phone in 256GB and in 512GB is two lines)
+        $lines = [];
+        $total = 0;
+        foreach ($items as $item) {
+            $p = $products[$item['product_id']];
+            [$extra, $words, $key] = self::chosenOptions(self::storedOptions($p['options']), $item['options'] ?? null, (string) $p['name']);
+            if ($extra === null) {
+                return self::fail($words);
+            }
+            $lineKey = $item['product_id'] . "\x1E" . $key;
+            if (!isset($lines[$lineKey])) {
+                $lines[$lineKey] = ['product_id' => (int) $item['product_id'], 'name' => (string) $p['name'] . ($words !== '' ? ' (' . $words . ')' : ''), 'unit' => (int) $p['price_cents'] + $extra, 'qty' => 0, 'total' => 0];
+            }
+            $lines[$lineKey]['qty'] += $item['quantity'];
+            $lines[$lineKey]['total'] += ((int) $p['price_cents'] + $extra) * $item['quantity'];
+            $total += ((int) $p['price_cents'] + $extra) * $item['quantity'];
+        }
+        $lines = array_values($lines);
         if ($total <= 0 || $total > 2_000_000_000) {
             return self::fail('This order cannot be placed. Chat with us.');
         }
@@ -619,10 +901,10 @@ final class Store
         return implode("\n", $out);
     }
 
-    private function event(int $orderId, string $status, string $note, bool $byOwner): void
+    private function event(int $orderId, string $status, string $note, bool $byOwner, ?string $label = null): void
     {
-        $this->pdo->prepare('INSERT INTO store_order_events (order_id, status, note, by_owner, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
-            ->execute([$orderId, $status, mb_substr($note, 0, 1000), $byOwner ? 1 : 0]);
+        $this->pdo->prepare('INSERT INTO store_order_events (order_id, status, label, note, by_owner, created_at) VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP())')
+            ->execute([$orderId, $status, $label, mb_substr($note, 0, 1000), $byOwner ? 1 : 0]);
     }
 
     private function orderByNumber(string $number, ?int $customerId = null): ?array
@@ -639,13 +921,14 @@ final class Store
     {
         $items = $this->pdo->prepare('SELECT product_id, name, unit_price_cents, quantity, line_total_cents FROM store_order_items WHERE order_id = ? ORDER BY id');
         $items->execute([$order['id']]);
-        $events = $this->pdo->prepare('SELECT status, note, by_owner, created_at FROM store_order_events WHERE order_id = ? ORDER BY id');
+        $events = $this->pdo->prepare('SELECT status, label, note, by_owner, created_at FROM store_order_events WHERE order_id = ? ORDER BY id');
         $events->execute([$order['id']]);
         $status = (string) $order['status'];
         $view = [
             'number' => (string) $order['number'],
             'status' => $status,
-            'status_words' => self::STATUS_WORDS[$status] ?? $status,
+            'status_words' => ($order['status_label'] ?? null) !== null ? (string) $order['status_label'] : (self::STATUS_WORDS[$status] ?? $status),
+            'status_label' => ($order['status_label'] ?? null) === null ? null : (string) $order['status_label'],
             'payment' => (string) $order['payment_method'],
             'total_cents' => (int) $order['total_cents'],
             'currency' => (string) $order['currency'],
@@ -654,18 +937,21 @@ final class Store
                 'address' => (string) $order['delivery_address'], 'town' => (string) $order['delivery_town'], 'notes' => (string) $order['delivery_notes'],
             ],
             'payment_details' => $order['payment_details'] === null ? null : (string) $order['payment_details'],
+            'eta_date' => ($order['eta_date'] ?? null) === null ? null : (string) $order['eta_date'],
             'items' => array_map(static fn (array $i): array => [
                 'product_id' => $i['product_id'] === null ? null : (int) $i['product_id'], 'name' => (string) $i['name'],
                 'unit_price_cents' => (int) $i['unit_price_cents'], 'quantity' => (int) $i['quantity'], 'line_total_cents' => (int) $i['line_total_cents'],
             ], $items->fetchAll(PDO::FETCH_ASSOC)),
             'history' => array_map(static fn (array $e): array => [
-                'status' => (string) $e['status'], 'status_words' => self::STATUS_WORDS[$e['status']] ?? (string) $e['status'],
+                'status' => (string) $e['status'], 'status_words' => $e['label'] !== null ? (string) $e['label'] : (self::STATUS_WORDS[$e['status']] ?? (string) $e['status']),
                 'note' => (string) $e['note'], 'by_owner' => (int) $e['by_owner'] === 1, 'at' => (string) $e['created_at'],
             ], $events->fetchAll(PDO::FETCH_ASSOC)),
             'created_at' => (string) $order['created_at'],
             'paid_at' => $order['paid_at'] === null ? null : (string) $order['paid_at'],
-            'can_pay_online' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && ($this->paystack?->enabled() ?? false),
+            'can_pay_online' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->paystackOffered(),
             'can_cancel' => in_array($status, ['pending_payment', 'requested', 'awaiting_payment'], true),
+            'can_pay_mpesa' => $status === 'awaiting_payment' && $this->inboxShopId() > 0,
+            'receipt' => $this->receiptInfo($order),
         ];
         if ($forOwner) {
             $c = $this->pdo->prepare('SELECT email, name, phone FROM store_customers WHERE id = ?');
@@ -676,6 +962,9 @@ final class Store
             $p = $this->pdo->prepare('SELECT reference, amount_minor, status, paystack_status, created_at, paid_at FROM store_payments WHERE order_id = ? ORDER BY id');
             $p->execute([$order['id']]);
             $view['payments'] = $p->fetchAll(PDO::FETCH_ASSOC);
+            $m = $this->pdo->prepare('SELECT code, amount_cents, payer_name, payer_phone, received_at, how, created_at FROM store_mpesa WHERE order_id = ? ORDER BY id');
+            $m->execute([$order['id']]);
+            $view['mpesa'] = $m->fetchAll(PDO::FETCH_ASSOC);
         }
         return $view;
     }
@@ -684,23 +973,28 @@ final class Store
     /** @return array{0: array, 1: int} */
     public function myOrders(array $customer): array
     {
+        $this->matchMpesa();
         $stmt = $this->pdo->prepare('SELECT * FROM store_orders WHERE customer_id = ? ORDER BY id DESC LIMIT 100');
         $stmt->execute([$customer['id']]);
         $orders = array_map(fn (array $o): array => $this->orderView($o), $stmt->fetchAll(PDO::FETCH_ASSOC));
         // products delivered to them, for "Write a review"
         $reviewable = $this->pdo->prepare(
-            "SELECT DISTINCT i.product_id, p.name, r.rating, r.body, r.status
+            "SELECT DISTINCT i.product_id, p.name, r.id AS review_id, r.rating, r.auto, r.body, r.status
              FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
              JOIN store_products p ON p.id = i.product_id AND p.deleted_at IS NULL
              LEFT JOIN store_reviews r ON r.product_id = i.product_id AND r.customer_id = o.customer_id
              WHERE o.customer_id = ? AND o.status = 'delivered'"
         );
         $reviewable->execute([$customer['id']]);
+        $reviewRows = $reviewable->fetchAll(PDO::FETCH_ASSOC);
+        $photos = $this->reviewImages(array_values(array_filter(array_map(static fn (array $r): int => (int) $r['review_id'], $reviewRows))));
         $reviews = array_map(static fn (array $r): array => [
             'product_id' => (int) $r['product_id'], 'name' => (string) $r['name'],
             'rating' => $r['rating'] === null ? null : (int) $r['rating'], 'body' => (string) ($r['body'] ?? ''),
             'hidden' => ($r['status'] ?? 'visible') === 'hidden',
-        ], $reviewable->fetchAll(PDO::FETCH_ASSOC));
+            'images' => $photos[(int) $r['review_id']] ?? [],
+            'auto' => (int) ($r['auto'] ?? 0) === 1,
+        ], $reviewRows);
         return [['success' => true, 'orders' => $orders, 'reviewable' => $reviews], 200];
     }
 
@@ -735,7 +1029,7 @@ final class Store
         if (!in_array($order['status'], ['pending_payment', 'awaiting_payment'], true)) {
             return [['success' => true, 'order' => $this->orderView($order)], 200];
         }
-        if (!($this->paystack?->enabled() ?? false)) {
+        if (!$this->paystackOffered()) {
             return self::fail('Paying online is not available right now. Use the payment details on the order, or chat with us.', 503);
         }
         [$payment, $code] = $this->startPayment($order, (string) $customer['email']);
@@ -802,6 +1096,9 @@ final class Store
             return self::fail('Order not found.', 404);
         }
         $this->checkPayments($order);
+        if ($order['status'] === 'awaiting_payment') {
+            $this->matchMpesa(true);
+        }
         return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']))], 200];
     }
 
@@ -878,8 +1175,7 @@ final class Store
         $email = (string) $c->fetchColumn();
         $this->mail($this->ownerEmail(), 'Shop payment received: ' . $order['number'] . ' ' . self::money((int) $payment['amount_minor']),
             "Order " . $order['number'] . " was paid with Paystack.\nAmount: " . self::money((int) $payment['amount_minor']) . "\nCustomer: $email\nReference: " . $payment['reference'] . "\n\nDeliver it and update the order on the shop admin page.");
-        $this->mail($email, 'Payment received for your NexaPOS order ' . $order['number'],
-            "Thank you - we received your payment of " . self::money((int) $payment['amount_minor']) . " for order " . $order['number'] . ".\n\nWe will let you know when it is on the way. Follow it on " . $this->siteBase() . "/account/");
+        $this->sendReceipt((int) $order['id'], $email);
     }
 
     /** Paystack's webhook for a shop payment (reference nxs-...). The caller has already checked the signature. */
@@ -898,7 +1194,7 @@ final class Store
     }
 
     // ---- moving an order along (stock follows) ------------------------------------------------------------------------
-    private function moveTo(array $order, string $status, string $note, bool $byOwner): array
+    private function moveTo(array $order, string $status, string $note, bool $byOwner, ?string $label = null): array
     {
         $warnings = [];
         $this->pdo->beginTransaction();
@@ -926,15 +1222,441 @@ final class Store
                 }
                 $this->pdo->prepare('UPDATE store_orders SET stock_taken = ? WHERE id = ?')->execute([$shouldHold ? 1 : 0, $order['id']]);
             }
-            $this->pdo->prepare('UPDATE store_orders SET status = ?, updated_at = UTC_TIMESTAMP(), paid_at = IF(? AND paid_at IS NULL, UTC_TIMESTAMP(), paid_at) WHERE id = ?')
-                ->execute([$status, in_array($status, self::PAID_STATUSES, true) ? 1 : 0, $order['id']]);
-            $this->event((int) $order['id'], $status, trim($note . ($warnings !== [] ? ' ' . implode(' ', $warnings) : '')), $byOwner);
+            $this->pdo->prepare('UPDATE store_orders SET status = ?, status_label = ?, updated_at = UTC_TIMESTAMP(), paid_at = IF(? AND paid_at IS NULL, UTC_TIMESTAMP(), paid_at) WHERE id = ?')
+                ->execute([$status, $label, in_array($status, self::PAID_STATUSES, true) ? 1 : 0, $order['id']]);
+            $this->event((int) $order['id'], $status, trim($note . ($warnings !== [] ? ' ' . implode(' ', $warnings) : '')), $byOwner, $label);
             $this->pdo->commit();
         } catch (\Throwable $e) {
             $this->pdo->rollBack();
             throw $e;
         }
         return $warnings;
+    }
+
+    // ---- M-Pesa from the owner's till phone (2026-12-19) ----------------------------------------------------------------
+    // The customer pays the owner's own till or paybill. Safaricom's "payment received" SMS reaches the owner's till phone,
+    // which passes it on to the owner's NexaPOS shop on the sync server (the payment inbox the tills use). This server
+    // reads that inbox (store_inbox_*, admin secret) and uses a code on ONE order - then no till can use it on a sale.
+    //  - automatically, only when certain: the paybill account number is the order number, or the amount is exactly one
+    //    waiting order's total AND the payer's phone is that order's phone;
+    //  - otherwise the customer pastes the M-Pesa message they got: only the CODE is taken from it, and the payment is
+    //    what the till phone passed on (never the pasted text), received after the order, for at least its total;
+    //  - or the owner types a code on the order.
+    private const MPESA_CHECK_EVERY_SECONDS = 30;
+    private const MPESA_TRIES_PER_HOUR = 10;
+
+    private function setting(string $name): ?string
+    {
+        $stmt = $this->pdo->prepare('SELECT value FROM store_settings WHERE name = ?');
+        $stmt->execute([$name]);
+        $value = $stmt->fetchColumn();
+        return $value === false ? null : (string) $value;
+    }
+
+    private function saveSetting(string $name, ?string $value): void
+    {
+        $this->pdo->prepare('INSERT INTO store_settings (name, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)')->execute([$name, $value]);
+    }
+
+    /**
+     * Paystack offered at checkout and on orders: set up on the server AND switched on by the owner (2026-12-19: off until
+     * the owner switches it on - order requests only). Payments already started are still checked either way.
+     */
+    private function paystackOffered(): bool
+    {
+        return ($this->paystack?->enabled() ?? false) && $this->setting('paystack_offered') === '1';
+    }
+
+    /** The NexaPOS shop whose till phone receives the website's M-Pesa payments (0 = none chosen). */
+    private function inboxShopId(): int
+    {
+        return (int) ($this->setting('mpesa_shop_id') ?? 0);
+    }
+
+    /** One call to the sync server's store_inbox_* actions, server to server. @return array{0: int, 1: array} */
+    private function platform(string $action, array $query = [], ?array $body = null): array
+    {
+        $secret = (string) ($this->config['admin_secret'] ?? '');
+        $base = rtrim((string) ($this->config['platform_base_url'] ?? ''), '/');
+        if ($secret === '' || $base === '') {
+            return [0, []];
+        }
+        $ch = curl_init($base . '?' . http_build_query(['action' => $action] + $query));
+        $headers = ['Accept: application/json', 'X-Admin-Secret: ' . $secret];
+        $options = [CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_TIMEOUT => 8];
+        if ($body !== null) {
+            $headers[] = 'Content-Type: application/json';
+            $options[CURLOPT_CUSTOMREQUEST] = 'POST';
+            $options[CURLOPT_POSTFIELDS] = json_encode($body);
+        }
+        $options[CURLOPT_HTTPHEADER] = $headers;
+        curl_setopt_array($ch, $options);
+        $raw = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($raw === false) {
+            return [0, []];
+        }
+        $data = json_decode((string) $raw, true);
+        return [$status, is_array($data) ? $data : []];
+    }
+
+    /** A Kenyan phone as 10 digits starting 0 ("0712345678"); '*' kept where M-Pesa hides digits. Null if not one. */
+    private static function phoneKey(string $phone): ?string
+    {
+        $p = preg_replace('/[^0-9*]/', '', $phone) ?? '';
+        if (str_starts_with($p, '254') && strlen($p) === 12) {
+            $p = '0' . substr($p, 3);
+        } elseif (strlen($p) === 9 && ($p[0] === '7' || $p[0] === '1')) {
+            $p = '0' . $p;
+        }
+        return strlen($p) === 10 && $p[0] === '0' ? $p : null;
+    }
+
+    /** The same phone, digit by digit (a hidden digit matches any), with at least 6 digits really compared. */
+    private static function samePhone(string $payer, string $other): bool
+    {
+        $o = self::phoneKey($other);
+        if ($o === null || str_contains($o, '*')) {
+            return false;
+        }
+        $known = 0;
+        for ($i = 0; $i < 10; $i++) {
+            if ($payer[$i] === '*') {
+                continue;
+            }
+            if ($payer[$i] !== $o[$i]) {
+                return false;
+            }
+            $known++;
+        }
+        return $known >= 6;
+    }
+
+    /** The M-Pesa code in a pasted message ("QFT4ABC123 Confirmed. ..."), or a code typed on its own. */
+    public static function mpesaCode(string $text): ?string
+    {
+        $text = strtoupper($text);
+        if (preg_match('/\b([A-Z0-9]{10})\b\s*CONFIRMED/', $text, $m) === 1 && preg_match('/[A-Z]/', $m[1]) && preg_match('/[0-9]/', $m[1])) {
+            return $m[1];
+        }
+        if (preg_match_all('/\b([A-Z0-9]{10})\b/', $text, $all) > 0) {
+            foreach ($all[1] as $candidate) {
+                if (preg_match('/^[A-Z]/', $candidate) && preg_match('/[0-9]/', $candidate) && preg_match_all('/[A-Z]/', $candidate) >= 2) {
+                    return $candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Matches the till phone's new payments to orders waiting for payment, when certain. At most every 30 seconds
+     * (any page that shows orders asks); [$force] asks now. @return int orders marked paid
+     */
+    public function matchMpesa(bool $force = false): int
+    {
+        $shopId = $this->inboxShopId();
+        if ($shopId <= 0) {
+            return 0;
+        }
+        $last = (int) ($this->setting('mpesa_checked_at') ?? 0);
+        if (!$force && time() - $last < self::MPESA_CHECK_EVERY_SECONDS) {
+            return 0;
+        }
+        $this->saveSetting('mpesa_checked_at', (string) time());
+        $open = $this->pdo->query("SELECT o.*, c.phone AS customer_phone FROM store_orders o JOIN store_customers c ON c.id = o.customer_id WHERE o.status = 'awaiting_payment' ORDER BY o.id")->fetchAll(PDO::FETCH_ASSOC);
+        if ($open === []) {
+            return 0;
+        }
+        $oldest = min(array_map(static fn (array $o): int => (int) strtotime($o['created_at'] . ' UTC'), $open)) - 600;
+        [$status, $data] = $this->platform('store_inbox_payments', ['shop_id' => $shopId, 'since' => gmdate('Y-m-d H:i:s', $oldest)]);
+        if ($status !== 200 || !is_array($data['payments'] ?? null)) {
+            error_log('[nexapos_license] Store M-Pesa inbox could not be read (HTTP ' . $status . ').');
+            return 0;
+        }
+        $matched = 0;
+        foreach ($data['payments'] as $payment) {
+            if (!is_array($payment)) {
+                continue;
+            }
+            $order = self::orderForPayment($payment, $open);
+            if ($order !== null && $this->useMpesa($order, $payment, 'auto') === null) {
+                $matched++;
+                $open = array_values(array_filter($open, static fn (array $o): bool => (int) $o['id'] !== (int) $order['id']));
+            }
+        }
+        return $matched;
+    }
+
+    /** The one waiting order a payment is certainly for, or null when it is not certain. */
+    private static function orderForPayment(array $payment, array $open): ?array
+    {
+        $amount = $payment['amount_cents'] ?? null;
+        $received = strtotime((string) ($payment['received_at'] ?? ''));
+        if (!is_int($amount) || $amount <= 0 || ($payment['message_received'] ?? false) !== true || $received === false) {
+            return null;
+        }
+        // only orders placed before the money arrived (2 minutes of clock difference allowed)
+        $candidates = array_values(array_filter($open, static fn (array $o): bool => (int) strtotime($o['created_at'] . ' UTC') <= $received + 120));
+        // Paybill: the account number the customer typed is the order number
+        $ref = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) ($payment['account_ref'] ?? '')) ?? '');
+        if ($ref !== '') {
+            foreach ($candidates as $o) {
+                if (str_replace('-', '', (string) $o['number']) === $ref && $amount >= (int) $o['total_cents']) {
+                    return $o;
+                }
+            }
+        }
+        // Till: the exact total of ONE waiting order, paid from that order's phone
+        $phone = self::phoneKey((string) ($payment['payer_phone'] ?? ''));
+        if ($phone === null) {
+            return null;
+        }
+        $hits = array_values(array_filter($candidates, static fn (array $o): bool => (int) $o['total_cents'] === $amount
+            && (self::samePhone($phone, (string) $o['delivery_phone']) || self::samePhone($phone, (string) ($o['customer_phone'] ?? '')))));
+        return count($hits) === 1 ? $hits[0] : null;
+    }
+
+    /**
+     * Uses one payment of the till phone on [$order]: claimed on the sync server (one use), recorded here, order paid,
+     * receipt sent. Null when done (also when it was already done); otherwise what went wrong, in the customer's words.
+     */
+    private function useMpesa(array $order, array $payment, string $how): ?string
+    {
+        $code = (string) ($payment['code'] ?? '');
+        [$status, $data] = $this->platform('store_inbox_claim', [], [
+            'shop_id' => $this->inboxShopId(), 'code' => $code, 'order_number' => (string) $order['number'], 'amount_cents' => (int) $order['total_cents'],
+        ]);
+        if ($status === 409) {
+            return 'This M-Pesa payment was already used for another purchase.';
+        }
+        if ($status === 404) {
+            return "We have not received M-Pesa payment $code yet.";
+        }
+        if ($status !== 200) {
+            error_log('[nexapos_license] Store M-Pesa claim failed (HTTP ' . $status . ').');
+            return 'The payment could not be checked just now. Try again in a minute.';
+        }
+        $amount = (int) ($payment['amount_cents'] ?? 0);
+        $insert = $this->pdo->prepare('INSERT IGNORE INTO store_mpesa (order_id, code, amount_cents, payer_name, payer_phone, received_at, how, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())');
+        $insert->execute([$order['id'], $code, $amount, mb_substr((string) ($payment['payer_name'] ?? ''), 0, 120), mb_substr((string) ($payment['payer_phone'] ?? ''), 0, 20), mb_substr((string) ($payment['received_at'] ?? ''), 0, 25), $how]);
+        if ($insert->rowCount() !== 1) {
+            return null; // recorded before (a retry, or two checks at once)
+        }
+        $order = $this->orderByNumber((string) $order['number']);
+        $note = 'Paid with M-Pesa ' . $code . ': ' . self::money($amount) . (($payment['payer_name'] ?? '') !== '' ? ' from ' . $payment['payer_name'] : '') . '.'
+            . ($amount > (int) $order['total_cents'] ? ' That is ' . self::money($amount - (int) $order['total_cents']) . ' more than the total.' : '')
+            . ['auto' => ' Matched automatically.', 'customer' => " Confirmed from the customer's M-Pesa message.", 'owner' => ' Code entered by the owner.'][$how];
+        if (in_array($order['status'], self::PAID_STATUSES, true)) {
+            $this->event((int) $order['id'], (string) $order['status'], $note . ' The order was already marked paid - check for a double payment.', false);
+            return null;
+        }
+        $this->moveTo($order, 'paid', $note, $how === 'owner');
+        $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $email = (string) $c->fetchColumn();
+        $this->mail($this->ownerEmail(), 'Shop payment received: ' . $order['number'] . ' ' . self::money($amount),
+            'Order ' . $order['number'] . " was paid with M-Pesa.\n" . $note . "\nCustomer: $email\n\nDeliver it and update the order on the shop admin page.");
+        $this->sendReceipt((int) $order['id'], $email);
+        return null;
+    }
+
+    /** The customer pastes the M-Pesa message they got after paying (or types its code). @return array{0: array, 1: int} */
+    public function payWithMpesa(array $customer, array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''), (int) $customer['id']);
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if (in_array($order['status'], self::PAID_STATUSES, true)) {
+            return [['success' => true, 'order' => $this->orderView($order)], 200];
+        }
+        if ($order['status'] === 'requested') {
+            return self::fail('We have not confirmed this order yet. Please wait for the payment details before paying.');
+        }
+        if ($order['status'] !== 'awaiting_payment') {
+            return self::fail('This order is not waiting for an M-Pesa payment. Chat with us about it.');
+        }
+        if ($this->inboxShopId() <= 0) {
+            return self::fail('M-Pesa payments cannot be checked here yet. Chat with us and we will confirm it.');
+        }
+        if (!self::validUtf8($body['message'] ?? null)) {
+            return self::fail('The message could not be read. Paste it again.');
+        }
+        $tries = $this->pdo->prepare('SELECT COUNT(*) FROM store_mpesa_tries WHERE order_id = ? AND created_at > UTC_TIMESTAMP() - INTERVAL 1 HOUR');
+        $tries->execute([$order['id']]);
+        if ((int) $tries->fetchColumn() >= self::MPESA_TRIES_PER_HOUR) {
+            return self::fail('Too many tries. Wait a while, or chat with us and we will confirm the payment.', 429);
+        }
+        $this->pdo->prepare('INSERT INTO store_mpesa_tries (order_id, created_at) VALUES (?, UTC_TIMESTAMP())')->execute([$order['id']]);
+        $code = self::mpesaCode(mb_substr((string) ($body['message'] ?? ''), 0, 2000));
+        if ($code === null) {
+            return self::fail('Paste the whole M-Pesa message you got after paying. It starts with a code like QFT4ABC123.');
+        }
+        [$status, $data] = $this->platform('store_inbox_find', ['shop_id' => $this->inboxShopId(), 'code' => $code]);
+        if ($status !== 200) {
+            return self::fail('The payment could not be checked just now. Try again in a minute.', 503);
+        }
+        $payment = $data['payment'] ?? null;
+        if (!is_array($payment) || ($payment['message_received'] ?? false) !== true) {
+            return self::fail("We have not received M-Pesa payment $code yet. It usually shows within a minute of paying - try again shortly. If it still does not, chat with us.");
+        }
+        $used = $payment['used'] ?? null;
+        if (is_array($used) && ($used['sale_number'] ?? '') !== 'Website order ' . $order['number']) {
+            return self::fail('This M-Pesa payment was already used for another purchase.');
+        }
+        $amount = $payment['amount_cents'] ?? null;
+        if (!is_int($amount)) {
+            return self::fail('The amount of this payment could not be read. Chat with us and we will confirm it.');
+        }
+        if ($amount < (int) $order['total_cents']) {
+            return self::fail('This payment is ' . self::money($amount) . ' but the order is ' . self::money((int) $order['total_cents']) . '. Chat with us about the rest.');
+        }
+        $received = strtotime((string) ($payment['received_at'] ?? ''));
+        if ($received === false || $received < (int) strtotime($order['created_at'] . ' UTC') - 600) {
+            return self::fail('This payment was made before the order was placed. Chat with us and we will sort it out.');
+        }
+        $problem = $this->useMpesa($order, $payment, 'customer');
+        if ($problem !== null) {
+            return self::fail($problem);
+        }
+        return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']))], 200];
+    }
+
+    /** The owner's M-Pesa setting and the NexaPOS shops that have a till phone. @return array{0: array, 1: int} */
+    public function adminMpesaSettings(): array
+    {
+        [$status, $data] = $this->platform('store_inbox_shops');
+        $last = (int) ($this->setting('mpesa_checked_at') ?? 0);
+        return [['success' => true, 'shop_id' => $this->inboxShopId(),
+            'paystack_offered' => $this->setting('paystack_offered') === '1', 'paystack_ready' => $this->paystack?->enabled() ?? false,
+            'shops' => $status === 200 && is_array($data['shops'] ?? null) ? $data['shops'] : null,
+            'problem' => $status === 200 ? null : 'The sync server could not be asked for the shops with a till phone (HTTP ' . $status . ').',
+            'checked_at' => $last > 0 ? gmdate('Y-m-d H:i:s', $last) : null], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminSaveMpesaSettings(array $body): array
+    {
+        $shopId = $body['shop_id'] ?? null;
+        if (!is_int($shopId) || $shopId < 0) {
+            return self::fail('Choose a shop.');
+        }
+        if (array_key_exists('paystack_offered', $body)) {
+            if (!is_bool($body['paystack_offered'])) {
+                return self::fail('Choose whether Paystack is offered.');
+            }
+            if ($body['paystack_offered'] && !($this->paystack?->enabled() ?? false)) {
+                return self::fail('Paystack is not set up on the licence server, so it cannot be offered.');
+            }
+        }
+        if ($shopId > 0) {
+            [$status, $data] = $this->platform('store_inbox_shops');
+            if ($status !== 200) {
+                return self::fail('The sync server could not be asked just now. Try again in a minute.', 503);
+            }
+            if (!in_array($shopId, array_map(static fn ($s): int => (int) ($s['id'] ?? 0), (array) ($data['shops'] ?? [])), true)) {
+                return self::fail('That shop has no till phone passing M-Pesa messages on.');
+            }
+        }
+        $this->saveSetting('mpesa_shop_id', (string) $shopId);
+        if (array_key_exists('paystack_offered', $body)) {
+            $this->saveSetting('paystack_offered', $body['paystack_offered'] ? '1' : '0');
+        }
+        return $this->adminMpesaSettings();
+    }
+
+    /** "Check M-Pesa now" on the admin page. @return array{0: array, 1: int} */
+    public function adminCheckMpesa(): array
+    {
+        if ($this->inboxShopId() <= 0) {
+            return self::fail('Choose the shop whose till phone receives the website payments first (Settings).');
+        }
+        return [['success' => true, 'matched' => $this->matchMpesa(true)], 200];
+    }
+
+    /** The owner types an M-Pesa code on an order (a payment the automatic check was not sure about). @return array{0: array, 1: int} */
+    public function adminUseMpesa(array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''));
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ($this->inboxShopId() <= 0) {
+            return self::fail('Choose the shop whose till phone receives the website payments first (Settings).');
+        }
+        $code = self::mpesaCode((string) ($body['code'] ?? ''));
+        if ($code === null) {
+            return self::fail('That does not look like an M-Pesa code (10 letters and numbers, like QFT4ABC123).');
+        }
+        [$status, $data] = $this->platform('store_inbox_find', ['shop_id' => $this->inboxShopId(), 'code' => $code]);
+        if ($status !== 200) {
+            return self::fail('The sync server could not be asked just now. Try again in a minute.', 503);
+        }
+        $payment = $data['payment'] ?? null;
+        if (!is_array($payment) || ($payment['message_received'] ?? false) !== true) {
+            return self::fail("The till phone has not passed on a message for $code. Mark the order paid yourself if you checked the payment another way.");
+        }
+        $used = $payment['used'] ?? null;
+        if (is_array($used) && ($used['sale_number'] ?? '') !== 'Website order ' . $order['number']) {
+            return self::fail('This M-Pesa payment was already used on ' . ($used['sale_number'] ?? 'another sale') . '.');
+        }
+        $problem = $this->useMpesa($order, $payment, 'owner');
+        if ($problem !== null) {
+            return self::fail($problem);
+        }
+        return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']), true), 'warnings' => []], 200];
+    }
+
+    // ---- receipts ---------------------------------------------------------------------------------------------------------
+    /** How a paid order was paid, for its receipt; null while it is not paid. */
+    private function receiptInfo(array $order): ?array
+    {
+        if ($order['paid_at'] === null || !in_array($order['status'], self::PAID_STATUSES, true)) {
+            return null;
+        }
+        $m = $this->pdo->prepare('SELECT code, amount_cents FROM store_mpesa WHERE order_id = ? ORDER BY id LIMIT 1');
+        $m->execute([$order['id']]);
+        $mpesa = $m->fetch(PDO::FETCH_ASSOC);
+        $p = $this->pdo->prepare("SELECT reference, amount_minor FROM store_payments WHERE order_id = ? AND status = 'paid' ORDER BY id LIMIT 1");
+        $p->execute([$order['id']]);
+        $paystack = $p->fetch(PDO::FETCH_ASSOC);
+        if ($mpesa) {
+            [$method, $reference, $amount] = ['M-Pesa', (string) $mpesa['code'], (int) $mpesa['amount_cents']];
+        } elseif ($paystack) {
+            [$method, $reference, $amount] = ['Paystack', (string) $paystack['reference'], (int) $paystack['amount_minor']];
+        } else {
+            [$method, $reference, $amount] = ['Payment confirmed by NexaPOS', '', (int) $order['total_cents']];
+        }
+        return ['number' => 'R-' . $order['number'], 'paid_at' => (string) $order['paid_at'], 'method' => $method, 'reference' => $reference, 'amount_cents' => $amount];
+    }
+
+    /** Emails the customer the receipt of a paid order. */
+    private function sendReceipt(int $orderId, string $email, string $ownerNote = ''): void
+    {
+        $find = $this->pdo->prepare('SELECT * FROM store_orders WHERE id = ?');
+        $find->execute([$orderId]);
+        $order = $find->fetch(PDO::FETCH_ASSOC);
+        $receipt = $order ? $this->receiptInfo($order) : null;
+        if ($receipt === null) {
+            return;
+        }
+        $items = $this->pdo->prepare('SELECT name, unit_price_cents, quantity, line_total_cents FROM store_order_items WHERE order_id = ? ORDER BY id');
+        $items->execute([$orderId]);
+        $lines = '';
+        foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $i) {
+            $lines .= $i['quantity'] . ' x ' . $i['name'] . ' @ ' . self::money((int) $i['unit_price_cents']) . ' = ' . self::money((int) $i['line_total_cents']) . "\n";
+        }
+        $text = "Thank you - your payment was received.\n\n"
+            . "RECEIPT " . $receipt['number'] . "\nNexaPOS - nexapos.cc\n"
+            . 'Date: ' . gmdate('j M Y, H:i', (int) strtotime($receipt['paid_at'] . ' UTC') + 3 * 3600) . " (Kenya time)\nOrder: " . $order['number'] . "\n\n"
+            . $lines . "\nTotal: " . self::money((int) $order['total_cents'])
+            . "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '')
+            . "\n\nDeliver to: " . $order['delivery_name'] . ', ' . $order['delivery_phone'] . "\n" . $order['delivery_address'] . ', ' . $order['delivery_town']
+            . ($ownerNote !== '' ? "\n\n" . $ownerNote : '')
+            . "\n\nWe will let you know when it is on the way. Print this receipt or follow your order on " . $this->siteBase() . '/account/';
+        $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'], $text);
     }
 
     // ---- reviews ------------------------------------------------------------------------------------------------------------
@@ -957,11 +1679,187 @@ final class Store
             return self::fail('You can review a product once it has been delivered to you.', 403);
         }
         $text = self::text($body['body'] ?? '', 2000);
-        $this->pdo->prepare(
-            'INSERT INTO store_reviews (product_id, customer_id, rating, body, created_at, updated_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())
-             ON DUPLICATE KEY UPDATE rating = VALUES(rating), body = VALUES(body), updated_at = UTC_TIMESTAMP()'
-        )->execute([$productId, $customer['id'], $rating, $text]);
+        $this->usernameFor($customer);
+        $images = $body['images'] ?? [];
+        if (!is_array($images) || !self::isList($images) || count($images) > self::REVIEW_PHOTOS || count(array_unique($images, SORT_REGULAR)) !== count($images)) {
+            return self::fail('At most ' . self::REVIEW_PHOTOS . ' photos with a review.');
+        }
+        foreach ($images as $imageId) {
+            if (!is_int($imageId)) {
+                return self::fail('A photo could not be read. Add it again.');
+            }
+        }
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare(
+                'INSERT INTO store_reviews (product_id, customer_id, rating, body, created_at, updated_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())
+                 ON DUPLICATE KEY UPDATE rating = VALUES(rating), body = VALUES(body), auto = 0, updated_at = UTC_TIMESTAMP()'
+            )->execute([$productId, $customer['id'], $rating, $text]);
+            $find = $this->pdo->prepare('SELECT id FROM store_reviews WHERE product_id = ? AND customer_id = ?');
+            $find->execute([$productId, $customer['id']]);
+            $reviewId = (int) $find->fetchColumn();
+            if ($images !== []) {
+                // only the customer's own photos, not used on another review or a product
+                $own = $this->pdo->prepare('SELECT COUNT(*) FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($images), '?')) . ') AND customer_id = ? AND product_id IS NULL AND (review_id IS NULL OR review_id = ?)');
+                $own->execute(array_merge($images, [$customer['id'], $reviewId]));
+                if ((int) $own->fetchColumn() !== count($images)) {
+                    $this->pdo->rollBack();
+                    return self::fail('A photo could not be found. Add it again.');
+                }
+            }
+            $remove = $this->pdo->prepare('DELETE FROM store_images WHERE review_id = ?' . ($images !== [] ? ' AND id NOT IN (' . implode(',', array_fill(0, count($images), '?')) . ')' : ''));
+            $remove->execute(array_merge([$reviewId], $images));
+            $place = $this->pdo->prepare('UPDATE store_images SET review_id = ?, position = ? WHERE id = ?');
+            foreach ($images as $position => $imageId) {
+                $place->execute([$reviewId, $position, $imageId]);
+            }
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
         return [['success' => true], 200];
+    }
+
+    // ---- sales made before the online shop (2026-12-19) ---------------------------------------------------------------------
+    /**
+     * The owner records a sale made by hand before the online shop: a delivered order for that email (the buyer's account is
+     * made if they have none), so the buyer can sign in with the email and review what they bought, with photos. The stock is
+     * not touched (the item left long ago) and no automatic rating is given (the owner wants the buyer's own words).
+     */
+    public function adminRecordPastSale(array $body): array
+    {
+        foreach (['email', 'name', 'phone', 'town', 'note'] as $field) {
+            if (!self::validUtf8($body[$field] ?? null)) {
+                return self::fail('Some of the text could not be read. Type it again.');
+            }
+        }
+        $email = strtolower(trim((string) ($body['email'] ?? '')));
+        if (strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return self::fail("Enter the buyer's email address.");
+        }
+        $name = self::line($body['name'] ?? '', 120);
+        $phone = trim((string) ($body['phone'] ?? '')) === '' ? '' : self::phone($body['phone']);
+        if ($phone === null) {
+            return self::fail('Enter a valid phone number, like 0712345678, or leave it empty.');
+        }
+        $town = self::line($body['town'] ?? '', 80);
+        $day = (string) ($body['delivered_on'] ?? '');
+        $when = \DateTimeImmutable::createFromFormat('!Y-m-d', $day, new \DateTimeZone('UTC'));
+        if ($when === false || $when->format('Y-m-d') !== $day || $when->getTimestamp() > time() || $when->getTimestamp() < time() - 5 * 366 * 86400) {
+            return self::fail('Choose the day it was delivered (today or earlier, at most 5 years ago).');
+        }
+        $items = $body['items'] ?? null;
+        if (!is_array($items) || $items === [] || count($items) > 20 || !self::isList($items)) {
+            return self::fail('Add what they bought.');
+        }
+        $lines = [];
+        $total = 0;
+        $find = $this->pdo->prepare('SELECT id, name FROM store_products WHERE id = ? AND deleted_at IS NULL');
+        foreach ($items as $item) {
+            $id = is_array($item) ? ($item['product_id'] ?? null) : null;
+            $qty = is_array($item) ? ($item['quantity'] ?? null) : null;
+            $price = is_array($item) ? ($item['price_cents'] ?? null) : null;
+            if (!is_int($id) || !is_int($qty) || $qty < 1 || $qty > self::MAX_QUANTITY || !is_int($price) || $price < 0 || $price > self::MAX_PRICE_CENTS) {
+                return self::fail('Each item needs a product, how many, and the price paid.');
+            }
+            if (!self::validUtf8($item['details'] ?? null)) {
+                return self::fail('Some of the text could not be read. Type it again.');
+            }
+            $find->execute([$id]);
+            $p = $find->fetch(PDO::FETCH_ASSOC);
+            if (!$p) {
+                return self::fail('A product was not found. Add it to the shop first (it can be hidden).');
+            }
+            $details = self::line($item['details'] ?? '', 100);
+            $lines[] = ['product_id' => $id, 'name' => (string) $p['name'] . ($details !== '' ? ' (' . $details . ')' : ''), 'unit' => $price, 'qty' => $qty, 'total' => $price * $qty];
+            $total += $price * $qty;
+        }
+        $at = $day . ' 12:00:00';
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('INSERT IGNORE INTO store_customers (email, name, phone, town, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
+                ->execute([$email, $name, $phone, $town]);
+            $c = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
+            $c->execute([$email]);
+            $customer = $c->fetch(PDO::FETCH_ASSOC);
+            $this->pdo->prepare("UPDATE store_customers SET name = IF(name = '', ?, name), phone = IF(phone = '', ?, phone), town = IF(town = '', ?, town) WHERE id = ?")
+                ->execute([$name, $phone, $town, $customer['id']]);
+            $number = $this->newNumber();
+            $this->pdo->prepare(
+                "INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_notes, stock_taken, paid_at, created_at, updated_at)
+                 VALUES (?, ?, 'delivered', 'manual', ?, ?, ?, '', ?, '', 0, ?, ?, UTC_TIMESTAMP())"
+            )->execute([$number, $customer['id'], $total, $name !== '' ? $name : $email, $phone, $town, $at, $at]);
+            $orderId = (int) $this->pdo->lastInsertId();
+            $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents, auto_review_done) VALUES (?, ?, ?, ?, ?, ?, 1)');
+            foreach ($lines as $l) {
+                $insert->execute([$orderId, $l['product_id'], $l['name'], $l['unit'], $l['qty'], $l['total']]);
+            }
+            $note = 'Bought before the online shop; recorded by NexaPOS.' . (self::line($body['note'] ?? '', 300) !== '' ? ' ' . self::line($body['note'], 300) : '');
+            $this->pdo->prepare("INSERT INTO store_order_events (order_id, status, note, by_owner, created_at) VALUES (?, 'delivered', ?, 1, ?)")->execute([$orderId, $note, $at]);
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
+        if (($body['invite'] ?? true) !== false) {
+            $this->mail($email, 'Review what you bought from NexaPOS',
+                'Hello' . ($name !== '' ? ' ' . explode(' ', $name)[0] : '') . ",\n\nThank you for buying from NexaPOS:\n" . $this->itemsText($lines)
+                . "\nDelivered: " . self::day($day) . "\n\nWe now have an online shop, and we would love to hear what you think. Sign in on "
+                . $this->siteBase() . "/account/ with this email address (we send you a 4-digit code, no password), open Reviews, give your stars and add photos if you like.\n\nThank you!");
+        }
+        return [['success' => true, 'order' => $this->orderView($this->orderByNumber($number), true)], 200];
+    }
+
+    // ---- automatic ratings ------------------------------------------------------------------------------------------------
+    public const AUTO_REVIEW_DAYS = 5;
+    public const AUTO_REVIEW_WORDS = 'Automatic rating: no problem reported within 5 days of delivery';
+
+    /**
+     * An item delivered 5 days ago or more that its customer has not reviewed gets an automatic 5-star rating, marked as
+     * automatic wherever it shows (never passed off as the customer's words). Each item is considered once: a customer who
+     * deletes it does not get it again; a customer who reviews replaces it. Shop pages run this at most once an hour.
+     */
+    public function autoReviews(bool $force = false): int
+    {
+        $last = (int) ($this->setting('auto_reviews_at') ?? 0);
+        if (!$force && time() - $last < 3600) {
+            return 0;
+        }
+        $this->saveSetting('auto_reviews_at', (string) time());
+        $due = $this->pdo->query(
+            "SELECT i.id, i.product_id, o.customer_id FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
+             WHERE o.status = 'delivered' AND i.auto_review_done = 0 AND i.product_id IS NOT NULL
+               AND (SELECT MAX(e.created_at) FROM store_order_events e WHERE e.order_id = o.id AND e.status = 'delivered') < DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . self::AUTO_REVIEW_DAYS . " DAY)
+             LIMIT 500"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $made = 0;
+        $add = $this->pdo->prepare(
+            "INSERT IGNORE INTO store_reviews (product_id, customer_id, rating, auto, body, created_at, updated_at)
+             SELECT p.id, ?, 5, 1, '', UTC_TIMESTAMP(), UTC_TIMESTAMP() FROM store_products p WHERE p.id = ? AND p.deleted_at IS NULL"
+        );
+        $done = $this->pdo->prepare('UPDATE store_order_items SET auto_review_done = 1 WHERE id = ?');
+        foreach ($due as $item) {
+            $add->execute([$item['customer_id'], $item['product_id']]);
+            $made += $add->rowCount();
+            $done->execute([$item['id']]);
+        }
+        return $made;
+    }
+
+    /** @return array<int, list<int>> review id => photo ids in order */
+    private function reviewImages(array $reviewIds): array
+    {
+        if ($reviewIds === []) {
+            return [];
+        }
+        $stmt = $this->pdo->prepare('SELECT id, review_id FROM store_images WHERE review_id IN (' . implode(',', array_fill(0, count($reviewIds), '?')) . ') ORDER BY position, id');
+        $stmt->execute(array_values($reviewIds));
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $out[(int) $row['review_id']][] = (int) $row['id'];
+        }
+        return $out;
     }
 
     /** @return array{0: array, 1: int} */
@@ -971,6 +1869,7 @@ final class Store
         if (!is_int($productId)) {
             return self::fail('Which review?');
         }
+        $this->pdo->prepare('DELETE i FROM store_images i JOIN store_reviews r ON r.id = i.review_id WHERE r.product_id = ? AND r.customer_id = ?')->execute([$productId, $customer['id']]);
         $this->pdo->prepare('DELETE FROM store_reviews WHERE product_id = ? AND customer_id = ?')->execute([$productId, $customer['id']]);
         return [['success' => true], 200];
     }
@@ -979,6 +1878,7 @@ final class Store
     /** @return array{0: array, 1: int} */
     public function adminOverview(): array
     {
+        $this->matchMpesa();
         $counts = [];
         foreach ($this->pdo->query('SELECT status, COUNT(*) AS n FROM store_orders GROUP BY status')->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $counts[$r['status']] = (int) $r['n'];
@@ -990,12 +1890,13 @@ final class Store
             'products' => (int) $this->pdo->query('SELECT COUNT(*) FROM store_products WHERE deleted_at IS NULL')->fetchColumn(),
             'customers' => (int) $this->pdo->query('SELECT COUNT(*) FROM store_customers')->fetchColumn(),
             'reviews' => (int) $this->pdo->query('SELECT COUNT(*) FROM store_reviews')->fetchColumn(),
-            'paystack' => $this->paystack?->enabled() ?? false], 200];
+            'paystack' => $this->paystackOffered(), 'paystack_ready' => $this->paystack?->enabled() ?? false], 200];
     }
 
     /** @return array{0: array, 1: int} */
     public function adminOrders(array $query): array
     {
+        $this->matchMpesa();
         $where = [];
         $args = [];
         $status = (string) ($query['status'] ?? '');
@@ -1027,34 +1928,71 @@ final class Store
         if (!in_array($status, self::STATUSES, true)) {
             return self::fail('Choose a status.');
         }
-        foreach (['note', 'payment_details'] as $field) {
+        foreach (['note', 'payment_details', 'status_label'] as $field) {
             if (!self::validUtf8($body[$field] ?? null)) {
                 return self::fail('Some of the text could not be read. Type it again.');
             }
         }
         $note = self::text($body['note'] ?? '', 1000);
+        // the owner's own words for the status: kept while the status stays, back to the standard words when it changes
+        $currentLabel = ($order['status_label'] ?? null) === null ? null : (string) $order['status_label'];
+        if (array_key_exists('status_label', $body) && $body['status_label'] !== null) {
+            $label = self::line($body['status_label'], 60);
+            $label = $label === '' ? null : $label;
+        } else {
+            $label = $status === $order['status'] ? $currentLabel : null;
+        }
         $details = array_key_exists('payment_details', $body) && $body['payment_details'] !== null ? self::text($body['payment_details'], 2000) : null;
         if ($status === 'awaiting_payment' && ($details ?? (string) $order['payment_details']) === '') {
             return self::fail('Write the payment details the customer should use (for example the Paybill or Till number and the amount).');
         }
+        // the estimated delivery day: 'YYYY-MM-DD', or '' to take it away
+        $eta = null;
+        if (array_key_exists('eta', $body) && $body['eta'] !== null) {
+            $eta = (string) $body['eta'];
+            if ($eta !== '') {
+                $day = \DateTimeImmutable::createFromFormat('!Y-m-d', $eta, new \DateTimeZone('UTC'));
+                if ($day === false || $day->format('Y-m-d') !== $eta || $day->getTimestamp() < time() - 2 * 86400 || $day->getTimestamp() > time() + 366 * 86400) {
+                    return self::fail('Choose a delivery date from today to a year ahead.');
+                }
+            }
+            if ($eta === (string) ($order['eta_date'] ?? '')) {
+                $eta = null; // unchanged
+            }
+        }
         if ($details !== null) {
             $this->pdo->prepare('UPDATE store_orders SET payment_details = ? WHERE id = ?')->execute([$details === '' ? null : $details, $order['id']]);
         }
-        $changed = $status !== $order['status'];
+        if ($eta !== null) {
+            $this->pdo->prepare('UPDATE store_orders SET eta_date = ? WHERE id = ?')->execute([$eta === '' ? null : $eta, $order['id']]);
+            $etaWords = $eta === '' ? 'The estimated delivery date was removed.' : 'Estimated delivery: ' . self::day($eta) . '.';
+            $note = $note === '' ? $etaWords : $note . "\n" . $etaWords;
+        }
+        $changed = $status !== $order['status'] || $label !== $currentLabel;
         if (!$changed && $note === '' && $details === null) {
             return [['success' => true, 'order' => $this->orderView($order, true), 'warnings' => []], 200];
         }
-        $warnings = $this->moveTo($order, $status, $note, true);
+        $wasPaid = in_array($order['status'], self::PAID_STATUSES, true);
+        $warnings = $this->moveTo($order, $status, $note, true, $label);
         $order = $this->orderByNumber((string) $order['number']);
-        if (($body['notify'] ?? true) !== false) {
+        $words = $label ?? (self::STATUS_WORDS[$status] ?? $status);
+        if (($body['notify'] ?? true) !== false && !$wasPaid && in_array($status, self::PAID_STATUSES, true)) {
+            // the owner marked it paid (a payment they checked themselves): the customer gets the receipt
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
-            $text = 'Your order ' . $order['number'] . ' (' . self::money((int) $order['total_cents']) . "):\n\n" . (self::STATUS_WORDS[$status] ?? $status) . ($note !== '' ? "\n\n" . $note : '');
+            $this->sendReceipt((int) $order['id'], (string) $c->fetchColumn(), $note);
+        } elseif (($body['notify'] ?? true) !== false) {
+            $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+            $c->execute([$order['customer_id']]);
+            $text = 'Your order ' . $order['number'] . ' (' . self::money((int) $order['total_cents']) . "):\n\n" . $words . ($note !== '' ? "\n\n" . $note : '');
             if ($status === 'awaiting_payment' && (string) $order['payment_details'] !== '') {
                 $text .= "\n\nHow to pay:\n" . $order['payment_details'];
             }
+            if (($order['eta_date'] ?? null) !== null && $status !== 'delivered' && $status !== 'cancelled' && $eta === null) {
+                $text .= "\n\nEstimated delivery: " . self::day((string) $order['eta_date']);
+            }
             $text .= "\n\nFollow your order on " . $this->siteBase() . '/account/';
-            $this->mail((string) $c->fetchColumn(), 'NexaPOS order ' . $order['number'] . ': ' . (self::STATUS_WORDS[$status] ?? $status), $text);
+            $this->mail((string) $c->fetchColumn(), 'NexaPOS order ' . $order['number'] . ': ' . $words, $text);
         }
         return [['success' => true, 'order' => $this->orderView($order, true), 'warnings' => $warnings], 200];
     }
@@ -1070,6 +2008,7 @@ final class Store
         return [['success' => true, 'products' => array_map(static fn (array $p): array => [
             'id' => (int) $p['id'], 'name' => (string) $p['name'], 'description' => (string) $p['description'],
             'price_cents' => (int) $p['price_cents'], 'stock' => $p['stock'] === null ? null : (int) $p['stock'],
+            'options' => self::storedOptions($p['options']),
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
         ], $rows)], 200];
@@ -1110,11 +2049,20 @@ final class Store
                 return self::fail('A photo could not be read. Add it again.');
             }
         }
+        // the options are changed only when the page sends them
+        $optionsJson = null;
+        if (array_key_exists('options', $body)) {
+            [$options, $problem] = self::cleanOptions($body['options'], $price, $imageIds);
+            if ($problem !== null) {
+                return self::fail($problem);
+            }
+            $optionsJson = $options === [] ? '' : json_encode($options, JSON_UNESCAPED_UNICODE);
+        }
         $this->pdo->beginTransaction();
         try {
             if ($id === null) {
-                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
-                    ->execute([$name, $description, $price, $stock, $status]);
+                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $status]);
                 $id = (int) $this->pdo->lastInsertId();
             } else {
                 if (!is_int($id)) {
@@ -1122,6 +2070,9 @@ final class Store
                 }
                 $update = $this->pdo->prepare('UPDATE store_products SET name = ?, description = ?, price_cents = ?, stock = ?, status = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND deleted_at IS NULL');
                 $update->execute([$name, $description, $price, $stock, $status, $id]);
+                if ($optionsJson !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET options = ? WHERE id = ?')->execute([$optionsJson === '' ? null : $optionsJson, $id]);
+                }
                 $exists = $this->pdo->prepare('SELECT 1 FROM store_products WHERE id = ? AND deleted_at IS NULL');
                 $exists->execute([$id]);
                 if (!$exists->fetchColumn()) {
@@ -1131,7 +2082,7 @@ final class Store
             }
             // the photos: these, in this order; any other photo of the product is removed
             if ($imageIds !== []) {
-                $own = $this->pdo->prepare('SELECT id FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($imageIds), '?')) . ') AND (product_id IS NULL OR product_id = ?)');
+                $own = $this->pdo->prepare('SELECT id FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($imageIds), '?')) . ') AND customer_id IS NULL AND review_id IS NULL AND (product_id IS NULL OR product_id = ?)');
                 $own->execute(array_merge($imageIds, [$id]));
                 if (count($own->fetchAll(PDO::FETCH_COLUMN)) !== count($imageIds)) {
                     $this->pdo->rollBack();
@@ -1170,6 +2121,25 @@ final class Store
     /** A product photo (base64 JPEG, PNG or WebP, the page shrinks it first). Stored unattached until a product is saved with it. */
     public function adminUploadImage(array $body): array
     {
+        return $this->uploadImage($body, null);
+    }
+
+    private const REVIEW_PHOTOS = 4;
+    private const REVIEW_UPLOADS_PER_DAY = 30;
+
+    /** A customer adds a photo for a review (sent with the review afterwards). @return array{0: array, 1: int} */
+    public function uploadReviewImage(array $customer, array $body): array
+    {
+        $count = $this->pdo->prepare('SELECT COUNT(*) FROM store_images WHERE customer_id = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
+        $count->execute([$customer['id']]);
+        if ((int) $count->fetchColumn() >= self::REVIEW_UPLOADS_PER_DAY) {
+            return self::fail('Too many photos today. Try again tomorrow.', 429);
+        }
+        return $this->uploadImage($body, (int) $customer['id']);
+    }
+
+    private function uploadImage(array $body, ?int $customerId): array
+    {
         $data = (string) ($body['data'] ?? '');
         if (str_starts_with($data, 'data:')) {
             $data = substr($data, (int) strpos($data, ',') + 1);
@@ -1207,24 +2177,28 @@ final class Store
                 }
             }
         }
-        $this->pdo->prepare('INSERT INTO store_images (product_id, position, mime, width, height, bytes, created_at) VALUES (NULL, 0, ?, ?, ?, ?, UTC_TIMESTAMP())')
-            ->execute([$mime, $width, $height, $bytes]);
+        $this->pdo->prepare('INSERT INTO store_images (product_id, customer_id, position, mime, width, height, bytes, created_at) VALUES (NULL, ?, 0, ?, ?, ?, ?, UTC_TIMESTAMP())')
+            ->execute([$customerId, $mime, $width, $height, $bytes]);
         $id = (int) $this->pdo->lastInsertId();
-        // photos added but never saved with a product are cleared after a day
-        $this->pdo->exec('DELETE FROM store_images WHERE product_id IS NULL AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
+        // photos added but never saved with a product or a review are cleared after a day
+        $this->pdo->exec('DELETE FROM store_images WHERE product_id IS NULL AND review_id IS NULL AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
         return [['success' => true, 'id' => $id, 'width' => $width, 'height' => $height], 200];
     }
 
     /** @return array{0: array, 1: int} */
     public function adminReviews(): array
     {
+        $this->autoReviews(true);
         $rows = $this->pdo->query(
-            'SELECT r.id, r.rating, r.body, r.status, r.created_at, r.updated_at, p.name AS product, p.id AS product_id, c.email, c.name
+            'SELECT r.id, r.rating, r.auto, r.body, r.status, r.created_at, r.updated_at, p.name AS product, p.id AS product_id, c.email, c.name, c.username
              FROM store_reviews r JOIN store_products p ON p.id = r.product_id JOIN store_customers c ON c.id = r.customer_id ORDER BY r.id DESC LIMIT 500'
         )->fetchAll(PDO::FETCH_ASSOC);
+        $photos = $this->reviewImages(array_map(static fn (array $r): int => (int) $r['id'], $rows));
         return [['success' => true, 'reviews' => array_map(static fn (array $r): array => [
+            'images' => $photos[(int) $r['id']] ?? [], 'auto' => (int) $r['auto'] === 1,
             'id' => (int) $r['id'], 'rating' => (int) $r['rating'], 'body' => (string) $r['body'], 'status' => (string) $r['status'],
             'product' => (string) $r['product'], 'product_id' => (int) $r['product_id'], 'email' => (string) $r['email'], 'name' => (string) $r['name'],
+            'username' => (string) ($r['username'] ?? ''), 'shown_as' => self::maskedUsername($r['username'] ?? null),
             'created_at' => (string) $r['created_at'],
         ], $rows)], 200];
     }
@@ -1238,6 +2212,7 @@ final class Store
             return self::fail('Which review, and show, hide or delete?');
         }
         if ($do === 'delete') {
+            $this->pdo->prepare('DELETE FROM store_images WHERE review_id = ?')->execute([$id]);
             $this->pdo->prepare('DELETE FROM store_reviews WHERE id = ?')->execute([$id]);
         } else {
             $this->pdo->prepare('UPDATE store_reviews SET status = ? WHERE id = ?')->execute([$do === 'show' ? 'visible' : 'hidden', $id]);

@@ -96,6 +96,18 @@
   .history li { padding: 5px 0 5px 12px; border-left: 2px solid var(--row-border); }
   .history .note { display: block; color: var(--muted); white-space: pre-wrap; }
   .pre { white-space: pre-wrap; }
+  .opt-rows .opt-row { display: grid; grid-template-columns: 1fr 160px auto; gap: 8px; align-items: center; margin-bottom: 6px; }
+  .opt-rows .opt-row input { margin: 0; }
+  .opt-rows .cond-row { grid-template-columns: 140px 160px; }
+  .opt-rows .past-row { grid-template-columns: 1.4fr 1fr 70px 110px auto; }
+  @media (max-width: 600px) { .opt-rows .past-row { grid-template-columns: 1fr 1fr; } }
+  .opt-rows .colour-row { grid-template-columns: 1fr 140px 120px auto; }
+  .review-photos { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .review-photos img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; display: block; }
+  .photo-no { display: block; font-size: 12px; color: var(--muted); text-align: center; margin: 2px 0; }
+  @media (max-width: 600px) { .opt-rows .opt-row, .opt-rows .colour-row { grid-template-columns: 1fr 1fr; } }
+  .small-btn { padding: 6px 12px; font-size: 14px; }
+  .ok-box { background: var(--success-soft); color: var(--success-text); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin-top: 10px; }
   .warn-box { background: var(--warn-soft); color: var(--warn-text); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin-top: 10px; }
   .photos { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
   .photo { position: relative; width: 96px; }
@@ -142,6 +154,7 @@
         <button type="button" data-tab="products">Products</button>
         <button type="button" data-tab="reviews">Reviews</button>
         <button type="button" data-tab="customers">Customers</button>
+        <button type="button" data-tab="mpesa">Payments</button>
       </div>
       <div class="row">
         <button id="refreshBtn" type="button" class="ghost">Refresh</button>
@@ -154,6 +167,7 @@
         <div class="grow"><label for="orderFilter">Show</label><select id="orderFilter"></select></div>
         <div class="grow"><label for="orderSearch">Search (order number, email, name or phone)</label><input id="orderSearch" type="search" placeholder="Start typing..."></div>
       </div>
+      <div class="row" style="margin-top:8px"><button id="recordPastBtn" type="button" class="ghost">+ Record a sale made before the online shop</button></div>
       <div class="msg err" id="ordersMsg"></div>
       <div id="ordersList"></div>
     </section>
@@ -179,6 +193,21 @@
       <div class="msg err" id="customersMsg"></div>
       <div id="customersList"></div>
     </section>
+
+    <section class="card" id="mpesaPanel" hidden>
+      <h2>M-Pesa payments from your till phone</h2>
+      <p class="muted small">When a customer pays your till or paybill, the M-Pesa message reaches your till phone, which passes it on to your NexaPOS shop. Choose that shop here and website orders are marked paid by themselves - only when it is certain: a paybill payment whose account number is the order number, or the exact total of one waiting order paid from that order's phone. Otherwise the customer pastes the M-Pesa message they got on My account (only its code is used, checked against what your till phone received), or you type the code on the order. Each payment is used once: a till cannot use it on a sale afterwards.</p>
+      <label for="mpesaShop">Shop whose till phone receives website payments</label>
+      <select id="mpesaShop"></select>
+      <h2 style="margin-top:20px">Paystack</h2>
+      <label class="check"><input type="checkbox" id="paystackOffered"> Offer "Pay now with Paystack" at checkout and on orders</label>
+      <p class="muted small" id="paystackNote">Off: customers send an order request, you confirm it and give the payment details.</p>
+      <div class="row" style="margin-top:12px">
+        <button id="mpesaSaveBtn" type="button">Save</button>
+        <button id="mpesaCheckBtn" type="button" class="ghost">Check M-Pesa now</button>
+      </div>
+      <div class="msg" id="mpesaMsg"></div>
+    </section>
   </div>
 </div>
 
@@ -187,18 +216,51 @@
   <div class="dlg-body">
     <div id="orderBody"></div>
     <h2 style="margin-top:18px">Update this order</h2>
+    <label for="orderTemplate">Ready-made update (fills in the status and the message; change them if you like)</label>
+    <select id="orderTemplate"></select>
     <div class="two">
-      <div><label for="orderStatus">Status</label><select id="orderStatus"></select></div>
-      <div><label class="check" style="margin-top:36px"><input type="checkbox" id="orderNotify" checked> Email the customer about this update</label></div>
+      <div><label for="orderStatus">Stage (moves the tracker, stock and receipts)</label><select id="orderStatus"></select></div>
+      <div><label for="orderStatusLabel">Status the customer sees (write your own, or leave empty)</label><input id="orderStatusLabel" maxlength="60" autocomplete="off"></div>
     </div>
+    <label class="check"><input type="checkbox" id="orderNotify" checked> Email the customer about this update</label>
     <div id="paymentDetailsBox">
       <label for="orderPaymentDetails">Payment details for the customer (shown on their account and emailed)</label>
       <textarea id="orderPaymentDetails" maxlength="2000" placeholder="For example: Paybill 123456, account NX..., KSh 4,500. Delivery to Kisii included."></textarea>
     </div>
-    <label for="orderNote">Note to the customer (optional, shown in the order's updates)</label>
+    <div id="orderMpesaBox" hidden>
+      <label for="orderMpesaCode">Paid by M-Pesa but not matched? Type the M-Pesa code</label>
+      <div class="row"><input id="orderMpesaCode" class="grow" maxlength="40" placeholder="QFT4ABC123" autocomplete="off"><button id="orderMpesaBtn" type="button" class="ghost">Use this payment</button></div>
+      <p class="muted small" style="margin-top:4px">Checked against what your till phone passed on; the order is then marked paid and the customer gets a receipt.</p>
+    </div>
+    <label for="orderEta">Estimated delivery date (shown on the customer's order; leave empty if not known)</label>
+    <input id="orderEta" type="date">
+    <label for="orderNote">Message to the customer (shown in the order's updates; write your own or pick a ready-made one above)</label>
     <textarea id="orderNote" maxlength="1000" placeholder="For example: Rider Peter, 07XX XXX XXX, arrives this afternoon."></textarea>
     <div class="row" style="margin-top:12px"><button id="orderSaveBtn" type="button">Save update</button></div>
     <div class="msg" id="orderMsg"></div>
+  </div>
+</dialog>
+
+<dialog id="pastDialog" aria-labelledby="pastTitle">
+  <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made before the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
+  <div class="dlg-body">
+    <p class="muted small" style="margin-top:0">For buyers you sold to by hand. It is saved as a delivered order (the stock is not changed), and the buyer can sign in on nexapos.cc with this email to review what they bought and add photos. Their review shows "Verified purchase" with the delivery date.</p>
+    <div class="two">
+      <div><label for="pastEmail">Buyer's email</label><input id="pastEmail" type="email" maxlength="190" autocomplete="off"></div>
+      <div><label for="pastDate">Delivered on</label><input id="pastDate" type="date"></div>
+    </div>
+    <div class="two">
+      <div><label for="pastName">Name (optional)</label><input id="pastName" maxlength="120" autocomplete="off"></div>
+      <div><label for="pastPhone">Phone (optional)</label><input id="pastPhone" type="tel" maxlength="20" autocomplete="off"></div>
+    </div>
+    <label>What they bought</label>
+    <div id="pastItems" class="opt-rows"></div>
+    <button id="addPastItemBtn" type="button" class="ghost small-btn">+ Another item</button>
+    <label for="pastNote">Note (optional, shown on their order)</label>
+    <input id="pastNote" maxlength="300" placeholder="For example: Paid cash at the shop.">
+    <label class="check"><input type="checkbox" id="pastInvite" checked> Email the buyer an invitation to review</label>
+    <div class="row" style="margin-top:12px"><button id="pastSaveBtn" type="button">Save the sale</button></div>
+    <div class="msg" id="pastMsg"></div>
   </div>
 </dialog>
 
@@ -213,9 +275,19 @@
       <div><label for="productPrice">Price (KSh)</label><input id="productPrice" inputmode="decimal" placeholder="4500"></div>
       <div><label for="productStock">In stock (leave empty if you do not count it)</label><input id="productStock" inputmode="numeric" placeholder="10"></div>
     </div>
+    <h2 style="margin-top:18px">Choices (for phones and similar)</h2>
+    <p class="muted small" style="margin-top:0">Leave empty for products without choices. The customer must pick one of each group you fill in. "Price difference" is added to the price above (write a minus for less, e.g. -2000); leave it empty for the same price.</p>
+    <label>Storage</label>
+    <div id="optStorage" class="opt-rows"></div>
+    <button id="addStorageBtn" type="button" class="ghost small-btn">+ Add a storage size</button>
+    <label>Colour (choose a photo to show it when the customer picks that colour)</label>
+    <div id="optColour" class="opt-rows"></div>
+    <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
+    <label>Condition (tick the ones you sell)</label>
+    <div id="optCondition" class="opt-rows"></div>
     <label for="productStatus">In the shop</label>
     <select id="productStatus"><option value="active">Shown</option><option value="hidden">Hidden (not in the shop)</option></select>
-    <label>Photos (up to 8; the first one is the main photo)</label>
+    <label>Photos (up to 8; the first one is the main photo) - add them, paste them (Ctrl+V) or drag them here</label>
     <div class="photos" id="productPhotos"></div>
     <div class="row" style="margin-top:8px">
       <button id="productPhotoBtn" type="button" class="ghost">+ Add photos</button>

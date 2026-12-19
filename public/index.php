@@ -1469,7 +1469,8 @@ if (str_starts_with($action, 'store_')) {
     $customerActions = [
         'store_me' => 'GET', 'store_update_me' => 'POST', 'store_place_order' => 'POST', 'store_my_orders' => 'GET',
         'store_pay_order' => 'POST', 'store_check_order' => 'POST', 'store_cancel_order' => 'POST',
-        'store_save_review' => 'POST', 'store_delete_review' => 'POST',
+        'store_save_review' => 'POST', 'store_delete_review' => 'POST', 'store_pay_mpesa' => 'POST',
+        'store_upload_review_image' => 'POST',
     ];
     if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
         $customer = $store->customerFor(headerValue('Authorization'));
@@ -1486,6 +1487,8 @@ if (str_starts_with($action, 'store_')) {
             'store_cancel_order' => $store->cancelOrder($customer, $body),
             'store_save_review' => $store->saveReview($customer, $body),
             'store_delete_review' => $store->deleteMyReview($customer, $body),
+            'store_pay_mpesa' => $store->payWithMpesa($customer, $body),
+            'store_upload_review_image' => $store->uploadReviewImage($customer, $body),
         };
         jsonResponse($payload, $status);
     }
@@ -1494,7 +1497,8 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_overview' => 'GET', 'store_admin_orders' => 'GET', 'store_admin_update_order' => 'POST',
         'store_admin_products' => 'GET', 'store_admin_save_product' => 'POST', 'store_admin_delete_product' => 'POST',
         'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
-        'store_admin_customers' => 'GET',
+        'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
+        'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1509,6 +1513,11 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_reviews' => $store->adminReviews(),
             'store_admin_review' => $store->adminReview($body),
             'store_admin_customers' => $store->adminCustomers(),
+            'store_admin_mpesa_settings' => $store->adminMpesaSettings(),
+            'store_admin_save_mpesa_settings' => $store->adminSaveMpesaSettings($body),
+            'store_admin_check_mpesa' => $store->adminCheckMpesa(),
+            'store_admin_use_mpesa' => $store->adminUseMpesa($body),
+            'store_admin_record_past_sale' => $store->adminRecordPastSale($body),
         };
         jsonResponse($payload, $status);
     }

@@ -79,10 +79,14 @@ test('every control that had an inline handler is still wired to the same action
     store: [
       'loadBtn click signIn()', "adminSecret keydown if (event.key === 'Enter') signIn()", 'signOutBtn click signOut()', 'refreshBtn click refresh()',
       'orderFilter change loadOrders()', 'orderSearch input clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300)',
-      "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change showPaymentBox()', 'orderSaveBtn click saveOrder()',
+      "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change stageChanged()', 'orderSaveBtn click saveOrder()',
       'addProductBtn click openProduct(null)', "productDialogClose click document.getElementById('productDialog').close()",
       "productPhotoBtn click document.getElementById('productPhotoFile').click()", 'productPhotoFile change addPhotos()',
       'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDeleteBtn click deleteProduct()',
+      'orderMpesaBtn click useMpesaCode()', 'mpesaSaveBtn click saveMpesa()', 'mpesaCheckBtn click checkMpesa()',
+      'orderTemplate change applyTemplate()', 'productDialog paste pastePhotos(event)', 'productDialog dragover event.preventDefault()',
+      'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()',
+      "pastDialogClose click document.getElementById('pastDialog').close()", 'addPastItemBtn click addPastItem()', 'pastSaveBtn click savePastSale()', "addStorageBtn click addOptionRow('storage')", "addColourBtn click addOptionRow('colour')",
     ],
   };
   for (const page of pages) {
