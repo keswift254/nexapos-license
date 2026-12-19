@@ -396,7 +396,9 @@ async function loadProducts() {
     body.appendChild(el('tr', {}, [
       el('td', {}, [p.images.length ? el('img', { class: 'thumb', src: imageUrl(p.images[0]), alt: '' }) : el('span', { class: 'thumb' })]),
       el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + (p.shipping_time ? ' · ships: ' + p.shipping_time : '') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
-      el('td', { text: money(p.price_cents) }),
+      el('td', {}, p.on_sale
+        ? [el('div', { text: money(p.sale_price_cents) }), el('div', { class: 'muted small', text: 'Discount (was ' + money(p.price_cents) + ')' + (p.sale_ends ? ' until ' + p.sale_ends : '') })]
+        : [el('div', { text: money(p.price_cents) }), p.sale_price_cents !== null ? el('div', { class: 'muted small', text: 'Discount ended' }) : null]),
       el('td', { text: p.stock === null ? 'Not counted' : String(p.stock) }),
       el('td', {}, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')]),
       el('td', {}, [el('div', { class: 'row' }, [
@@ -410,7 +412,8 @@ async function loadProducts() {
 }
 
 function chatText(p) {
-  return p.name + ' - ' + money(p.price_cents) + (p.description ? '\n\n' + p.description : '') + '\n\nSee it and order: ' + SHOP_URL + '#/p/' + p.id;
+  const price = p.on_sale ? money(p.sale_price_cents) + ' (was ' + money(p.price_cents) + (p.sale_ends ? ', offer ends ' + p.sale_ends : '') + ')' : money(p.price_cents);
+  return p.name + ' - ' + price + (p.description ? '\n\n' + p.description : '') + '\n\nSee it and order: ' + SHOP_URL + '#/p/' + p.id;
 }
 
 async function copyProduct(id, button) {
@@ -437,6 +440,9 @@ function openProduct(id) {
   clear(list);
   [...new Set(products.map((x) => x.category).filter(Boolean))].sort((a, b) => a.localeCompare(b)).forEach((c) => list.appendChild(el('option', { value: c })));
   document.getElementById('productPrice').value = p ? String(p.price_cents / 100) : '';
+  // an ended discount is not shown again (saving removes it)
+  document.getElementById('productSalePrice').value = p && p.on_sale ? String(p.sale_price_cents / 100) : '';
+  document.getElementById('productSaleEnds').value = p && p.on_sale && p.sale_ends ? p.sale_ends : '';
   document.getElementById('productStock').value = p && p.stock !== null ? String(p.stock) : '';
   document.getElementById('productStatus').value = p ? p.status : 'active';
   document.getElementById('productConfirmFirst').checked = !!(p && p.confirm_first);
@@ -547,6 +553,10 @@ function photoAction(event) {
 async function saveProduct() {
   const priceText = document.getElementById('productPrice').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
   if (!/^\d+(\.\d{1,2})?$/.test(priceText)) { say('productMsg', 'err', 'Write the price in shillings, for example 4500 or 4500.50.'); return; }
+  const saleText = document.getElementById('productSalePrice').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+  if (saleText !== '' && !/^\d+(\.\d{1,2})?$/.test(saleText)) { say('productMsg', 'err', 'Write the discounted price in shillings, for example 3999, or leave it empty.'); return; }
+  if (saleText !== '' && Math.round(Number(saleText) * 100) >= Math.round(Number(priceText) * 100)) { say('productMsg', 'err', 'The discounted price must be below the usual price.'); return; }
+  const saleEnds = document.getElementById('productSaleEnds').value;
   const stockText = document.getElementById('productStock').value.trim();
   if (stockText !== '' && !/^\d+$/.test(stockText)) { say('productMsg', 'err', 'Stock is a whole number, or leave it empty.'); return; }
   const body = {
@@ -556,6 +566,8 @@ async function saveProduct() {
     shipping_time: document.getElementById('productShippingTime').value.trim(),
     price_cents: Math.round(Number(priceText) * 100),
     stock: stockText === '' ? null : Number(stockText),
+    sale_price_cents: saleText === '' ? null : Math.round(Number(saleText) * 100),
+    sale_ends: saleText === '' ? '' : saleEnds,
     status: document.getElementById('productStatus').value,
     confirm_first: document.getElementById('productConfirmFirst').checked,
     images: editing.images,

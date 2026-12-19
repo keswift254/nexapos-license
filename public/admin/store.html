@@ -314,6 +314,10 @@
       <div><label for="productPrice">Price (KSh)</label><input id="productPrice" inputmode="decimal" placeholder="4500"></div>
       <div><label for="productStock">In stock (leave empty if you do not count it)</label><input id="productStock" inputmode="numeric" placeholder="10"></div>
     </div>
+    <div class="two">
+      <div><label for="productSalePrice">Discounted price (KSh; empty = no discount)</label><input id="productSalePrice" inputmode="decimal" placeholder="3999"></div>
+      <div><label for="productSaleEnds">Last day of the discount (empty = until you remove it)</label><input id="productSaleEnds" type="date"></div>
+    </div>
     <label for="productShippingTime">Shipping time (shown on the product page; leave empty for none)</label>
     <input id="productShippingTime" maxlength="80" placeholder="For example: 1-2 days in Nairobi, 3-5 days elsewhere">
     <h2 style="margin-top:18px">Choices (for phones and similar)</h2>
@@ -344,6 +348,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261220.6"></script>
+<script src="store.js?v=20261220.7"></script>
 </body>
 </html>

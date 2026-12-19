@@ -74,7 +74,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v9_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v10_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -343,6 +343,11 @@ final class Store
         if ($column->fetchColumn() === false) {
             $pdo->exec("ALTER TABLE store_products ADD COLUMN shipping_time VARCHAR(80) NOT NULL DEFAULT '' AFTER category");
         }
+        // (2026-12-20) a special price for a while (a discount): the price while it lasts, and when it ends (UTC; NULL = until removed)
+        $column->execute(['store_products', 'sale_price_cents']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_products ADD COLUMN sale_price_cents INT NULL AFTER price_cents, ADD COLUMN sale_ends_at DATETIME NULL AFTER sale_price_cents');
+        }
         // (2026-12-20) a sale the owner records by hand may have no account yet (attached later, when the buyer signs up)
         $nullable = $pdo->prepare('SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?');
         $nullable->execute(['store_orders', 'customer_id']);
@@ -429,7 +434,7 @@ final class Store
     {
         $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
                     (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
@@ -449,7 +454,7 @@ final class Store
     {
         $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
                     (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
@@ -498,7 +503,11 @@ final class Store
             'id' => (int) $row['id'],
             'name' => (string) $row['name'],
             'description' => (string) $row['description'],
-            'price_cents' => (int) $row['price_cents'],
+            // (2026-12-20) while a discount lasts the price IS the discounted one (orders are charged it); was_price_cents is the
+            // usual price, shown crossed out, and sale_ends the last day (Kenya time) or null (until the owner removes it)
+            'price_cents' => self::priceNow($row),
+            'was_price_cents' => self::priceNow($row) < (int) $row['price_cents'] ? (int) $row['price_cents'] : null,
+            'sale_ends' => self::priceNow($row) < (int) $row['price_cents'] ? self::saleLastDay($row['sale_ends_at'] ?? null) : null,
             'options' => self::storedOptions($row['options'] ?? null),
             'category' => (string) ($row['category'] ?? ''),
             'added_at' => (string) ($row['created_at'] ?? ''),
@@ -515,6 +524,30 @@ final class Store
             'rating' => $row['rating'] === null ? null : round((float) $row['rating'], 1),
             'reviews' => (int) $row['reviews'],
         ];
+    }
+
+    // ---- discounts (2026-12-20) -----------------------------------------------------------------------------------------
+    /** The price a product sells at now: its discount while that lasts, else its usual price. */
+    private static function priceNow(array $row): int
+    {
+        $sale = $row['sale_price_cents'] ?? null;
+        if ($sale === null || (int) $sale < 1 || (int) $sale >= (int) $row['price_cents']) {
+            return (int) $row['price_cents'];
+        }
+        $ends = $row['sale_ends_at'] ?? null;
+        if ($ends !== null && $ends !== '' && strtotime($ends . ' UTC') <= time()) {
+            return (int) $row['price_cents'];
+        }
+        return (int) $sale;
+    }
+
+    /** A discount's end (stored UTC, 23:59:59 Kenya time of its last day) as that last day, "2026-12-24". */
+    private static function saleLastDay(?string $endsUtc): ?string
+    {
+        if ($endsUtc === null || $endsUtc === '') {
+            return null;
+        }
+        return gmdate('Y-m-d', strtotime($endsUtc . ' UTC') + 3 * 3600);
     }
 
     // ---- product options (2026-12-19): storage, colour, condition ------------------------------------------------------
@@ -1192,7 +1225,7 @@ final class Store
             return self::fail('Too many orders in a short time. Try again later, or chat with us.', 429);
         }
 
-        $find = $this->pdo->prepare('SELECT id, name, price_cents, stock, options, confirm_first FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
+        $find = $this->pdo->prepare('SELECT id, name, price_cents, sale_price_cents, sale_ends_at, stock, options, confirm_first FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
         $find->execute(array_keys($wanted));
         $products = [];
         foreach ($find->fetchAll(PDO::FETCH_ASSOC) as $p) {
@@ -1221,11 +1254,11 @@ final class Store
             }
             $lineKey = $item['product_id'] . "\x1E" . $key;
             if (!isset($lines[$lineKey])) {
-                $lines[$lineKey] = ['product_id' => (int) $item['product_id'], 'name' => (string) $p['name'] . ($words !== '' ? ' (' . $words . ')' : ''), 'unit' => (int) $p['price_cents'] + $extra, 'qty' => 0, 'total' => 0];
+                $lines[$lineKey] = ['product_id' => (int) $item['product_id'], 'name' => (string) $p['name'] . ($words !== '' ? ' (' . $words . ')' : ''), 'unit' => self::priceNow($p) + $extra, 'qty' => 0, 'total' => 0];
             }
             $lines[$lineKey]['qty'] += $item['quantity'];
-            $lines[$lineKey]['total'] += ((int) $p['price_cents'] + $extra) * $item['quantity'];
-            $total += ((int) $p['price_cents'] + $extra) * $item['quantity'];
+            $lines[$lineKey]['total'] += (self::priceNow($p) + $extra) * $item['quantity'];
+            $total += (self::priceNow($p) + $extra) * $item['quantity'];
         }
         $lines = array_values($lines);
         if ($total <= 0 || $total > 2_000_000_000) {
@@ -3048,6 +3081,8 @@ final class Store
         return [['success' => true, 'products' => array_map(static fn (array $p): array => [
             'id' => (int) $p['id'], 'name' => (string) $p['name'], 'description' => (string) $p['description'],
             'price_cents' => (int) $p['price_cents'], 'stock' => $p['stock'] === null ? null : (int) $p['stock'],
+            'sale_price_cents' => $p['sale_price_cents'] === null ? null : (int) $p['sale_price_cents'], 'sale_ends' => self::saleLastDay($p['sale_ends_at']),
+            'on_sale' => self::priceNow($p) < (int) $p['price_cents'],
             'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'], 'shipping_time' => (string) $p['shipping_time'], 'confirm_first' => (int) $p['confirm_first'] === 1,
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
@@ -3105,6 +3140,24 @@ final class Store
         if (!is_int($price) || $price < 1 || $price > self::MAX_PRICE_CENTS) {
             return self::fail('Enter a price above 0 and at most KSh 1,000,000.');
         }
+        // (2026-12-20) a discount: a lower price, until the end of a day (Kenya time) or until removed; changed only when sent
+        $saleSent = array_key_exists('sale_price_cents', $body);
+        $sale = $saleSent ? $body['sale_price_cents'] : null;
+        $saleEndsUtc = null;
+        if ($saleSent && $sale !== null) {
+            if (!is_int($sale) || $sale < 1 || $sale >= $price) {
+                return self::fail('The discounted price must be above 0 and below the usual price.');
+            }
+            $day = $body['sale_ends'] ?? '';
+            if ($day !== '' && $day !== null) {
+                $d = is_string($day) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $day) ? \DateTimeImmutable::createFromFormat('!Y-m-d', $day, new \DateTimeZone('Africa/Nairobi')) : false;
+                $today = new \DateTimeImmutable('today', new \DateTimeZone('Africa/Nairobi'));
+                if ($d === false || $d->format('Y-m-d') !== $day || $d < $today || $d > $today->modify('+1 year')) {
+                    return self::fail('The discount\'s last day must be from today to a year ahead (or empty: until you remove it).');
+                }
+                $saleEndsUtc = $d->setTime(23, 59, 59)->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+            }
+        }
         if ($stock !== null && (!is_int($stock) || $stock < 0 || $stock > 1_000_000)) {
             return self::fail('Stock is a whole number from 0, or empty when you do not count it.');
         }
@@ -3119,10 +3172,22 @@ final class Store
                 return self::fail('A photo could not be read. Add it again.');
             }
         }
+        // a discount with the choices already saved (not sent now) must still leave the cheapest choice above 0
+        if ($saleSent && $sale !== null && !array_key_exists('options', $body) && is_int($id)) {
+            $stored = $this->pdo->prepare('SELECT options FROM store_products WHERE id = ? AND deleted_at IS NULL');
+            $stored->execute([$id]);
+            $cheapest = $sale;
+            foreach (self::storedOptions(($o = $stored->fetchColumn()) === false ? null : $o) as $choices) {
+                $cheapest += min(array_column($choices, 'extra_cents'));
+            }
+            if ($cheapest < 1) {
+                return self::fail('With this discount the cheapest choice would cost nothing or less. Raise the discounted price.');
+            }
+        }
         // the options are changed only when the page sends them
         $optionsJson = null;
         if (array_key_exists('options', $body)) {
-            [$options, $problem] = self::cleanOptions($body['options'], $price, $imageIds);
+            [$options, $problem] = self::cleanOptions($body['options'], $saleSent && $sale !== null ? $sale : $price, $imageIds);
             if ($problem !== null) {
                 return self::fail($problem);
             }
@@ -3134,6 +3199,9 @@ final class Store
                 $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, shipping_time, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
                     ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $shippingTime ?? '', $confirmFirst ? 1 : 0, $status]);
                 $id = (int) $this->pdo->lastInsertId();
+                if ($saleSent && $sale !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET sale_price_cents = ?, sale_ends_at = ? WHERE id = ?')->execute([$sale, $saleEndsUtc, $id]);
+                }
             } else {
                 if (!is_int($id)) {
                     throw new \InvalidArgumentException('bad id');
@@ -3151,6 +3219,9 @@ final class Store
                 }
                 if ($shippingTime !== null) {
                     $this->pdo->prepare('UPDATE store_products SET shipping_time = ? WHERE id = ?')->execute([$shippingTime, $id]);
+                }
+                if ($saleSent) {
+                    $this->pdo->prepare('UPDATE store_products SET sale_price_cents = ?, sale_ends_at = ? WHERE id = ?')->execute([$sale, $sale === null ? null : $saleEndsUtc, $id]);
                 }
                 $exists = $this->pdo->prepare('SELECT 1 FROM store_products WHERE id = ? AND deleted_at IS NULL');
                 $exists->execute([$id]);

@@ -422,6 +422,34 @@ check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cent
 apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"cancelled\"}" >/dev/null
 check "a cancelled order no longer counts as bought" "$(jget "$(get store_product "id=$UP")" product.sold)" "0"
 
+echo "=== (2026-12-20) discounts ==="
+TOMORROW_D=$("$PHP" -r 'echo (new DateTime("tomorrow", new DateTimeZone("Africa/Nairobi")))->format("Y-m-d");')
+r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":2000000}'); check "a discount not below the usual price: refused" "$r" "below the usual price"
+r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":0}'); check "a discount of 0: refused" "$r" "must be above 0"
+r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":1500000,"sale_ends":"2020-01-01"}'); check "a last day in the past: refused" "$r" "from today to a year ahead"
+r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":1500000,"sale_ends":"2026-02-30"}'); check "a day that does not exist: refused" "$r" "from today to a year ahead"
+r=$(apost store_admin_save_product "{\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"sale_price_cents\":1500000,\"sale_ends\":\"$TOMORROW_D\",\"options\":{\"condition\":[{\"label\":\"Good\",\"extra_cents\":0},{\"label\":\"Excellent\",\"extra_cents\":300000}]}}"); SP_ID=$(jget "$r" id)
+check "a product with a discount until tomorrow is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$SP_ID"); check "the shop sells it at the discount" "$(jget "$r" product.price_cents)" "1500000"
+check "...shows the usual price" "$(jget "$r" product.was_price_cents)" "2000000"; check "...and the last day" "$(jget "$r" product.sale_ends)" "$TOMORROW_D"
+r=$(aget store_admin_products); check "the admin page sees it on sale" "$(echo "$r" | "$PHP" -r '$d=json_decode(stream_get_contents(STDIN),true); foreach($d["products"] as $p){ if($p["id"]==$argv[1]) echo json_encode([$p["on_sale"],$p["sale_price_cents"],$p["sale_ends"],$p["price_cents"]]); }' "$SP_ID")" "[true,1500000,\"$TOMORROW_D\",2000000]"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$SP_ID,\"quantity\":2,\"options\":{\"condition\":\"Excellent\"}}],$DEL}"); SNO=$(jget "$r" order.number)
+check "an order is charged the discount (+ the choice)" "$(jget "$r" order.items.0.unit_price_cents)" "1800000"; check "...the total too" "$(jget "$r" order.total_cents)" "3600000"
+apost store_admin_update_order "{\"number\":\"$SNO\",\"status\":\"cancelled\"}" >/dev/null
+apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5}" >/dev/null
+check "saving without the discount fields keeps the discount" "$(jget "$(get store_product "id=$SP_ID")" product.price_cents)" "1500000"
+r=$(apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"sale_price_cents\":1}"); check "a discount of KSh 0.01 is allowed (no choice costs less)" "$(jget "$r" success)" "true"
+apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"options\":{\"condition\":[{\"label\":\"Used\",\"extra_cents\":-500000},{\"label\":\"Good\",\"extra_cents\":0}]},\"sale_price_cents\":1500000}" >/dev/null
+r=$(apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"sale_price_cents\":400000}"); check "a discount that makes a saved choice cost nothing: refused" "$r" "cheapest choice would cost nothing"
+r=$(apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"sale_price_cents\":400000,\"options\":{\"condition\":[{\"label\":\"Used\",\"extra_cents\":-500000}]}}"); check "...also with the choices sent" "$r" "cheapest choice would cost nothing"
+check "no discount end: until removed" "$(jget "$(get store_product "id=$SP_ID")" product.sale_ends)" "null"
+sql "UPDATE $DB.store_products SET sale_ends_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE) WHERE id = $SP_ID"
+r=$(get store_product "id=$SP_ID"); check "after the last day the usual price is back" "$(jget "$r" product.price_cents)" "2000000"; check "...nothing crossed out" "$(jget "$r" product.was_price_cents)" "null"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$SP_ID,\"quantity\":1,\"options\":{\"condition\":\"Good\"}}],$DEL}"); check "...and orders pay it" "$(jget "$r" order.items.0.unit_price_cents)" "2000000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+r=$(apost store_admin_save_product "{\"id\":$SP_ID,\"name\":\"Sale Phone\",\"price_cents\":2000000,\"stock\":5,\"sale_price_cents\":null}"); check "the discount can be removed" "$(jget "$(get store_product "id=$SP_ID")" product.was_price_cents)" "null"
+check "...gone from the database" "$(sql "SELECT IFNULL(sale_price_cents,'none') FROM $DB.store_products WHERE id=$SP_ID")" "none"
+
 echo "=== the estimated delivery date ==="
 TOMORROW=$("$PHP" -r 'echo gmdate("Y-m-d", time() + 86400);'); TOMORROW_W=$("$PHP" -r 'echo gmdate("D j M Y", time() + 86400);')
 r=$(apost store_admin_update_order "{\"number\":\"$NO\",\"status\":\"requested\",\"eta\":\"2020-01-01\"}"); check "a date in the past: refused" "$r" "from today to a year ahead"
