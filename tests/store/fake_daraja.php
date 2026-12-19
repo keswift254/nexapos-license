@@ -6,7 +6,7 @@
 // GET /_test/last (the last prompt asked for, with its checkout id); GET /_test/counts (prompts and questions so far).
 $stateFile = sys_get_temp_dir() . '/fake_daraja_state_' . ($_SERVER['SERVER_PORT'] ?? '0') . '.json';
 $state = is_file($stateFile) ? (json_decode((string) file_get_contents($stateFile), true) ?: []) : [];
-$state += ['n' => 0, 'tokens' => [], 'prompts' => [], 'last' => null, 'queries' => 0];
+$state += ['n' => 0, 'tokens' => [], 'prompts' => [], 'last' => null, 'queries' => 0, 'qr' => 0];
 $save = static function () use (&$state, $stateFile): void { file_put_contents($stateFile, json_encode($state)); };
 $out = static function (array $body, int $status = 200): never { http_response_code($status); header('Content-Type: application/json'); echo json_encode($body); exit; };
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
@@ -24,7 +24,7 @@ if ($path === '/_test/last') {
     $out(['last' => $state['last']]);
 }
 if ($path === '/_test/counts') {
-    $out(['prompts' => count($state['prompts']), 'queries' => $state['queries']]);
+    $out(['prompts' => count($state['prompts']), 'queries' => $state['queries'], 'qr' => $state['qr']]);
 }
 
 if ($path === '/oauth/v1/generate') {
@@ -42,6 +42,18 @@ if (!str_starts_with($auth, 'Bearer ') || !in_array(substr($auth, 7), $state['to
     $out(['errorCode' => '404.001.03', 'errorMessage' => 'Invalid Access Token'], 401);
 }
 $body = json_decode((string) file_get_contents('php://input'), true) ?: [];
+// the Dynamic QR (no shortcode or password: the till is the CPI). Answers a real 1x1 PNG.
+if ($path === '/mpesa/qrcode/v1/generate') {
+    if (($body['TrxCode'] ?? '') !== 'BG' || ($body['CPI'] ?? '') !== '5551234' || !is_int($body['Amount'] ?? null) || $body['Amount'] < 1
+        || trim((string) ($body['MerchantName'] ?? '')) === '' || strlen((string) ($body['RefNo'] ?? '')) > 12 || ($body['Size'] ?? '') !== '300') {
+        $out(['errorCode' => '400.002.02', 'errorMessage' => 'Bad Request - Invalid request'], 400);
+    }
+    $state['qr']++;
+    $state['last'] = ['qr' => true, 'body' => $body];
+    $save();
+    $out(['ResponseCode' => 'AG_20261220_0001', 'RequestID' => 'q-' . $state['qr'], 'ResponseDescription' => 'QR Code Successfully Generated.',
+        'QRCode' => 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=']);
+}
 $password = base64_encode('174379' . 'testpasskey' . ($body['Timestamp'] ?? ''));
 if (($body['BusinessShortCode'] ?? '') !== '174379' || ($body['Password'] ?? '') !== $password || !preg_match('/^\d{14}$/', (string) ($body['Timestamp'] ?? ''))) {
     $out(['errorCode' => '400.002.02', 'errorMessage' => 'Bad Request - Invalid BusinessShortCode or Password'], 400);

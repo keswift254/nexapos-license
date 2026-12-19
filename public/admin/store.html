@@ -199,17 +199,34 @@
       <p class="muted small">Customers pay your till straight from the shop: they get the M-Pesa PIN prompt on their phone, and the order is marked paid once Safaricom confirms it. Items you tick "confirm with me first" on still come to you as order requests.</p>
       <p class="small" id="darajaState"></p>
       <label class="check"><input type="checkbox" id="darajaEnabled"> Offer "Pay now with M-Pesa" at checkout and on orders</label>
+      <label class="check"><input type="checkbox" id="darajaQrEnabled"> Show a QR code on confirmed orders: the customer scans it with the M-Pesa app and your till and the amount are filled in (paid like any till payment, confirmed by your till phone)</label>
+      <p class="muted small" id="darajaQrState" style="margin:2px 0 0"></p>
       <div class="row" style="margin-top:8px"><button id="darajaSaveBtn" type="button">Save</button></div>
       <h3 style="margin:16px 0 4px;font-size:16px">Try it with KSh 1</h3>
       <p class="muted small" style="margin-top:0">Sends a KSh 1 prompt to your own phone, paid to your till, to check the settings work.</p>
       <div class="row"><input id="darajaTestPhone" type="tel" maxlength="20" placeholder="07XX XXX XXX" style="max-width:220px" aria-label="Your M-Pesa phone number">
         <button id="darajaTestBtn" type="button" class="ghost">Send the KSh 1 prompt</button>
         <button id="darajaCheckBtn" type="button" class="ghost" hidden>Check the test</button></div>
+      <div class="row" style="margin-top:8px"><button id="darajaQrTestBtn" type="button" class="ghost">Show a KSh 1 test QR code</button></div>
+      <img id="darajaQrImg" alt="Test M-Pesa QR code for KSh 1" width="200" height="200" hidden style="margin-top:8px;background:#fff;border-radius:8px">
       <div class="msg" id="darajaMsg"></div>
       <h2 style="margin-top:22px">M-Pesa payments from your till phone</h2>
       <p class="muted small">When a customer pays your till or paybill, the M-Pesa message reaches your till phone, which passes it on to your NexaPOS shop. Choose that shop here and website orders are marked paid by themselves - only when it is certain: a paybill payment whose account number is the order number, or the exact total of one waiting order paid from that order's phone. Otherwise the customer pastes the M-Pesa message they got on My account (only its code is used, checked against what your till phone received), or you type the code on the order. Each payment is used once: a till cannot use it on a sale afterwards.</p>
       <label for="mpesaShop">Shop whose till phone receives website payments</label>
       <select id="mpesaShop"></select>
+      <h3 style="margin:16px 0 4px;font-size:16px">Till phones</h3>
+      <p class="muted small" style="margin-top:0">A till phone is the phone that gets your till's M-Pesa messages. Add one here, then open the set-up link it gives on that phone: an Android phone with the NexaPOS app passes the messages on by itself, and on an iPhone the page shows the Shortcut to make. Up to 5 phones per shop.</p>
+      <div class="row"><input id="tillShopNo" type="number" min="1" step="1" placeholder="Shop number" style="max-width:150px" aria-label="NexaPOS shop number">
+        <button id="tillShowBtn" type="button" class="ghost">Show its till phones</button></div>
+      <div id="tillPhones" class="small"></div>
+      <div class="row" style="margin-top:8px"><input id="tillLabel" type="text" maxlength="60" placeholder="Phone name, e.g. Till phone" style="max-width:280px" aria-label="Name of the new till phone">
+        <button id="tillAddBtn" type="button" class="ghost">Add a till phone</button></div>
+      <div class="warn-box" id="tillKeyBox" hidden>
+        <p style="margin:0 0 6px"><strong>Open this link on the new till phone</strong> (send it to yourself by WhatsApp or email). It is shown only now - anyone with it could pass made-up messages on, so do not share it.</p>
+        <p style="margin:0 0 8px;word-break:break-all"><code id="tillKeyLink"></code></p>
+        <div class="row"><button id="tillCopyBtn" type="button" class="ghost">Copy the link</button><button id="tillKeyDoneBtn" type="button" class="ghost">Done, hide it</button></div>
+      </div>
+      <div class="msg" id="tillMsg"></div>
       <h2 style="margin-top:20px">Paystack</h2>
       <label class="check"><input type="checkbox" id="paystackOffered"> Offer "Pay now with Paystack" at checkout and on orders</label>
       <p class="muted small" id="paystackNote">Off: customers send an order request, you confirm it and give the payment details.</p>
@@ -325,6 +342,6 @@
   </div>
 </dialog>
 
-<script src="store.js?v=20261220"></script>
+<script src="store.js?v=20261220.2"></script>
 </body>
 </html>

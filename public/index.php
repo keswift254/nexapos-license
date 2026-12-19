@@ -1482,6 +1482,14 @@ if (str_starts_with($action, 'store_')) {
         [$payload, $status] = $store->signIn($body);
         jsonResponse($payload, $status);
     }
+    if ($action === 'store_sign_in_password' && $method === 'POST') {
+        [$payload, $status] = $store->signInPassword($body, callerIp());
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_reset_password' && $method === 'POST') {
+        [$payload, $status] = $store->resetPassword($body);
+        jsonResponse($payload, $status);
+    }
     if ($action === 'store_sign_out' && $method === 'POST') {
         [$payload, $status] = $store->signOut(headerValue('Authorization'));
         jsonResponse($payload, $status);
@@ -1491,7 +1499,9 @@ if (str_starts_with($action, 'store_')) {
         'store_me' => 'GET', 'store_update_me' => 'POST', 'store_place_order' => 'POST', 'store_my_orders' => 'GET',
         'store_pay_order' => 'POST', 'store_check_order' => 'POST', 'store_cancel_order' => 'POST',
         'store_save_review' => 'POST', 'store_delete_review' => 'POST', 'store_pay_mpesa' => 'POST',
-        'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST',
+        'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST', 'store_order_qr' => 'POST',
+        'store_change_password' => 'POST', 'store_totp_begin' => 'POST', 'store_totp_enable' => 'POST', 'store_totp_disable' => 'POST',
+        'store_backup_codes' => 'POST', 'store_sign_out_others' => 'POST',
     ];
     if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
         $customer = $store->customerFor(headerValue('Authorization'));
@@ -1511,6 +1521,13 @@ if (str_starts_with($action, 'store_')) {
             'store_pay_mpesa' => $store->payWithMpesa($customer, $body),
             'store_upload_review_image' => $store->uploadReviewImage($customer, $body),
             'store_mpesa_prompt' => $store->promptOrder($customer, $body),
+            'store_order_qr' => $store->orderQr($customer, $body),
+            'store_change_password' => $store->changePassword($customer, $body, headerValue('Authorization')),
+            'store_totp_begin' => $store->totpBegin($customer),
+            'store_totp_enable' => $store->totpEnable($customer, $body, headerValue('Authorization')),
+            'store_totp_disable' => $store->totpDisable($customer, $body),
+            'store_backup_codes' => $store->newBackupCodes($customer, $body),
+            'store_sign_out_others' => $store->signOutOthers($customer, headerValue('Authorization')),
         };
         jsonResponse($payload, $status);
     }
@@ -1522,6 +1539,8 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
         'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
         'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST',
+        'store_admin_till_phones' => 'GET', 'store_admin_add_till_phone' => 'POST', 'store_admin_remove_till_phone' => 'POST',
+        'store_admin_daraja_qr_test' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1545,6 +1564,10 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_daraja_test' => $store->adminDarajaTest($body),
             'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),
             'store_admin_link_order' => $store->adminLinkOrder($body),
+            'store_admin_till_phones' => $store->adminTillPhones($_GET),
+            'store_admin_add_till_phone' => $store->adminAddTillPhone($body),
+            'store_admin_remove_till_phone' => $store->adminRemoveTillPhone($body),
+            'store_admin_daraja_qr_test' => $store->adminDarajaQrTest(),
         };
         jsonResponse($payload, $status);
     }

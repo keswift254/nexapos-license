@@ -96,7 +96,9 @@ if (is_file($localConfig)) {
 // Safaricom Daraja (the M-Pesa PIN prompt in the nexapos.cc shop, see app/Services/Daraja.php). The owner's keys live
 // only in this server's config/daraja.local.php (never committed, never sent to a browser):
 //   <?php return ['consumer_key' => '...', 'consumer_secret' => '...', 'shortcode' => 'store number',
-//                 'till' => 'till number', 'passkey' => '...', 'environment' => 'live'];
+//                 'till' => 'till number', 'passkey' => '...', 'environment' => 'live',
+//                 'qr_consumer_key' => '...', 'qr_consumer_secret' => '...',   // optional: the Dynamic QR app's own keys
+//                 'merchant_name' => 'NexaPOS'];                                 // optional: the name on the QR
 // (The DARAJA_* environment values exist only so the tests can point at a fake Safaricom.)
 $config['daraja'] = [
     'consumer_key' => getenv('DARAJA_CONSUMER_KEY') ?: '',
@@ -106,12 +108,15 @@ $config['daraja'] = [
     'passkey' => getenv('DARAJA_PASSKEY') ?: '',
     'environment' => getenv('DARAJA_ENVIRONMENT') ?: 'live',
     'base_url' => getenv('DARAJA_BASE_URL') ?: '',
+    'qr_consumer_key' => getenv('DARAJA_QR_CONSUMER_KEY') ?: '',
+    'qr_consumer_secret' => getenv('DARAJA_QR_CONSUMER_SECRET') ?: '',
+    'merchant_name' => getenv('DARAJA_MERCHANT_NAME') ?: '',
 ];
 $darajaConfig = __DIR__ . '/daraja.local.php';
 if (is_file($darajaConfig)) {
     $daraja = require $darajaConfig;
     if (is_array($daraja)) {
-        foreach (['consumer_key', 'consumer_secret', 'shortcode', 'till', 'passkey', 'environment'] as $key) {
+        foreach (['consumer_key', 'consumer_secret', 'shortcode', 'till', 'passkey', 'environment', 'qr_consumer_key', 'qr_consumer_secret', 'merchant_name'] as $key) {
             if (array_key_exists($key, $daraja)) {
                 $config['daraja'][$key] = (string) $daraja[$key];
             }

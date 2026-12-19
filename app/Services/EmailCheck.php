@@ -52,7 +52,8 @@ final class EmailCheck
         }
         Database::ensureEmailCodeTable();
 
-        if ($this->confirmedRecently($email, $deviceId)) {
+        // signing in to the shop always takes a fresh code: an earlier one on this browser never lets anyone in again
+        if (!$shopSignIn && $this->confirmedRecently($email, $deviceId)) {
             return [[
                 'success' => true,
                 'confirmed' => true,

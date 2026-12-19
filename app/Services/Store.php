@@ -74,7 +74,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v6_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v7_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -245,6 +245,32 @@ final class Store
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 INDEX (order_id, created_at)
             )',
+            // (2026-12-20) customer accounts: one-time backup codes of the authenticator, and wrong sign-in tries
+            'CREATE TABLE IF NOT EXISTS store_customer_codes (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                customer_id INT NOT NULL,
+                code_hash CHAR(64) NOT NULL,
+                used_at DATETIME NULL,
+                INDEX (customer_id)
+            )',
+            'CREATE TABLE IF NOT EXISTS store_signin_tries (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                ip VARCHAR(45) NOT NULL,
+                email VARCHAR(190) NOT NULL,
+                created_at DATETIME NOT NULL,
+                INDEX (email, created_at),
+                INDEX (ip, created_at)
+            )',
+            // (2026-12-20) the Dynamic QR picture of an order (made once per amount; Safaricom is not asked again)
+            'CREATE TABLE IF NOT EXISTS store_order_qr (
+                order_id INT PRIMARY KEY,
+                customer_id INT NOT NULL,
+                amount_cents INT NOT NULL,
+                png MEDIUMBLOB NOT NULL,
+                created_at DATETIME NOT NULL,
+                INDEX (customer_id, created_at),
+                INDEX (created_at)
+            )',
         ];
         foreach ($tables as $sql) {
             $pdo->exec($sql);
@@ -301,6 +327,12 @@ final class Store
         $column->execute(['store_order_items', 'auto_review_done']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_order_items ADD COLUMN auto_review_done TINYINT(1) NOT NULL DEFAULT 0');
+        }
+        // (2026-12-20) a password (optional: the emailed code always works) and the authenticator app (optional)
+        $column->execute(['store_customers', 'password_hash']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_customers ADD COLUMN password_hash VARCHAR(255) NULL, ADD COLUMN totp_secret VARCHAR(64) NULL,
+                ADD COLUMN totp_pending VARCHAR(64) NULL, ADD COLUMN totp_pending_at DATETIME NULL, ADD COLUMN last_totp_step BIGINT NOT NULL DEFAULT 0');
         }
         $column->execute(['store_order_items', 'name']);
         if ((int) $column->fetchColumn() < 250) {
@@ -646,20 +678,92 @@ final class Store
         if ($email === '' || strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
             return self::fail('Enter a valid email address.');
         }
-        $check = new EmailCheck($this->pdo, $this->config);
-        $code = trim((string) ($body['code'] ?? ''));
-        if ($code !== '') {
-            [$payload, $status] = $check->verify(['device_id' => $device, 'email' => $email, 'code' => $code]);
-            if ($status !== 200 || ($payload['confirmed'] ?? false) !== true) {
-                return [$payload, $status];
-            }
-        } elseif (!$check->confirmedRecently($email, $device)) {
-            return [['success' => false, 'email_code_required' => true, 'message' => 'Enter the 4-digit code we emailed you.'], 422];
+        $customer = $this->codeSignIn($email, $device, $body);
+        if (isset($customer['success'])) {
+            $status = $customer['status'];
+            unset($customer['status']);
+            return [$customer, $status];
         }
-        $this->pdo->prepare('INSERT INTO store_customers (email, created_at) VALUES (?, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE email = email')->execute([$email]);
+        return $this->newSession($customer);
+    }
+
+    /**
+     * The emailed code (every time: a code works once) and, when the account has the authenticator on, its code too -
+     * checked FIRST, so a missing authenticator code does not spend the emailed one. Creates the account the first time.
+     * Answers the customer row, or a refusal ['success' => false, 'status' => ...].
+     */
+    private function codeSignIn(string $email, string $device, array $body): array
+    {
+        $code = trim((string) ($body['code'] ?? ''));
+        if ($code === '') {
+            return ['success' => false, 'status' => 422, 'email_code_required' => true, 'message' => 'Enter the 4-digit code we emailed you.'];
+        }
         $find = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
         $find->execute([$email]);
-        $customer = $find->fetch(PDO::FETCH_ASSOC);
+        $existing = $find->fetch(PDO::FETCH_ASSOC);
+        if ($existing && ($existing['totp_secret'] ?? null) !== null) {
+            $problem = $this->secondStep($existing, $body);
+            if ($problem !== null) {
+                return $problem;
+            }
+        }
+        [$payload, $status] = (new EmailCheck($this->pdo, $this->config))->verify(['device_id' => $device, 'email' => $email, 'code' => $code]);
+        if ($status !== 200 || ($payload['confirmed'] ?? false) !== true) {
+            return ['success' => false, 'status' => $status] + $payload;
+        }
+        $this->pdo->prepare('INSERT INTO store_customers (email, created_at) VALUES (?, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE email = email')->execute([$email]);
+        $find->execute([$email]);
+        return $find->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /** The authenticator step of a sign-in: null when passed, else the refusal. */
+    private function secondStep(array $customer, array $body): ?array
+    {
+        $given = is_string($body['totp'] ?? null) ? trim($body['totp']) : '';
+        if ($given === '') {
+            return ['success' => false, 'status' => 422, 'totp_required' => true, 'message' => 'Enter the 6-digit code from your authenticator app (or one of your backup codes).'];
+        }
+        if (!$this->useSecondFactor($customer, $given)) {
+            return ['success' => false, 'status' => 422, 'totp_required' => true, 'message' => 'That authenticator code is not right. Type the code shown now, or a backup code.'];
+        }
+        return null;
+    }
+
+    /** Uses a 6-digit authenticator code (once) or an unused backup code of [$customer]. */
+    private function useSecondFactor(array $customer, string $given): bool
+    {
+        if (($customer['totp_secret'] ?? null) === null) {
+            return false;
+        }
+        $step = Totp::step((string) $customer['totp_secret'], $given, (int) $customer['last_totp_step']);
+        if ($step !== null) {
+            $mark = $this->pdo->prepare('UPDATE store_customers SET last_totp_step = ? WHERE id = ? AND last_totp_step < ?');
+            $mark->execute([$step, $customer['id'], $step]);
+            return $mark->rowCount() === 1;
+        }
+        if (!Totp::looksLikeBackup($given)) {
+            return false;
+        }
+        $use = $this->pdo->prepare('UPDATE store_customer_codes SET used_at = UTC_TIMESTAMP() WHERE customer_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1');
+        $use->execute([$customer['id'], Totp::backupHash($given)]);
+        if ($use->rowCount() !== 1) {
+            return false;
+        }
+        $this->mail((string) $customer['email'], 'A backup code was used on your NexaPOS shop account',
+            "A backup code was just used to sign in to your NexaPOS shop account (" . $this->backupCodesLeft((int) $customer['id']) . " left).\n\nIf this was not you, sign in, change your password and make new backup codes under My profile > Security and sign in.");
+        return true;
+    }
+
+    private function backupCodesLeft(int $customerId): int
+    {
+        $count = $this->pdo->prepare('SELECT COUNT(*) FROM store_customer_codes WHERE customer_id = ? AND used_at IS NULL');
+        $count->execute([$customerId]);
+        return (int) $count->fetchColumn();
+    }
+
+    /** A new sign-in for [$customer]: the token (shown once, kept hashed) and the account. @return array{0: array, 1: int} */
+    private function newSession(array $customer): array
+    {
         $token = bin2hex(random_bytes(32));
         $this->pdo->prepare('INSERT INTO store_sessions (token_hash, customer_id, created_at, expires_at) VALUES (?, ?, UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL ' . self::SESSION_DAYS . ' DAY))')
             ->execute([hash('sha256', $token), $customer['id']]);
@@ -668,6 +772,215 @@ final class Store
             $this->pdo->exec('DELETE FROM store_sessions WHERE expires_at < UTC_TIMESTAMP()');
         }
         return [['success' => true, 'token' => $token, 'customer' => self::customerView($customer)], 200];
+    }
+
+    // ---- passwords and the authenticator (2026-12-20) ---------------------------------------------------------------
+    private const PASSWORD_MIN = 8;
+    private const TRIES_PER_EMAIL = 8;   // wrong passwords or authenticator codes for one account in 15 minutes
+    private const TRIES_PER_IP = 30;
+
+    private static function passwordProblem(mixed $password): ?string
+    {
+        if (!is_string($password) || strlen($password) < self::PASSWORD_MIN) {
+            return 'Use a password of at least ' . self::PASSWORD_MIN . ' characters.';
+        }
+        if (strlen($password) > 200 || !self::validUtf8($password)) {
+            return 'That password cannot be used.';
+        }
+        return null;
+    }
+
+    private function tooManyTries(string $email, string $ip): bool
+    {
+        $count = $this->pdo->prepare('SELECT (SELECT COUNT(*) FROM store_signin_tries WHERE email = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)),
+            (SELECT COUNT(*) FROM store_signin_tries WHERE ip = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))');
+        $count->execute([$email, $ip]);
+        [$byEmail, $byIp] = $count->fetch(PDO::FETCH_NUM);
+        return (int) $byEmail >= self::TRIES_PER_EMAIL || (int) $byIp >= self::TRIES_PER_IP;
+    }
+
+    private function wrongTry(string $email, string $ip): void
+    {
+        $this->pdo->prepare('INSERT INTO store_signin_tries (ip, email, created_at) VALUES (?, ?, UTC_TIMESTAMP())')->execute([substr($ip, 0, 45), substr($email, 0, 190)]);
+        if (random_int(1, 50) === 1) {
+            $this->pdo->exec('DELETE FROM store_signin_tries WHERE created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
+        }
+    }
+
+    /** Email + password (+ the authenticator code when it is on). @return array{0: array, 1: int} */
+    public function signInPassword(array $body, string $ip): array
+    {
+        $email = strtolower(trim((string) ($body['email'] ?? '')));
+        $password = $body['password'] ?? null;
+        if ($email === '' || strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false || !is_string($password) || $password === '' || strlen($password) > 200) {
+            return self::fail('Enter your email and password.');
+        }
+        if ($this->tooManyTries($email, $ip)) {
+            return self::fail('Too many wrong tries. Wait 15 minutes, or sign in with an emailed code.', 429);
+        }
+        $find = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
+        $find->execute([$email]);
+        $customer = $find->fetch(PDO::FETCH_ASSOC);
+        $hash = $customer ? (string) ($customer['password_hash'] ?? '') : '';
+        // the same work whether or not the account (or its password) exists
+        $ok = password_verify($password, $hash !== '' ? $hash : '$2y$10$3ejskh5VmprRsI8T0WBmF.1GZCnr6JGPvpKoJbygGhsdxv5jD/yiG') && $hash !== '';
+        if (!$ok) {
+            $this->wrongTry($email, $ip);
+            return self::fail('The email or password is wrong. No password yet? Sign in with an emailed code, then set one under My profile.', 401);
+        }
+        if (($customer['totp_secret'] ?? null) !== null) {
+            $problem = $this->secondStep($customer, $body);
+            if ($problem !== null) {
+                if (($body['totp'] ?? '') !== '') {
+                    $this->wrongTry($email, $ip);
+                }
+                $status = $problem['status'];
+                unset($problem['status']);
+                return [$problem, $status];
+            }
+        }
+        if (password_needs_rehash($hash, PASSWORD_DEFAULT)) {
+            $this->pdo->prepare('UPDATE store_customers SET password_hash = ? WHERE id = ?')->execute([password_hash($password, PASSWORD_DEFAULT), $customer['id']]);
+        }
+        return $this->newSession($customer);
+    }
+
+    /** Forgot the password: the emailed code (and the authenticator when on) sets a new one; every other sign-in ends. @return array{0: array, 1: int} */
+    public function resetPassword(array $body): array
+    {
+        $email = strtolower(trim((string) ($body['email'] ?? '')));
+        $device = self::browserDevice($body);
+        if ($device === null) {
+            return self::fail('Reload the page and try again.');
+        }
+        if ($email === '' || strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return self::fail('Enter a valid email address.');
+        }
+        if (($problem = self::passwordProblem($body['password'] ?? null)) !== null) {
+            return self::fail($problem);
+        }
+        $customer = $this->codeSignIn($email, $device, $body);
+        if (isset($customer['success'])) {
+            $status = $customer['status'];
+            unset($customer['status']);
+            return [$customer, $status];
+        }
+        $this->pdo->prepare('UPDATE store_customers SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $body['password'], PASSWORD_DEFAULT), $customer['id']]);
+        $this->pdo->prepare('DELETE FROM store_sessions WHERE customer_id = ?')->execute([$customer['id']]);
+        $this->mail($email, 'Your NexaPOS shop password was set', "The password of your NexaPOS shop account was just set with a code sent to this email. Every other sign-in was ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.");
+        return $this->newSession($customer);
+    }
+
+    /** A signed-in customer sets or changes the password (the current one needed when there is one). @return array{0: array, 1: int} */
+    public function changePassword(array $customer, array $body, string $authorization): array
+    {
+        $current = (string) ($customer['password_hash'] ?? '');
+        if ($current !== '' && (!is_string($body['current'] ?? null) || !password_verify($body['current'], $current))) {
+            return self::fail('Your current password is not right. Forgot it? Sign out and use "Forgot password".');
+        }
+        if (($problem = self::passwordProblem($body['password'] ?? null)) !== null) {
+            return self::fail($problem);
+        }
+        $this->pdo->prepare('UPDATE store_customers SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $body['password'], PASSWORD_DEFAULT), $customer['id']]);
+        $this->endOtherSessions((int) $customer['id'], $authorization);
+        $this->mail((string) $customer['email'], 'Your NexaPOS shop password was ' . ($current === '' ? 'set' : 'changed'), "The password of your NexaPOS shop account was just " . ($current === '' ? 'set' : 'changed') . ". Other sign-ins were ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.");
+        return [['success' => true, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
+    }
+
+    /** Step 1 of turning the authenticator on: a new key for the app (not used until a code proves it). @return array{0: array, 1: int} */
+    public function totpBegin(array $customer): array
+    {
+        if (($customer['totp_secret'] ?? null) !== null) {
+            return self::fail('The authenticator app is already on.', 409);
+        }
+        $secret = Totp::newSecret();
+        $this->pdo->prepare('UPDATE store_customers SET totp_pending = ?, totp_pending_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$secret, $customer['id']]);
+        return [['success' => true, 'key' => $secret, 'key_words' => Totp::words($secret), 'uri' => Totp::uri('NexaPOS shop', (string) $customer['email'], $secret)], 200];
+    }
+
+    /** Step 2: a code from the app turns it on and answers 8 backup codes (shown once). @return array{0: array, 1: int} */
+    public function totpEnable(array $customer, array $body, string $authorization): array
+    {
+        $pending = (string) ($customer['totp_pending'] ?? '');
+        if ($pending === '' || $customer['totp_pending_at'] === null || strtotime($customer['totp_pending_at'] . ' UTC') < time() - 1800) {
+            return self::fail('Start again: press "Turn on" to get a new key.');
+        }
+        $step = Totp::step($pending, is_string($body['code'] ?? null) ? $body['code'] : '', 0);
+        if ($step === null) {
+            return self::fail('That code is not right. Check the time on your phone is set automatically, then type the code shown now.');
+        }
+        $codes = Totp::backupCodes(8);
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('UPDATE store_customers SET totp_secret = ?, last_totp_step = ?, totp_pending = NULL, totp_pending_at = NULL WHERE id = ?')->execute([$pending, $step, $customer['id']]);
+            $this->pdo->prepare('DELETE FROM store_customer_codes WHERE customer_id = ?')->execute([$customer['id']]);
+            $insert = $this->pdo->prepare('INSERT INTO store_customer_codes (customer_id, code_hash) VALUES (?, ?)');
+            foreach ($codes as $code) {
+                $insert->execute([$customer['id'], Totp::backupHash($code)]);
+            }
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
+        $this->endOtherSessions((int) $customer['id'], $authorization);
+        $this->mail((string) $customer['email'], 'Two-step sign-in is on for your NexaPOS shop account', "Signing in to your NexaPOS shop account now also needs a code from your authenticator app (or a backup code). Other sign-ins were ended.\n\nIf this was not you, contact us at once.");
+        return [['success' => true, 'backup_codes' => $codes, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
+    }
+
+    /** Turns the authenticator off: needs a code from it (or a backup code). @return array{0: array, 1: int} */
+    public function totpDisable(array $customer, array $body): array
+    {
+        if (($customer['totp_secret'] ?? null) === null) {
+            return self::fail('The authenticator app is not on.', 409);
+        }
+        if (!$this->useSecondFactor($customer, is_string($body['code'] ?? null) ? trim($body['code']) : '')) {
+            return self::fail('That code is not right. Type the code your authenticator app shows now, or a backup code.');
+        }
+        $this->pdo->prepare('UPDATE store_customers SET totp_secret = NULL, totp_pending = NULL, totp_pending_at = NULL WHERE id = ?')->execute([$customer['id']]);
+        $this->pdo->prepare('DELETE FROM store_customer_codes WHERE customer_id = ?')->execute([$customer['id']]);
+        $this->mail((string) $customer['email'], 'Two-step sign-in is off for your NexaPOS shop account', "Signing in to your NexaPOS shop account no longer needs an authenticator code.\n\nIf this was not you, sign in, change your password and turn it on again.");
+        return [['success' => true, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
+    }
+
+    /** 8 new backup codes (the old ones stop working); needs a code from the authenticator. @return array{0: array, 1: int} */
+    public function newBackupCodes(array $customer, array $body): array
+    {
+        if (($customer['totp_secret'] ?? null) === null) {
+            return self::fail('Turn the authenticator app on first.', 409);
+        }
+        $step = Totp::step((string) $customer['totp_secret'], is_string($body['code'] ?? null) ? $body['code'] : '', (int) $customer['last_totp_step']);
+        if ($step === null) {
+            return self::fail('That code from your authenticator app is not right.');
+        }
+        $this->pdo->prepare('UPDATE store_customers SET last_totp_step = ? WHERE id = ?')->execute([$step, $customer['id']]);
+        $codes = Totp::backupCodes(8);
+        $this->pdo->prepare('DELETE FROM store_customer_codes WHERE customer_id = ?')->execute([$customer['id']]);
+        $insert = $this->pdo->prepare('INSERT INTO store_customer_codes (customer_id, code_hash) VALUES (?, ?)');
+        foreach ($codes as $code) {
+            $insert->execute([$customer['id'], Totp::backupHash($code)]);
+        }
+        return [['success' => true, 'backup_codes' => $codes, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
+    }
+
+    /** Signs the customer out everywhere but this browser. */
+    public function signOutOthers(array $customer, string $authorization): array
+    {
+        $this->endOtherSessions((int) $customer['id'], $authorization);
+        return [['success' => true], 200];
+    }
+
+    private function endOtherSessions(int $customerId, string $authorization): void
+    {
+        $mine = preg_match('/^Bearer\s+([0-9a-f]{64})$/i', trim($authorization), $m) === 1 ? hash('sha256', strtolower($m[1])) : '';
+        $this->pdo->prepare('DELETE FROM store_sessions WHERE customer_id = ? AND token_hash <> ?')->execute([$customerId, $mine]);
+    }
+
+    private function customerById(int $id): array
+    {
+        $find = $this->pdo->prepare('SELECT * FROM store_customers WHERE id = ?');
+        $find->execute([$id]);
+        return $find->fetch(PDO::FETCH_ASSOC) ?: [];
     }
 
     /** The signed-in customer for a "Bearer <token>" header, or null. */
@@ -701,14 +1014,17 @@ final class Store
 
     private static function customerView(array $c): array
     {
-        return ['email' => (string) $c['email'], 'username' => (string) ($c['username'] ?? ''), 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'address' => (string) $c['address'], 'town' => (string) $c['town']];
+        return ['email' => (string) $c['email'], 'username' => (string) ($c['username'] ?? ''), 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'address' => (string) $c['address'], 'town' => (string) $c['town'],
+            'has_password' => ($c['password_hash'] ?? null) !== null, 'totp_on' => ($c['totp_secret'] ?? null) !== null];
     }
 
     /** @return array{0: array, 1: int} */
     public function me(array $customer): array
     {
         $customer['username'] = $this->usernameFor($customer);
-        return [['success' => true, 'customer' => self::customerView($customer)], 200];
+        $view = self::customerView($customer);
+        $view['backup_codes_left'] = $view['totp_on'] ? $this->backupCodesLeft((int) $customer['id']) : 0;
+        return [['success' => true, 'customer' => $view], 200];
     }
 
     /**
@@ -1024,6 +1340,7 @@ final class Store
             'can_cancel' => in_array($status, ['pending_payment', 'requested', 'awaiting_payment'], true),
             'can_pay_mpesa' => $status === 'awaiting_payment' && $this->inboxShopId() > 0,
             'can_prompt_mpesa' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->darajaReady(),
+            'can_qr_mpesa' => $status === 'awaiting_payment' && $this->qrReady(),
             'mpesa_prompt' => $this->lastPrompt((int) $order['id']),
             'receipt' => $this->receiptInfo($order),
         ];
@@ -1711,6 +2028,81 @@ final class Store
         return $this->adminMpesaSettings();
     }
 
+    /** The till phones of a NexaPOS shop (the chosen one unless another number is given), never their keys. @return array{0: array, 1: int} */
+    public function adminTillPhones(array $query): array
+    {
+        $shopId = isset($query['shop_id']) ? (int) $query['shop_id'] : $this->inboxShopId();
+        if ($shopId <= 0) {
+            return self::fail('Type the number of the NexaPOS shop (the device dashboard shows it).');
+        }
+        [$status, $data] = $this->platform('store_inbox_phones', ['shop_id' => $shopId]);
+        return $this->tillPhoneAnswer($status, $data, 200);
+    }
+
+    /**
+     * Sets a till phone up for a NexaPOS shop and answers its key with the set-up link, ONCE (the sync server keeps only
+     * a hash). When no shop was chosen for website payments yet, this shop is chosen.
+     *
+     * @return array{0: array, 1: int}
+     */
+    public function adminAddTillPhone(array $body): array
+    {
+        $shopId = $body['shop_id'] ?? null;
+        $label = $body['label'] ?? '';
+        if (!is_int($shopId) || $shopId <= 0) {
+            return self::fail('Type the number of the NexaPOS shop (the device dashboard shows it).');
+        }
+        if (!is_string($label) || trim($label) === '' || mb_strlen(trim($label)) > 60) {
+            return self::fail('Give the phone a name of up to 60 letters, for example "Till phone".');
+        }
+        [$status, $data] = $this->platform('store_inbox_add_phone', [], ['shop_id' => $shopId, 'label' => trim($label)]);
+        $key = (string) ($data['key'] ?? '');
+        if ($status !== 201 || preg_match('/^npk_[0-9a-f]{16,128}$/', $key) !== 1) {
+            return $this->tillPhoneAnswer($status, $data, 201);
+        }
+        $chosen = false;
+        if ($this->inboxShopId() <= 0) {
+            $this->saveSetting('mpesa_shop_id', (string) $shopId);
+            $chosen = true;
+        }
+        [$listStatus, $list] = $this->platform('store_inbox_phones', ['shop_id' => $shopId]);
+        return [['success' => true, 'key' => $key, 'setup_link' => 'https://nexapos.cc/lite/phone.html#k=' . $key,
+            'phone' => $data['phone'] ?? null, 'shop' => $data['shop'] ?? ['id' => $shopId, 'name' => ''],
+            'phones' => $listStatus === 200 && is_array($list['phones'] ?? null) ? $list['phones'] : null,
+            'max_phones' => (int) ($list['max_phones'] ?? 0), 'chosen' => $chosen], 200];
+    }
+
+    /** Stops a till phone (its key no longer passes anything on; what it passed on stays). @return array{0: array, 1: int} */
+    public function adminRemoveTillPhone(array $body): array
+    {
+        $shopId = $body['shop_id'] ?? null;
+        $phoneId = $body['phone_id'] ?? null;
+        if (!is_int($shopId) || $shopId <= 0 || !is_int($phoneId) || $phoneId <= 0) {
+            return self::fail('Choose the phone to remove.');
+        }
+        [$status, $data] = $this->platform('store_inbox_remove_phone', [], ['shop_id' => $shopId, 'phone_id' => $phoneId]);
+        if ($status === 200) {
+            [$status, $data] = $this->platform('store_inbox_phones', ['shop_id' => $shopId]);
+        }
+        return $this->tillPhoneAnswer($status, $data, 200);
+    }
+
+    /** @return array{0: array, 1: int} */
+    private function tillPhoneAnswer(int $status, array $data, int $expected): array
+    {
+        if ($status === $expected) {
+            return [['success' => true, 'shop' => $data['shop'] ?? null, 'phones' => is_array($data['phones'] ?? null) ? $data['phones'] : [],
+                'max_phones' => (int) ($data['max_phones'] ?? 0)], 200];
+        }
+        if (in_array($status, [404, 409, 422], true) && is_string($data['message'] ?? null)) {
+            return self::fail(mb_substr($data['message'], 0, 200), $status);
+        }
+        if ($status === 0 || $status === 401 || $status === 403) {
+            return self::fail('The sync server could not be asked just now (HTTP ' . $status . '). Try again in a minute.', 503);
+        }
+        return self::fail('The sync server does not know this yet (HTTP ' . $status . ') - its update may not be installed.', 503);
+    }
+
     /** "Check M-Pesa now" on the admin page. @return array{0: array, 1: int} */
     public function adminCheckMpesa(): array
     {
@@ -2250,23 +2642,122 @@ final class Store
         return [['success' => $prompt['ok'], 'message' => $prompt['message'], 'order' => $this->orderView($this->orderByNumber((string) $order['number']))], $prompt['ok'] ? 200 : 422];
     }
 
+    /** Whether customers are shown the M-Pesa QR code (the owner's switch, and the settings it needs). */
+    private function qrReady(): bool
+    {
+        return $this->setting('daraja_qr_enabled') === '1' && ($this->daraja?->qrConfigured() ?? false);
+    }
+
+    /** A token for the QR code: its own when it has its own keys, else the prompt's. */
+    private function darajaQrToken(): ?string
+    {
+        if (!($this->daraja?->qrHasOwnKeys() ?? false)) {
+            return $this->darajaToken();
+        }
+        $until = (int) ($this->setting('daraja_qr_token_until') ?? 0);
+        $token = (string) ($this->setting('daraja_qr_token') ?? '');
+        if ($token !== '' && $until > time() + 60) {
+            return $token;
+        }
+        $fresh = $this->daraja?->newToken(true);
+        if ($fresh === null) {
+            return null;
+        }
+        $this->saveSetting('daraja_qr_token', $fresh['token']);
+        $this->saveSetting('daraja_qr_token_until', (string) (time() + $fresh['expires_in']));
+        return $fresh['token'];
+    }
+
+    /**
+     * The QR code of a customer's own confirmed order: scanned with the M-Pesa app, it fills in the till and the amount
+     * (whole shillings, rounded up like the prompt). Made once per order and amount; at most 10 new ones an hour per
+     * customer and 60 an hour in all. The payment is confirmed like any till payment: by the till phone's message.
+     *
+     * @return array{0: array, 1: int}
+     */
+    public function orderQr(array $customer, array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''), (int) $customer['id']);
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ((string) $order['status'] !== 'awaiting_payment') {
+            return self::fail('This order is not waiting for a payment.', 409);
+        }
+        if (!$this->qrReady()) {
+            return self::fail('The QR code is not available right now. Use the payment details on the order.', 503);
+        }
+        $shillings = (int) ceil((int) $order['total_cents'] / 100);
+        $amount = $shillings * 100;
+        $kept = $this->pdo->prepare('SELECT png FROM store_order_qr WHERE order_id = ? AND amount_cents = ?');
+        $kept->execute([$order['id'], $amount]);
+        $png = $kept->fetchColumn();
+        if ($png === false) {
+            $mine = $this->pdo->prepare('SELECT COUNT(*) FROM store_order_qr WHERE customer_id = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+            $mine->execute([$customer['id']]);
+            $all = (int) $this->pdo->query('SELECT COUNT(*) FROM store_order_qr WHERE created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)')->fetchColumn();
+            if ((int) $mine->fetchColumn() >= 10 || $all >= 60) {
+                return self::fail('Too many QR codes just now. Use the till number on the order, or try again in an hour.', 429);
+            }
+            // the reference without "NX" (11 characters: short enough for any limit Safaricom keeps)
+            $png = $this->daraja?->qrCode($shillings, (string) preg_replace('/^NX/', '', (string) $order['number']), $this->darajaQrToken());
+            if ($png === null) {
+                return self::fail('M-Pesa could not make the QR code just now. Use the till number on the order, or try again in a minute.', 502);
+            }
+            $this->pdo->prepare('REPLACE INTO store_order_qr (order_id, customer_id, amount_cents, png, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
+                ->execute([$order['id'], $customer['id'], $amount, $png]);
+        }
+        return [['success' => true, 'qr' => 'data:image/png;base64,' . base64_encode((string) $png), 'amount_cents' => $amount,
+            'till' => $this->daraja?->till() ?? '', 'phone' => (string) $order['delivery_phone']], 200];
+    }
+
+    /** A KSh 1 QR code for the owner to scan, to try the settings (not kept). @return array{0: array, 1: int} */
+    public function adminDarajaQrTest(): array
+    {
+        if (!($this->daraja?->qrConfigured() ?? false)) {
+            return self::fail('Add the Daraja settings on the server first (config/daraja.local.php): ' . implode(', ', $this->daraja?->qrMissing() ?? []) . '.');
+        }
+        $last = (int) ($this->setting('daraja_qr_test_at') ?? 0);
+        if (time() - $last < 20) {
+            return self::fail('Wait a few seconds between tests.', 429);
+        }
+        $this->saveSetting('daraja_qr_test_at', (string) time());
+        $token = $this->darajaQrToken();
+        if ($token === null) {
+            return self::fail('Safaricom did not accept the keys for the QR code (or could not be reached). Check qr_consumer_key and qr_consumer_secret (or consumer_key and consumer_secret) in config/daraja.local.php.', 502);
+        }
+        $png = $this->daraja?->qrCode(1, 'TEST', $token);
+        if ($png === null) {
+            return self::fail('Safaricom did not make the QR code. Check that the Dynamic QR API is on your Daraja app and that till is your till number.', 502);
+        }
+        return [['success' => true, 'qr' => 'data:image/png;base64,' . base64_encode($png), 'till' => $this->daraja?->till() ?? ''], 200];
+    }
+
     /** The owner's Daraja status: which settings are missing (names only), the switch, the till. */
     private function darajaStatus(): array
     {
         return ['configured' => $this->daraja?->configured() ?? false, 'missing' => $this->daraja?->missing() ?? ['consumer_key', 'consumer_secret', 'shortcode', 'till', 'passkey'],
-            'enabled' => $this->setting('daraja_enabled') === '1', 'till' => $this->daraja?->till() ?? ''];
+            'enabled' => $this->setting('daraja_enabled') === '1', 'till' => $this->daraja?->till() ?? '',
+            'qr_configured' => $this->daraja?->qrConfigured() ?? false, 'qr_missing' => $this->daraja?->qrMissing() ?? [],
+            'qr_enabled' => $this->setting('daraja_qr_enabled') === '1'];
     }
 
     /** @return array{0: array, 1: int} */
     public function adminSaveDaraja(array $body): array
     {
-        if (!is_bool($body['enabled'] ?? null)) {
+        if (!is_bool($body['enabled'] ?? null) || (array_key_exists('qr_enabled', $body) && !is_bool($body['qr_enabled']))) {
             return self::fail('Choose on or off.');
         }
         if ($body['enabled'] && !($this->daraja?->configured() ?? false)) {
             return self::fail('Add the Daraja settings on the server first (config/daraja.local.php): ' . implode(', ', $this->daraja?->missing() ?? []) . '.');
         }
+        if (($body['qr_enabled'] ?? false) && !($this->daraja?->qrConfigured() ?? false)) {
+            return self::fail('Add the QR code settings on the server first (config/daraja.local.php): ' . implode(', ', $this->daraja?->qrMissing() ?? []) . '.');
+        }
         $this->saveSetting('daraja_enabled', $body['enabled'] ? '1' : '0');
+        if (array_key_exists('qr_enabled', $body)) {
+            $this->saveSetting('daraja_qr_enabled', $body['qr_enabled'] ? '1' : '0');
+        }
         return [['success' => true, 'daraja' => $this->darajaStatus()], 200];
     }
 

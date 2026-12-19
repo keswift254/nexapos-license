@@ -8,7 +8,7 @@ declare(strict_types=1);
 header('Content-Type: application/json');
 $stateFile = sys_get_temp_dir() . '/fake_sync_state_' . ($_SERVER['SERVER_PORT'] ?? '0') . '.json';
 $state = is_file($stateFile) ? (json_decode((string) file_get_contents($stateFile), true) ?: []) : [];
-$state += ['payments' => []];
+$state += ['payments' => [], 'phones' => [7 => [['id' => 1, 'label' => 'Shop phone', 'added_by' => 'admin', 'added_at' => '2026-12-01T08:00:00Z', 'last_message_at' => null]]], 'next_phone' => 2];
 $save = static function () use (&$state, $stateFile): void { file_put_contents($stateFile, json_encode($state)); };
 $out = static function (array $body, int $status = 200): never { http_response_code($status); echo json_encode($body); exit; };
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
@@ -37,6 +37,32 @@ $view = static fn (array $p): array => array_diff_key($p, ['shop_id' => 1]);
 
 if ($action === 'store_inbox_shops') {
     $out(['success' => true, 'shops' => [['id' => 7, 'name' => 'Owner Shop', 'phones' => 1, 'last_used_at' => null]]]);
+}
+if (in_array($action, ['store_inbox_phones', 'store_inbox_add_phone', 'store_inbox_remove_phone'], true)) {
+    if (!in_array($shopId, [7, 8], true)) {
+        $out(['success' => false, 'reason' => 'not_found', 'message' => 'There is no shop number ' . $shopId . '.'], 404);
+    }
+    $shop = ['id' => $shopId, 'name' => $shopId === 7 ? 'Owner Shop' : 'Other Shop'];
+    $phones = array_values($state['phones'][$shopId] ?? []);
+    if ($action === 'store_inbox_phones') {
+        $out(['success' => true, 'shop' => $shop, 'phones' => $phones, 'max_phones' => 5]);
+    }
+    if ($action === 'store_inbox_add_phone') {
+        if (count($phones) >= 5) {
+            $out(['success' => false, 'reason' => 'too_many', 'message' => 'This shop already has 5 phones set up. Remove one first.'], 409);
+        }
+        $phone = ['id' => $state['next_phone']++, 'label' => (string) ($body['label'] ?? ''), 'added_by' => 'NexaPOS shop admin', 'added_at' => gmdate('Y-m-d\TH:i:s\Z'), 'last_message_at' => null];
+        $state['phones'][$shopId][] = $phone;
+        $save();
+        $out(['success' => true, 'shop' => $shop, 'key' => 'npk_' . bin2hex(random_bytes(24)), 'phone' => $phone], 201);
+    }
+    $left = array_values(array_filter($phones, static fn (array $p): bool => $p['id'] !== (int) ($body['phone_id'] ?? 0)));
+    if (count($left) === count($phones)) {
+        $out(['success' => false, 'reason' => 'not_found', 'message' => 'The shop has no such phone.'], 404);
+    }
+    $state['phones'][$shopId] = $left;
+    $save();
+    $out(['success' => true, 'shop' => $shop, 'phones' => $left]);
 }
 if ($action === 'store_inbox_payments') {
     $since = (string) ($_GET['since'] ?? '1970-01-01 00:00:00');

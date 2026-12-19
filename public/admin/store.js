@@ -71,7 +71,9 @@ function money(cents) {
 }
 function when(utc) {
   if (!utc) return '';
-  const d = new Date(String(utc).replace(' ', 'T') + 'Z');
+  // "2026-12-19 21:24:38" (this server) or "2026-12-19T21:24:38Z" (the sync server), both UTC
+  const text = String(utc).replace(' ', 'T');
+  const d = new Date(/(Z|[+-]\d\d:?\d\d)$/.test(text) ? text : text + 'Z');
   return isNaN(d.getTime()) ? String(utc) : d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function say(id, kind, text) {
@@ -821,6 +823,7 @@ async function loadMpesa() {
   const data = await api('store_admin_mpesa_settings');
   if (!data.success) { say('mpesaMsg', 'err', data.message); return; }
   drawMpesa(data);
+  if (data.shop_id) loadTillPhones(0);
 }
 
 let darajaTestId = null;
@@ -834,17 +837,41 @@ function drawDaraja(d) {
     ? 'Not set up yet. On the server, the file config/daraja.local.php still needs: ' + d.missing.join(', ') + '.'
     : (d.enabled ? 'On' : 'Ready, but off') + ' · paying your till ' + d.till + '.';
   document.getElementById('darajaTestBtn').disabled = !d.configured;
+  const qr = document.getElementById('darajaQrEnabled');
+  qr.checked = !!d.qr_enabled;
+  qr.disabled = !d.qr_configured;
+  document.getElementById('darajaQrTestBtn').disabled = !d.qr_configured;
+  document.getElementById('darajaQrState').textContent = !d.qr_configured
+    ? 'The QR code still needs on the server (config/daraja.local.php): ' + (d.qr_missing || []).join(', ') + '.'
+    : 'QR code ' + (d.qr_enabled ? 'on' : 'off') + '.';
+}
+
+async function testDarajaQr() {
+  const button = document.getElementById('darajaQrTestBtn');
+  const img = document.getElementById('darajaQrImg');
+  button.disabled = true;
+  img.hidden = true;
+  say('darajaMsg', '', 'Asking Safaricom for the QR code...');
+  const data = await api('store_admin_daraja_qr_test', {});
+  button.disabled = false;
+  if (!data.success) { say('darajaMsg', 'err', data.message || 'The QR code could not be made.'); return; }
+  if (typeof data.qr !== 'string' || !data.qr.startsWith('data:image/png;base64,')) { say('darajaMsg', 'err', 'Safaricom gave an odd answer.'); return; }
+  img.src = data.qr;
+  img.hidden = false;
+  say('darajaMsg', 'ok', 'Scan it with the M-Pesa app on your phone: it should show till ' + data.till + ' and KSh 1. You do not have to pay it.');
 }
 
 async function saveDaraja() {
   const button = document.getElementById('darajaSaveBtn');
   button.disabled = true;
   say('darajaMsg', '', 'Saving...');
-  const data = await api('store_admin_save_daraja', { enabled: document.getElementById('darajaEnabled').checked });
+  const body = { enabled: document.getElementById('darajaEnabled').checked };
+  if (!document.getElementById('darajaQrEnabled').disabled) body.qr_enabled = document.getElementById('darajaQrEnabled').checked;
+  const data = await api('store_admin_save_daraja', body);
   button.disabled = false;
   if (!data.success) { say('darajaMsg', 'err', data.message || 'It could not be saved.'); return; }
   drawDaraja(data.daraja);
-  say('darajaMsg', 'ok', data.daraja.enabled ? 'Saved. Customers can now pay with the M-Pesa prompt.' : 'Saved. The M-Pesa prompt is off.');
+  say('darajaMsg', 'ok', (data.daraja.enabled ? 'Saved. Customers can now pay with the M-Pesa prompt.' : 'Saved. The M-Pesa prompt is off.') + (data.daraja.qr_enabled ? ' Confirmed orders show the M-Pesa QR code.' : ''));
 }
 
 async function testDaraja() {
@@ -901,6 +928,91 @@ async function saveMpesa() {
   say('mpesaMsg', 'ok', 'Saved. ' + (data.shop_id ? 'Website M-Pesa payments are checked automatically.' : 'Automatic M-Pesa checks are off.') + (data.paystack_offered ? ' Paystack is offered.' : ' Paystack is not offered.'));
 }
 
+// ---- till phones: add (its set-up link is shown once), list and remove -------------------------------------------------
+let tillShopId = 0;
+
+function drawTillPhones(data) {
+  const box = clear(document.getElementById('tillPhones'));
+  if (!data || !data.shop) return;
+  tillShopId = data.shop.id;
+  document.getElementById('tillShopNo').value = String(data.shop.id);
+  const phones = data.phones || [];
+  box.appendChild(el('p', { class: 'muted', text: (data.shop.name || 'Shop') + ' (shop ' + data.shop.id + '): ' + (phones.length ? phones.length + (phones.length === 1 ? ' till phone' : ' till phones') : 'no till phone yet') + (data.max_phones ? ' of ' + data.max_phones : '') + '.' }));
+  for (const p of phones) {
+    const words = p.label + ' - added ' + when(p.added_at) + (p.added_by ? ' by ' + p.added_by : '') + ', ' + (p.last_message_at ? 'last message ' + when(p.last_message_at) : 'no message yet');
+    box.appendChild(el('div', { class: 'row', style: 'align-items:center;margin:4px 0' }, [
+      el('span', { text: words }),
+      el('button', { type: 'button', class: 'ghost', 'data-remove-phone': String(p.id), 'data-label': p.label, text: 'Remove' }),
+    ]));
+  }
+}
+
+function mpesaShopChosen() {
+  const shopId = Number(document.getElementById('mpesaShop').value);
+  if (shopId > 0) loadTillPhones(shopId);
+}
+
+function tillShopNumber() {
+  const n = Number(document.getElementById('tillShopNo').value);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+async function loadTillPhones(shopId) {
+  const data = await api('store_admin_till_phones', undefined, shopId ? { shop_id: String(shopId) } : undefined);
+  if (!data.success) { clear(document.getElementById('tillPhones')); if (shopId) say('tillMsg', 'err', data.message); return; }
+  say('tillMsg', '', '');
+  drawTillPhones(data);
+}
+
+async function showTillPhones() {
+  const shopId = tillShopNumber();
+  if (!shopId) { say('tillMsg', 'err', 'Type the number of the NexaPOS shop (the device dashboard shows it).'); return; }
+  say('tillMsg', '', 'Loading...');
+  await loadTillPhones(shopId);
+}
+
+async function addTillPhone() {
+  const shopId = tillShopNumber();
+  const label = document.getElementById('tillLabel').value.trim();
+  if (!shopId) { say('tillMsg', 'err', 'Type the number of the NexaPOS shop first (the device dashboard shows it).'); return; }
+  if (!label) { say('tillMsg', 'err', 'Give the phone a name, for example "Till phone".'); return; }
+  if (shopId !== tillShopId && !confirm('Add a till phone to shop ' + shopId + '? Its M-Pesa messages will go to that shop.')) return;
+  const button = document.getElementById('tillAddBtn');
+  button.disabled = true;
+  say('tillMsg', '', 'Adding...');
+  const data = await api('store_admin_add_till_phone', { shop_id: shopId, label });
+  button.disabled = false;
+  if (!data.success) { say('tillMsg', 'err', data.message || 'The phone could not be added.'); return; }
+  document.getElementById('tillLabel').value = '';
+  document.getElementById('tillKeyLink').textContent = data.setup_link;
+  document.getElementById('tillKeyBox').hidden = false;
+  if (data.phones) drawTillPhones({ shop: data.shop, phones: data.phones, max_phones: data.max_phones });
+  say('tillMsg', 'ok', 'Added "' + label + '".' + (data.chosen ? ' Website payments now use this shop.' : ''));
+  if (data.chosen) loadMpesa();
+}
+
+async function copyTillLink() {
+  const link = document.getElementById('tillKeyLink').textContent;
+  try { await navigator.clipboard.writeText(link); say('tillMsg', 'ok', 'Link copied. Open it on the till phone.'); }
+  catch (e) { say('tillMsg', 'err', 'Copying did not work here: select the link and copy it.'); }
+}
+
+function hideTillLink() {
+  document.getElementById('tillKeyLink').textContent = '';
+  document.getElementById('tillKeyBox').hidden = true;
+}
+
+async function tillPhonesClick(event) {
+  const target = event.target instanceof Element ? event.target.closest('[data-remove-phone]') : null;
+  if (!target) return;
+  if (!confirm('Remove "' + target.dataset.label + '"? It stops passing M-Pesa messages on (what it passed on stays).')) return;
+  target.disabled = true;
+  const data = await api('store_admin_remove_till_phone', { shop_id: tillShopId, phone_id: Number(target.dataset.removePhone) });
+  if (!data.success) { target.disabled = false; say('tillMsg', 'err', data.message || 'It could not be removed.'); return; }
+  drawTillPhones(data);
+  say('tillMsg', 'ok', 'Removed.');
+}
+
 async function checkMpesa() {
   const button = document.getElementById('mpesaCheckBtn');
   button.disabled = true;
@@ -919,6 +1031,14 @@ async function checkMpesa() {
   on('adminSecret', 'keydown', function (event) { if (event.key === 'Enter') signIn(); });
   on('signOutBtn', 'click', function (event) { signOut(); });
   on('refreshBtn', 'click', function (event) { refresh(); });
+  on('tillShowBtn', 'click', function (event) { showTillPhones(); });
+  on('tillShopNo', 'keydown', function (event) { if (event.key === 'Enter') showTillPhones(); });
+  on('tillAddBtn', 'click', function (event) { addTillPhone(); });
+  on('tillCopyBtn', 'click', function (event) { copyTillLink(); });
+  on('tillKeyDoneBtn', 'click', function (event) { hideTillLink(); });
+  on('tillPhones', 'click', function (event) { tillPhonesClick(event); });
+  on('mpesaShop', 'change', function (event) { mpesaShopChosen(); });
+  on('darajaQrTestBtn', 'click', function (event) { testDarajaQr(); });
   on('orderFilter', 'change', function (event) { loadOrders(); });
   on('orderSearch', 'input', function (event) { clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300); });
   on('orderDialogClose', 'click', function (event) { document.getElementById('orderDialog').close(); });

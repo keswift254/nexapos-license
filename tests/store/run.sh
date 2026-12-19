@@ -123,7 +123,10 @@ r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"other-
 r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\",\"code\":\"$C\"}"); check "the right code signs in" "$(jget "$r" success)" "true"
 TOKEN=$(jget "$r" token); check "a 64-character token" "${#TOKEN}" "64"
 check "no token stored in plain text" "$(sql "SELECT COUNT(*) FROM $DB.store_sessions WHERE token_hash='$TOKEN'")" "0"
-r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\"}"); check "the same browser the same day: no new code needed" "$(jget "$r" success)" "true"
+r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\"}"); check "the same browser again: a code is still needed (never signed in without one)" "$r" "email_code_required"
+r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\",\"code\":\"$C\"}"); check "...and a used code does not work twice" "$r" "not right"
+r=$(post store_sign_in_code "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\"}"); check "asking again sends a fresh code (no 'already confirmed' shortcut)" "$(jget "$r" confirmed)" ""
+check "...the fresh code arrived" "$(ecode buyer@example.com | grep -c .)" "1"
 r=$(curl -s "$LI?action=store_me"); check "no token: sign in again" "$r" '"signed_out":true'
 r=$(curl -s "$LI?action=store_me" -H "Authorization: Bearer $(printf 'a%.0s' {1..64})"); check "a made-up token: sign in again" "$r" '"signed_out":true'
 r=$(cget store_me); check "me" "$(jget "$r" customer.email)" "buyer@example.com"
@@ -288,6 +291,26 @@ r=$(apost store_admin_check_mpesa '{}'); check "checking needs the shop chosen f
 r=$(curl -s -X POST "$LI?action=store_admin_check_mpesa" -H "Content-Type: application/json" -d '{}'); check "M-Pesa settings need the admin secret" "$r" "admin secret"
 r=$(aget store_admin_mpesa_settings); check "the owner sees the shops with a till phone" "$r" '"name":"Owner Shop"'; check "...none chosen yet" "$(jget "$r" shop_id)" "0"
 r=$(apost store_admin_save_mpesa_settings '{"shop_id":99}'); check "a shop without a till phone cannot be chosen" "$r" "no till phone"
+# till phones from the admin page (the sync server keeps them; the key comes back once, as the set-up link)
+r=$(curl -s "$LI?action=store_admin_till_phones&shop_id=7"); check "till phones need the admin secret" "$r" "admin secret"
+r=$(aget store_admin_till_phones); check "with no shop chosen, the owner is asked for a shop number" "$r" "Type the number"
+r=$(aget store_admin_till_phones "shop_id=7"); check "the owner sees a shop's till phones" "$r" '"label":"Shop phone"'; check "...never a key" "$(echo "$r" | grep -c npk_)" "0"
+r=$(aget store_admin_till_phones "shop_id=55"); check "an unknown shop number is refused" "$r" "no shop number 55"
+r=$(apost store_admin_add_till_phone '{"shop_id":7,"label":""}'); check "a till phone needs a name" "$r" "name of up to 60"
+r=$(apost store_admin_add_till_phone '{"shop_id":"7","label":"x"}'); check "the shop number must be a number" "$r" "Type the number"
+r=$(apost store_admin_add_till_phone '{"shop_id":7,"label":"Owner till phone"}')
+check "the owner adds a till phone" "$(jget "$r" success)" "true"
+check "...and gets the set-up link once" "$(jget "$r" setup_link | grep -cE '^https://nexapos.cc/lite/phone.html#k=npk_[0-9a-f]{48}$')" "1"
+check "...the shop is chosen for website payments (none was)" "$(jget "$r" chosen)" "true"
+check "...and the list shows it" "$r" '"label":"Owner till phone"'
+r=$(aget store_admin_mpesa_settings); check "...chosen in the settings too" "$(jget "$r" shop_id)" "7"
+PHONE_ID=$(aget store_admin_till_phones "shop_id=7" | python -c "import json,sys; print([p['id'] for p in json.load(sys.stdin)['phones'] if p['label']=='Owner till phone'][0])")
+r=$(apost store_admin_add_till_phone '{"shop_id":8,"label":"Other"}'); check "adding to another shop keeps the chosen shop" "$(jget "$r" chosen)" "false"
+r=$(aget store_admin_mpesa_settings); check "...still shop 7" "$(jget "$r" shop_id)" "7"
+for n in 3 4 5; do apost store_admin_add_till_phone "{\"shop_id\":7,\"label\":\"Phone $n\"}" >/dev/null; done
+r=$(apost store_admin_add_till_phone '{"shop_id":7,"label":"Phone 6"}'); check "no more than 5 phones a shop" "$r" "already has 5 phones"
+r=$(apost store_admin_remove_till_phone "{\"shop_id\":8,\"phone_id\":$PHONE_ID}"); check "a phone cannot be removed through another shop" "$r" "no such phone"
+r=$(apost store_admin_remove_till_phone "{\"shop_id\":7,\"phone_id\":$PHONE_ID}"); check "the owner removes a till phone" "$(jget "$r" success)" "true"; check "...it is gone from the list" "$(echo "$r" | grep -c 'Owner till phone')" "0"
 r=$(apost store_admin_save_mpesa_settings '{"shop_id":7}'); check "the owner's shop is chosen" "$(jget "$r" shop_id)" "7"
 r=$(cget store_my_orders); check "now the customer can paste the M-Pesa message" "$(jget "$r" orders.0.can_pay_mpesa)" "true"
 till_pays MPW0RONG1A 250000 "WANJIRU KAMAU" "254712***678"
@@ -582,6 +605,27 @@ sql "UPDATE $DB.store_daraja SET created_at = DATE_SUB(created_at, INTERVAL 2 HO
 OTHER=$(TOKEN=""; curl -s -X POST "$LI?action=store_mpesa_prompt" -H "Content-Type: application/json" -d "{\"number\":\"$N2\"}"); check "prompting needs the customer's sign-in" "$OTHER" "Sign in"
 apost store_admin_update_order "{\"number\":\"$N2\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"notify\":false}" >/dev/null
 r=$(cpost store_pay_mpesa "{\"number\":\"$N2\",\"message\":\"TLK1ABC2DE Confirmed. Ksh2,501.00 paid to SHOP\"}"); check "the prompt's receipt cannot be pasted for another order" "$r" "already used"
+echo "--- the M-Pesa QR code on a confirmed order"
+qr_flag() { "$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o){ if($o["number"]===$argv[2]){ echo $o["can_qr_mpesa"]?"true":"false"; } }' "$(cget store_my_orders)" "$1"; }
+qr_count() { jget "$(curl -s "$DA/_test/counts")" qr; }
+check "QR off: no QR box" "$(qr_flag $N2)" "false"
+r=$(cpost store_order_qr "{\"number\":\"$N2\"}"); check "QR off: none is made" "$r" "not available"
+r=$(apost store_admin_save_daraja '{"enabled":true,"qr_enabled":"yes"}'); check "the QR switch takes true or false only" "$r" "on or off"
+r=$(apost store_admin_save_daraja '{"enabled":true,"qr_enabled":true}'); check "the owner switches the QR code on" "$(jget "$r" daraja.qr_enabled)" "true"; check "...it says it is set up" "$(jget "$r" daraja.qr_configured)" "true"
+check "a confirmed order shows the QR box" "$(qr_flag $N2)" "true"
+r=$(TOKEN=""; curl -s -X POST "$LI?action=store_order_qr" -H "Content-Type: application/json" -d "{\"number\":\"$N2\"}"); check "the QR code needs the customer's sign-in" "$r" "Sign in"
+r=$(cpost store_order_qr '{"number":"NX000000-ZZZZ"}'); check "an unknown order: not found" "$r" "Order not found"
+r=$(cpost store_order_qr "{\"number\":\"$N2\"}"); check "the customer gets the QR code" "$(jget "$r" qr | cut -c1-22)" "data:image/png;base64,"; check "...for the till" "$(jget "$r" till)" "5551234"
+QR_AMT=$(jget "$r" amount_cents); TOT=$(sql "SELECT total_cents FROM $DB.store_orders WHERE number='$N2'")
+check "...for the order total in whole shillings, rounded up" "$QR_AMT" "$(( (TOT + 99) / 100 * 100 ))"
+check "...asked of Safaricom as Buy Goods" "$(da_last body.TrxCode)" "BG"; check "...the amount in shillings" "$(da_last body.Amount)" "$(( (TOT + 99) / 100 ))"; check "...the order number (without NX) as reference" "$(da_last body.RefNo)" "${N2#NX}"
+N_QR=$(qr_count); cpost store_order_qr "{\"number\":\"$N2\"}" >/dev/null; check "asking again does not ask Safaricom again" "$(qr_count)" "$N_QR"
+NQ=$(jget "$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$P2,\"quantity\":1}],$DEL}")" order.number)
+if [ -n "$NQ" ]; then r=$(cpost store_order_qr "{\"number\":\"$NQ\"}"); check "an order request not yet approved: no QR code" "$r" "not waiting for a payment"; check "...and no QR box" "$(qr_flag $NQ)" "false"; else check "an order request could be placed for the QR test" "no" "yes"; fi
+r=$(apost store_admin_daraja_qr_test '{}'); check "the owner's KSh 1 test QR" "$(jget "$r" qr | cut -c1-22)" "data:image/png;base64,"; check "...for KSh 1" "$(da_last body.Amount)" "1"
+r=$(apost store_admin_daraja_qr_test '{}'); check "...not again within seconds" "$r" "Wait a few seconds"
+r=$(curl -s -X POST "$LI?action=store_admin_daraja_qr_test" -H "Content-Type: application/json" -d '{}'); check "the test QR needs the admin secret" "$r" "admin secret"
+apost store_admin_save_daraja '{"enabled":true,"qr_enabled":false}' >/dev/null; check "switched off: the QR box goes" "$(qr_flag $N2)" "false"
 echo "--- the owner's KSh 1 test"
 r=$(apost store_admin_daraja_test '{"phone":"0700"}'); check "the test needs the owner's phone" "$r" "your M-Pesa phone number"
 r=$(apost store_admin_daraja_test '{"phone":"0712345678"}'); TC=$(jget "$r" checkout_id); check "a KSh 1 prompt to the owner" "$(jget "$r" message)" "KSh 1 prompt was sent to 0712•••678"
@@ -603,6 +647,61 @@ r=$(apost store_admin_save_product "{\"id\":$P1,\"name\":\"Back\",\"price_cents\
 r=$(apost store_admin_save_product "{\"id\":$P2,\"name\":\"Barcode scanner\",\"description\":\"USB\",\"price_cents\":250050,\"images\":[]}"); check "saving with no photos" "$(jget "$r" success)" "true"
 r=$(cpost store_sign_out '{}'); check "signed out" "$(jget "$r" success)" "true"
 r=$(cget store_me); check "the token no longer works" "$r" '"signed_out":true'
+
+echo "=== customer accounts: password, forgot password, authenticator app ==="
+totp_now() { "$PHP" -r 'require $argv[1]; $k=License\Services\Totp::unbase32($argv[2]); echo License\Services\Totp::hotp($k, intdiv(time(), 30) + (int) $argv[3]);' "$LIC/app/Services/Totp.php" "$1" "${2:-0}"; }
+SB="secure-browser-$TS-abcdef"; SE="secure.person@example.com"
+post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$(ecode $SE)\"}"); TOKEN=$(jget "$r" token)
+check "a new customer has no password yet" "$(jget "$r" customer.has_password)" "false"; check "...and no authenticator" "$(jget "$r" customer.totp_on)" "false"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"whatever123\"}"); check "no password yet: password sign-in refused, told to use a code" "$r" "No password yet"
+r=$(cpost store_change_password '{"password":"short"}'); check "a password needs 8 characters" "$r" "at least 8"
+r=$(cpost store_change_password '{"password":"first-pass-123"}'); check "the customer sets a password (none before: no current one asked)" "$(jget "$r" customer.has_password)" "true"
+check "...stored hashed" "$(sql "SELECT password_hash LIKE '\$2y\$%' FROM $DB.store_customers WHERE email='$SE'")" "1"
+check "...and an email says so" "$(jget "$(mail_last $SE)" subject)" "password was set"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"first-pass-123\"}"); check "email + password signs in" "$(jget "$r" success)" "true"; T2=$(jget "$r" token)
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"wrong-pass-123\"}"); check "a wrong password: refused" "$r" "email or password is wrong"
+r=$(post store_sign_in_password "{\"email\":\"nobody.here@example.com\",\"password\":\"wrong-pass-123\"}"); check "an unknown email: the same answer" "$r" "email or password is wrong"
+r=$(cpost store_change_password '{"current":"nope-nope-1","password":"second-pass-123"}'); check "changing needs the current password" "$r" "current password is not right"
+r=$(cpost store_change_password '{"current":"first-pass-123","password":"second-pass-123"}'); check "the password is changed" "$(jget "$r" success)" "true"
+r=$(curl -s "$LI?action=store_me" -H "Authorization: Bearer $T2"); check "...other sign-ins end" "$r" '"signed_out":true'
+r=$(cget store_me); check "...this one stays" "$(jget "$r" customer.email)" "$SE"
+echo "--- authenticator app"
+r=$(cpost store_totp_enable '{"code":"123456"}'); check "turning on needs the key first" "$r" "Start again"
+r=$(cpost store_totp_begin '{}'); KEY=$(jget "$r" key); check "a key for the app" "$(echo "$KEY" | grep -cE '^[A-Z2-7]{32}$')" "1"; check "...with an otpauth address" "$(jget "$r" uri | cut -c1-15)" "otpauth://totp/"
+r=$(cpost store_totp_enable '{"code":"000000"}'); check "a wrong code does not turn it on" "$r" "not right"
+r=$(cpost store_totp_enable "{\"code\":\"$(totp_now $KEY)\"}"); check "a right code turns it on" "$(jget "$r" customer.totp_on)" "true"
+BACKUP=$(jget "$r" backup_codes | "$PHP" -r '$c=json_decode(stream_get_contents(STDIN),true); echo count($c), " ", $c[0], " ", $c[1];')
+check "...with 8 backup codes" "$(echo $BACKUP | cut -d' ' -f1)" "8"; B1=$(echo $BACKUP | cut -d' ' -f2); B2=$(echo $BACKUP | cut -d' ' -f3)
+check "...kept hashed" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE' AND c.code_hash='$B1'")" "0"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\"}"); check "now the password alone is not enough" "$(jget "$r" totp_required)" "true"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"000000\"}"); check "...a wrong authenticator code: refused" "$r" "not right"
+sql "UPDATE $DB.store_customers SET last_totp_step = 0 WHERE email='$SE'"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$(totp_now $KEY)\"}"); check "...password + authenticator code signs in" "$(jget "$r" success)" "true"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$(totp_now $KEY)\"}"); check "...the same code does not work twice" "$r" "not right"
+post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null; EC=$(ecode $SE)
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\"}"); check "the emailed code alone is not enough either" "$(jget "$r" totp_required)" "true"
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"totp\":\"$B1\"}"); check "...the emailed code (not spent by the first try) + a backup code signs in" "$(jget "$r" success)" "true"
+check "...a backup code use is emailed" "$(jget "$(mail_last $SE)" subject)" "backup code was used"
+r=$(cget store_me); check "...7 backup codes left" "$(jget "$r" customer.backup_codes_left)" "7"
+post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$(ecode $SE)\",\"totp\":\"$B1\"}"); check "a backup code works once" "$r" "not right"
+echo "--- forgot password"
+post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null; EC=$(ecode $SE)
+r=$(post store_reset_password "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"password\":\"short\"}"); check "a new password needs 8 characters" "$r" "at least 8"
+r=$(post store_reset_password "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"password\":\"third-pass-123\"}"); check "with the authenticator on, the reset needs its code too" "$(jget "$r" totp_required)" "true"
+r=$(post store_reset_password "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"password\":\"third-pass-123\",\"totp\":\"$B2\"}"); check "emailed code + backup code set a new password" "$(jget "$r" success)" "true"; TOKEN=$(jget "$r" token)
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"x\"}"); check "the old password stops working" "$r" "email or password is wrong"
+echo "--- turning the authenticator off"
+r=$(cpost store_totp_disable '{"code":"000000"}'); check "turning off needs a code" "$r" "not right"
+sql "UPDATE $DB.store_customers SET last_totp_step = 0 WHERE email='$SE'"
+r=$(cpost store_totp_disable "{\"code\":\"$(totp_now $KEY)\"}"); check "a right code turns it off" "$(jget "$r" customer.totp_on)" "false"
+check "...the backup codes are gone" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE'")" "0"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"third-pass-123\"}"); check "...the password alone works again" "$(jget "$r" success)" "true"
+echo "--- too many wrong tries"
+for i in 1 2 3 4 5 6 7 8; do post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"wrong-$i-xxxxx\"}" >/dev/null; done
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"third-pass-123\"}"); check "after 8 wrong tries even the right password waits" "$r" "Too many wrong tries"
+r=$(TOKEN=""; curl -s -X POST "$LI?action=store_totp_begin" -H "Content-Type: application/json" -d '{}'); check "account security needs a sign-in" "$r" "Sign in"
 
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"

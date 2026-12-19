@@ -10,6 +10,9 @@ namespace License\Services;
  * never sent to a browser, never logged): consumer_key, consumer_secret, shortcode (the store / head office number
  * Daraja gives a till), till (the till number customers pay), passkey. environment: 'live' (default) or 'sandbox'.
  *
+ * The Dynamic QR (qrCode): a QR picture the customer scans with the M-Pesa app, with the till and the amount filled in.
+ * Safaricom may give it its own app keys (qr_consumer_key / qr_consumer_secret); without them the main keys are used.
+ *
  * Nothing Safaricom's callback says is trusted on its own: a payment counts only when Safaricom answers our own
  * question (the STK query) that this exact prompt was paid. The callback only tells us when to ask.
  */
@@ -21,6 +24,9 @@ class Daraja
     private string $till;
     private string $passkey;
     private string $baseUrl;
+    private string $qrKey;
+    private string $qrSecret;
+    private string $merchantName;
 
     public function __construct(array $config)
     {
@@ -35,6 +41,60 @@ class Daraja
             $base = ($d['environment'] ?? 'live') === 'sandbox' ? 'https://sandbox.safaricom.co.ke' : 'https://api.safaricom.co.ke';
         }
         $this->baseUrl = rtrim($base, '/');
+        $qrKey = trim((string) ($d['qr_consumer_key'] ?? ''));
+        $qrSecret = trim((string) ($d['qr_consumer_secret'] ?? ''));
+        // both or neither: half a pair would only ever be refused
+        [$this->qrKey, $this->qrSecret] = $qrKey !== '' && $qrSecret !== '' ? [$qrKey, $qrSecret] : [$this->key, $this->secret];
+        $name = trim((string) preg_replace('/[^\p{L}\p{N} .&\'-]+/u', '', (string) ($d['merchant_name'] ?? '')));
+        $this->merchantName = mb_substr($name !== '' ? $name : 'NexaPOS', 0, 22);
+    }
+
+    /** The settings the QR code still needs (names only). @return list<string> */
+    public function qrMissing(): array
+    {
+        $missing = [];
+        foreach (['qr_consumer_key (or consumer_key)' => $this->qrKey, 'qr_consumer_secret (or consumer_secret)' => $this->qrSecret, 'till' => $this->till] as $name => $value) {
+            if ($value === '') {
+                $missing[] = $name;
+            }
+        }
+        return $missing;
+    }
+
+    public function qrConfigured(): bool
+    {
+        return $this->qrMissing() === [];
+    }
+
+    /** Whether the QR code has its own keys (then its token is kept apart from the prompt's). */
+    public function qrHasOwnKeys(): bool
+    {
+        return $this->qrKey !== $this->key || $this->qrSecret !== $this->secret;
+    }
+
+    /**
+     * A Dynamic QR code (PNG bytes) for paying [$shillings] to the till ("BG", Buy Goods); null when Safaricom refuses
+     * or cannot be reached.
+     */
+    public function qrCode(int $shillings, string $reference, ?string $token): ?string
+    {
+        if ($token === null || $shillings < 1) {
+            return null;
+        }
+        [$status, $data] = $this->call('/mpesa/qrcode/v1/generate', [
+            'MerchantName' => $this->merchantName,
+            'RefNo' => substr($reference, 0, 12),
+            'Amount' => $shillings,
+            'TrxCode' => 'BG',
+            'CPI' => $this->till,
+            'Size' => '300',
+        ], $token);
+        $png = is_string($data['QRCode'] ?? null) ? base64_decode($data['QRCode'], true) : false;
+        if ($status === 200 && is_string($png) && str_starts_with($png, "\x89PNG\r\n\x1a\n") && strlen($png) < 500000) {
+            return $png;
+        }
+        error_log('[nexapos_license] Daraja QR refused (HTTP ' . $status . ', ' . substr((string) ($data['errorCode'] ?? $data['ResponseCode'] ?? ''), 0, 40) . ': ' . substr((string) ($data['errorMessage'] ?? $data['ResponseDescription'] ?? ''), 0, 160) . ')');
+        return null;
     }
 
     /** The names of the settings still missing (never their values), for the owner's admin page. @return list<string> */
@@ -126,12 +186,13 @@ class Daraja
     }
 
     /** A fresh access token (they last an hour); null when Safaricom cannot be reached or refuses the keys. */
-    public function newToken(): ?array
+    public function newToken(bool $forQr = false): ?array
     {
+        [$key, $secret] = $forQr ? [$this->qrKey, $this->qrSecret] : [$this->key, $this->secret];
         $ch = curl_init($this->baseUrl . '/oauth/v1/generate?grant_type=client_credentials');
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => ['Authorization: Basic ' . base64_encode($this->key . ':' . $this->secret), 'Accept: application/json'],
+            CURLOPT_HTTPHEADER => ['Authorization: Basic ' . base64_encode($key . ':' . $secret), 'Accept: application/json'],
             CURLOPT_CONNECTTIMEOUT => 8,
             CURLOPT_TIMEOUT => 20,
         ]);
