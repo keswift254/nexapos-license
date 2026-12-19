@@ -709,6 +709,37 @@ async function setLicenseExpiry() {
   }
 }
 
+/** Owner, 2026-12-19: an expiring license made never-expiring (set_expiry does the other way round). */
+async function setLicenseNeverExpires() {
+  const code = document.getElementById('setExpiryCode').value.trim();
+  document.getElementById('setExpiryMsg').className = 'msg';
+  if (!code) {
+    showMsg('setExpiryMsg', 'Enter the activated license code.', false);
+    return;
+  }
+  if (!confirm(`Make license ${code.toUpperCase()} never expire?\n\nThis takes away its current end date.`)) return;
+
+  const btn = document.getElementById('setNeverExpiresBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetch(serverUrl() + '?action=set_never_expires', {
+      method: 'POST',
+      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      showMsg('setExpiryMsg', data.unchanged ? 'This license already never expires.' : 'Done - this license now never expires.', true);
+    } else {
+      showMsg('setExpiryMsg', data.message || 'Could not change that license.', false);
+    }
+  } catch (e) {
+    showMsg('setExpiryMsg', 'Could not reach the license server: ' + e, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ---- Customers and purchases -------------------------------------------------
 // Everything below builds its rows with textContent, never innerHTML: emails and
 // device IDs are typed into the app by whoever installs it, so they are not
@@ -1360,6 +1391,7 @@ async function publishVersion() {
   on('unrevokeBtn', 'click', function (event) { unrevokeLicense(); });
   on('extendBtn', 'click', function (event) { extendLicense(); });
   on('setExpiryBtn', 'click', function (event) { setLicenseExpiry(); });
+  on('setNeverExpiresBtn', 'click', function (event) { setLicenseNeverExpires(); });
   on('findQuery', 'keydown', function (event) { if (event.key === 'Enter') findCustomer(); });
   on('findBtn', 'click', function (event) { findCustomer(); });
   on('moveBtn', 'click', function (event) { moveLicense(); });

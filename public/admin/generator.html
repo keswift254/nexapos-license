@@ -256,13 +256,14 @@
   </div>
 
   <div class="card" id="setExpiryCard">
-    <div class="card-title"><span class="emoji">📅</span> Change a license expiry date</div>
+    <div class="card-title"><span class="emoji">📅</span> Change a license term</div>
     <label for="setExpiryCode">Activated license code</label>
-    <input id="setExpiryCode" placeholder="the activated code to correct">
+    <input id="setExpiryCode" placeholder="the activated code to change">
     <label for="setExpiryDate">New expiry date and time (your local time)</label>
     <input id="setExpiryDate" type="datetime-local">
     <button id="setExpiryBtn">Change expiry date</button>
-    <div class="hint" style="margin-top:10px">This replaces the current end date exactly and can shorten or extend access. For a normal renewal, use Extend a license above.</div>
+    <button id="setNeverExpiresBtn" class="secondary" type="button">Make it never expire</button>
+    <div class="hint" style="margin-top:10px"><b>Change expiry date</b> replaces the end date exactly - it can shorten or extend access, and gives a never-expiring license an end date. <b>Make it never expire</b> takes the end date away. The device learns either on its next check. For a normal renewal, use Extend a license above.</div>
     <div class="msg" id="setExpiryMsg"></div>
   </div>
 
@@ -410,6 +411,6 @@
     <div class="msg" id="recoveryMsg"></div>
     <input id="recoveryPassword" readonly aria-label="One-time support password" hidden>
   </div>
-<script src="generator.js?v=3"></script>
+<script src="generator.js?v=4"></script>
 </body>
 </html>

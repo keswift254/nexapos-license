@@ -1009,6 +1009,41 @@ if ($action === 'set_expiry' && $method === 'POST') {
 }
 
 /**
+ * Admin (owner, 2026-12-19): turns an activated license that has an end date into one that never expires. The other way
+ * round - a never-expiring license given an end date - is set_expiry above. A free trial cannot be made a license this
+ * way (it would stay a trial, cash sales only): issue a real license instead. The app learns it on its next check and
+ * counts as never expiring from then on (its saved end date is cleared).
+ */
+if ($action === 'set_never_expires' && $method === 'POST') {
+    requireAdmin($licenseConfig);
+    $body = requestBody();
+    $code = strtoupper(trim((string) ($body['code'] ?? '')));
+    if ($code === '') {
+        jsonResponse(['success' => false, 'message' => 'code is required.'], 422);
+    }
+    $stmt = $pdo->prepare('SELECT id, activated_at, revoked, valid_until FROM license_keys WHERE code = ?');
+    $stmt->execute([$code]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        jsonResponse(['success' => false, 'message' => 'No license key with that code.'], 404);
+    }
+    if ($row['activated_at'] === null) {
+        jsonResponse(['success' => false, 'message' => 'This key has not been activated yet - it has no license expiry to change.'], 422);
+    }
+    if ((int) $row['revoked'] === 1) {
+        jsonResponse(['success' => false, 'message' => 'This key has been revoked. Unrevoke it before changing its expiry.'], 422);
+    }
+    if (isset(Trials::trialKeyIds($pdo, [(int) $row['id']])[(int) $row['id']])) {
+        jsonResponse(['success' => false, 'message' => 'This is a free trial. Issue a real license instead.'], 422);
+    }
+    if ($row['valid_until'] === null) {
+        jsonResponse(['success' => true, 'valid_until' => null, 'never_expires' => true, 'unchanged' => true]);
+    }
+    $pdo->prepare('UPDATE license_keys SET valid_until = NULL, valid_days = NULL WHERE code = ?')->execute([$code]);
+    jsonResponse(['success' => true, 'valid_until' => null, 'never_expires' => true]);
+}
+
+/**
  * Public - the app checks this (piggybacking on its existing periodic
  * sync timer, see nexapos_mobile's UpdateService) to see if a newer
  * build exists. No auth: version metadata isn't sensitive, and every

@@ -757,6 +757,21 @@ r=$(adm set_expiry "{\"code\":\"$EDITABLE\",\"valid_until\":\"2031-04-05T06:07:0
 check "set_expiry: succeeds" "$(jget "$r" success)" "true"
 check "set_expiry: normalizes the instant to UTC" "$(jget "$r" valid_until)" "2031-04-05 03:07:08"
 check "set_expiry: database holds the exact corrected instant" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE code='$EDITABLE';")" "2031-04-05 03:07:08"
+# owner, 2026-12-19: an expiring license made never-expiring, then given an end date again
+r=$(curl -s -X POST "$LI?action=set_never_expires" -H "Content-Type: application/json" -d "{\"code\":\"$EDITABLE\"}")
+check "set_never_expires: needs the admin secret" "$r" "Invalid or missing admin secret"
+r=$(adm set_never_expires '{}'); check "set_never_expires: needs a code" "$r" "code is required"
+r=$(adm set_never_expires '{"code":"NO-SUCH-KEY"}'); check "set_never_expires: unknown key is clear" "$r" "No license key"
+r=$(adm set_never_expires "{\"code\":\"$UNUSED\"}"); check "set_never_expires: unused key is refused" "$r" "not been activated"
+r=$(adm set_never_expires "{\"code\":\"$EDITABLE\"}")
+check "set_never_expires: succeeds" "$(jget "$r" success)/$(jget "$r" never_expires)/$(jget "$r" unchanged)" "true/true/"
+check "DB: no end date and no duration any more" "$(sql "SELECT CONCAT(IFNULL(valid_until,'NULL'),'|',IFNULL(valid_days,'NULL')) FROM $DB.license_keys WHERE code='$EDITABLE';")" "NULL|NULL"
+TOK_EDIT=$(sql "SELECT device_id FROM $DB.license_keys WHERE code='$EDITABLE';")
+st=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":[\"$TOK_EDIT\"]}")
+check "license_status: the device now has a never-expiring license" "$st" '"never_expires":true'
+r=$(adm set_never_expires "{\"code\":\"$EDITABLE\"}"); check "set_never_expires: twice is harmless" "$(jget "$r" success)/$(jget "$r" unchanged)" "true/true"
+r=$(adm set_expiry "{\"code\":\"$EDITABLE\",\"valid_until\":\"2032-01-02T03:04:05Z\"}")
+check "set_expiry: a never-expiring license gets an end date again" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE code='$EDITABLE';")" "2032-01-02 03:04:05"
 # a revoked license, and one nobody has used yet
 sql "UPDATE $DB.license_keys SET revoked = 1 WHERE code='$CODE2';"
 r=$(adm transfer_license "{\"code\":\"$CODE2\",\"new_device_id\":\"dev-x-$TS\"}")
@@ -809,6 +824,9 @@ check "trial: ends 3 hours from now (server clock)" "$(sql "SELECT TIMESTAMPDIFF
 check "trial: valid_until is what the key says" "$(jget "$r" valid_until)" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE device_id='$T1';")"
 check "DB: one TRIAL- key, bound, activated, not 'never expires'" "$(sql "SELECT CONCAT(COUNT(*),'|',MIN(code LIKE 'TRIAL-%'),'|',MIN(activated_at IS NOT NULL),'|',MIN(valid_days),'|',MIN(valid_until IS NOT NULL)) FROM $DB.license_keys WHERE device_id='$T1';")" "1|1|1|0|1"
 check "DB: the trial is recorded with the machine key, platform and address" "$(sql "SELECT CONCAT(machine_hash,'|',platform,'|',ip_address) FROM $DB.license_trials WHERE device_id='$T1';")" "$MKA|android|127.0.0.1"
+TCODE=$(sql "SELECT code FROM $DB.license_keys WHERE device_id='$T1';")
+r=$(adm set_never_expires "{\"code\":\"$TCODE\"}"); check "set_never_expires: a free trial is refused" "$r" "free trial"
+check "DB: the trial still ends" "$(sql "SELECT valid_until IS NOT NULL FROM $DB.license_keys WHERE device_id='$T1';")" "1"
 v=$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1")
 check "verify: the trial token is valid and says trial" "$(jget "$v" valid)/$(jget "$v" trial)" "true/true"
 r=$(post start_trial "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
