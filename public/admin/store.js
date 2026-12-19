@@ -1,15 +1,12 @@
 // NexaPOS shop admin (2026-12-19): the owner's page for the nexapos.cc shop - orders (the owner sets every status, writes
 // the payment details of a confirmed request and notes to the customer), products with photos (add, edit, hide,
-// delete), reviews (hide or delete) and customers. Talks only to this licence server with the admin secret, which it
-// shares with the device dashboard (same saved sign-in). Everything from the server is put on the page as text, never
+// delete), reviews (hide or delete) and customers. Talks only to this licence server, signed in with admin-auth.js
+// (email + password + authenticator code; the session is shared with the device dashboard). Everything from the server is put on the page as text, never
 // as HTML, and no control has an inline handler (the page runs under a CSP without inline script).
 'use strict';
 
 const API = new URL('../index.php', location.href).href;
 const SHOP_URL = 'https://nexapos.cc/shop/';
-const ADMIN_SECRET_KEY = 'nexapos.dashboard.adminSecret';   // the device dashboard's saved sign-in
-const ADMIN_SECRET_TTL_MS = 20 * 60 * 1000;
-const ADMIN_SECRET_LONG_TTL_MS = 12 * 3600 * 1000;
 const MAX_PHOTOS = 8;
 const PHOTO_SIDE = 1600;
 
@@ -87,7 +84,7 @@ function imageUrl(id) { return API + '?action=store_image&id=' + encodeURICompon
 function privatePhoto(id) {
   const img = el('img', { alt: 'Review photo' });
   const link = el('a', { target: '_blank', rel: 'noopener' }, [img]);
-  fetch(API + '?action=store_admin_image&id=' + encodeURIComponent(id), { headers: { 'X-Admin-Secret': adminSecret() }, cache: 'no-store' })
+  NexaAdmin.fetch(API + '?action=store_admin_image&id=' + encodeURIComponent(id))
     .then((res) => (res.ok ? res.blob() : null))
     .then((blob) => {
       if (!blob) { img.alt = 'Photo not found'; return; }
@@ -99,53 +96,20 @@ function privatePhoto(id) {
 }
 function pill(status, words) { return el('span', { class: 'pill ' + status, text: words || STATUS_LABEL[status] || status }); }
 
-// ---- the admin secret ----------------------------------------------------------------------------------------------------
-function adminSecret() { return document.getElementById('adminSecret').value.trim(); }
-function restoreAdminSecret() {
-  try {
-    const raw = localStorage.getItem(ADMIN_SECRET_KEY);
-    if (!raw) return false;
-    const { secret, savedAt, keep } = JSON.parse(raw);
-    const ttl = keep === true ? ADMIN_SECRET_LONG_TTL_MS : ADMIN_SECRET_TTL_MS;
-    if (!secret || typeof savedAt !== 'number' || Date.now() - savedAt >= ttl) {
-      localStorage.removeItem(ADMIN_SECRET_KEY);
-      return false;
-    }
-    document.getElementById('adminSecret').value = secret;
-    document.getElementById('keepSignedIn').checked = keep === true;
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-function saveAdminSecret(secret) {
-  try {
-    const keep = document.getElementById('keepSignedIn').checked === true;
-    localStorage.setItem(ADMIN_SECRET_KEY, JSON.stringify({ secret, savedAt: Date.now(), keep }));
-  } catch (e) {
-    // localStorage unavailable: the secret just won't survive a reload
-  }
-}
-function signOut() {
-  try { localStorage.removeItem(ADMIN_SECRET_KEY); } catch (e) { /* nothing saved */ }
-  document.getElementById('adminSecret').value = '';
-  location.reload();
-}
+// ---- signed in (admin-auth.js) --------------------------------------------------------------------------------------------
+/** Truthy once signed in. */
+function adminSecret() { return window.NexaAdmin && NexaAdmin.signedIn() ? 'session' : ''; }
+function signOut() { NexaAdmin.signOut(); }
 
 /** One call: resolves the JSON answer, or {success:false, message} (also for no connection). */
 async function api(action, body, query) {
   const params = new URLSearchParams(Object.assign({ action }, query || {}));
-  const headers = { 'X-Admin-Secret': adminSecret() };
+  const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   try {
-    const res = await fetch(API + '?' + params.toString(), { method: body !== undefined ? 'POST' : 'GET', headers, body: body !== undefined ? JSON.stringify(body) : undefined, cache: 'no-store' });
+    const res = await NexaAdmin.fetch(API + '?' + params.toString(), { method: body !== undefined ? 'POST' : 'GET', headers, body: body !== undefined ? JSON.stringify(body) : undefined });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 || res.status === 403) {
-      document.body.classList.remove('signed-in');
-      say('loadMsg', 'err', data.message || 'That admin secret was not accepted.');
-      return { success: false, message: data.message || 'Sign in again.' };
-    }
-    if (data && data.success) saveAdminSecret(adminSecret());
+    if (res.status === 401) return { success: false, message: data.message || 'Sign in again.' };   // (NexaAdmin.fetch shows the sign-in again)
     return data && typeof data === 'object' ? data : { success: false, message: 'The server gave an odd answer.' };
   } catch (e) {
     return { success: false, message: 'No connection to the licence server. Check the internet and try again.' };
@@ -154,12 +118,9 @@ async function api(action, body, query) {
 
 // ---- signing in, overview ----------------------------------------------------------------------------------------------
 async function signIn() {
-  if (!adminSecret()) { say('loadMsg', 'err', 'Enter the admin secret first.'); return; }
-  const button = document.getElementById('loadBtn');
-  button.disabled = true;
+  if (!adminSecret()) return;
   say('loadMsg', '', '');
   const data = await api('store_admin_overview');
-  button.disabled = false;
   if (!data.success) { say('loadMsg', 'err', data.message || 'Could not sign in.'); return; }
   document.body.classList.add('signed-in');
   drawOverview(data);
@@ -1050,8 +1011,6 @@ async function checkMpesa() {
 // ---- wiring (no inline handlers: the page's CSP refuses them) -----------------------------------------------------------
 (function wireControls() {
   function on(id, type, handler) { document.getElementById(id).addEventListener(type, handler); }
-  on('loadBtn', 'click', function (event) { signIn(); });
-  on('adminSecret', 'keydown', function (event) { if (event.key === 'Enter') signIn(); });
   on('signOutBtn', 'click', function (event) { signOut(); });
   on('refreshBtn', 'click', function (event) { refresh(); });
   on('tillShowBtn', 'click', function (event) { showTillPhones(); });
@@ -1123,4 +1082,5 @@ async function checkMpesa() {
 })();
 
 fillOrderFilter();
-if (restoreAdminSecret()) signIn();
+// Signed in (now, or already by the session cookie): load the page.
+NexaAdmin.start({ mount: document.getElementById('nxAuth'), onSignedIn: signIn });

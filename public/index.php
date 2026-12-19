@@ -22,6 +22,7 @@ use License\Services\Paystack;
 use License\Services\Plans;
 use License\Services\Purchases;
 use License\Services\Recovery;
+use License\Services\AdminAuth;
 use License\Services\Daraja;
 use License\Services\Store;
 use License\Services\TrialRefused;
@@ -144,13 +145,77 @@ function headerValue(string $name): string
     return '';
 }
 
+/**
+ * The admin: (2026-12-20) the signed-in owner of an admin page (session cookie + the X-NexaPOS-Admin header, which only
+ * the admin pages' own requests carry), or - for servers calling servers, and in a browser only until the admin sign-in
+ * is set up - the admin secret. Once an admin account exists the secret works for license_status alone (the sync
+ * server's licence check), so a secret seen or saved in a browser opens nothing else.
+ */
 function requireAdmin(array $licenseConfig): void
 {
+    global $action;
+    $auth = adminAuth();
+    if (adminPageRequest()) {
+        $user = $auth->sessionUser(adminToken());
+        if ($user !== null) {
+            $GLOBALS['adminUser'] = $user;
+            return;
+        }
+    }
     $secret = trim(headerValue('X-Admin-Secret'));
     $expected = (string) $licenseConfig['admin_secret'];
-    if ($expected === '' || !hash_equals($expected, $secret)) {
-        jsonResponse(['success' => false, 'message' => 'Invalid or missing admin secret.'], 401);
+    if ($secret !== '' && $expected !== '' && hash_equals($expected, $secret)) {
+        if (!$auth->accountsExist() || $action === 'license_status') {
+            return;
+        }
+        jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'The admin secret no longer opens the admin pages: sign in with your email, password and authenticator code.'], 401);
     }
+    jsonResponse(['success' => false, 'signed_out' => true, 'message' => $auth->accountsExist() ? 'Sign in again.' : 'Invalid or missing admin secret.'], 401);
+}
+
+function adminAuth(): AdminAuth
+{
+    static $auth = null;
+    if ($auth === null) {
+        global $pdo, $licenseConfig;
+        $auth = new AdminAuth($pdo, $licenseConfig, __DIR__ . '/../config/admin-reset.flag');
+    }
+    return $auth;
+}
+
+/** Only the admin pages' own requests carry it: a page on another site cannot (the CORS answer does not allow it). */
+function adminPageRequest(): bool
+{
+    return headerValue('X-NexaPOS-Admin') === '1';
+}
+
+function httpsRequest(): bool
+{
+    $https = strtolower((string) ($_SERVER['HTTPS'] ?? ''));
+    return ($https !== '' && $https !== 'off') || (string) ($_SERVER['SERVER_PORT'] ?? '') === '443';
+}
+
+/** "__Host-" on https: only this host, Secure, path / - a cookie no other site or subdomain can set. */
+function adminCookieName(): string
+{
+    return httpsRequest() ? AdminAuth::COOKIE_SECURE : AdminAuth::COOKIE_PLAIN;
+}
+
+function adminToken(): string
+{
+    $token = $_COOKIE[adminCookieName()] ?? '';
+    return is_string($token) ? $token : '';
+}
+
+function setAdminCookie(string $token, bool $keep): void
+{
+    setcookie(adminCookieName(), $token, ['expires' => $keep ? time() + AdminAuth::MAX_SECONDS : 0, 'path' => '/',
+        'secure' => httpsRequest(), 'httponly' => true, 'samesite' => 'Strict']);
+}
+
+function clearAdminCookie(): void
+{
+    setcookie(adminCookieName(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => httpsRequest(), 'httponly' => true, 'samesite' => 'Strict']);
 }
 
 set_exception_handler(function (\Throwable $e): void {
@@ -182,6 +247,122 @@ header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Secre
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 if ($method === 'OPTIONS') {
     http_response_code(204);
+    exit;
+}
+
+// ---- signing in to the admin pages (2026-12-20) ---------------------------------------------------------------------
+// Every one needs the X-NexaPOS-Admin header (only the admin pages send it), so no other site can drive them.
+if (str_starts_with($action, 'admin_auth_')) {
+    if (!adminPageRequest()) {
+        jsonResponse(['success' => false, 'message' => 'Open the admin page.'], 403);
+    }
+    $auth = adminAuth();
+    $agent = mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 200);
+    $answer = null;
+    if ($action === 'admin_auth_status' && $method === 'GET') {
+        $answer = $auth->status(adminToken());
+    } elseif ($method === 'POST' && in_array($action, ['admin_auth_setup_begin', 'admin_auth_setup_confirm', 'admin_auth_sign_in', 'admin_auth_sign_out'], true)) {
+        $body = requestBody();
+        if ($action === 'admin_auth_setup_begin') {
+            $answer = $auth->setupBegin($body, callerIp());
+        } elseif ($action === 'admin_auth_setup_confirm' || $action === 'admin_auth_sign_in') {
+            $answer = $action === 'admin_auth_sign_in' ? $auth->signIn($body, callerIp(), $agent) : $auth->setupConfirm($body, callerIp(), $agent);
+            if (($answer[0]['success'] ?? false) === true) {
+                setAdminCookie((string) $answer[0]['token'], ($answer[0]['keep'] ?? false) === true);
+                unset($answer[0]['token']); // the page never sees it: the HttpOnly cookie carries it
+            }
+        } else {
+            $answer = $auth->signOut(adminToken());
+            clearAdminCookie();
+        }
+    } elseif ($method === 'POST' && in_array($action, ['admin_auth_sign_out_everywhere', 'admin_auth_backup_codes', 'admin_auth_password', 'admin_auth_phone_begin', 'admin_auth_phone_confirm'], true)) {
+        $user = $auth->sessionUser(adminToken());
+        if ($user === null) {
+            jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'Sign in again.'], 401);
+        }
+        $body = requestBody();
+        $answer = match ($action) {
+            'admin_auth_sign_out_everywhere' => $auth->signOutEverywhere($user),
+            'admin_auth_backup_codes' => $auth->newBackupCodes($user, $body),
+            'admin_auth_password' => $auth->changePassword($user, $body, adminToken()),
+            'admin_auth_phone_begin' => $auth->authenticatorBegin($user, $body),
+            'admin_auth_phone_confirm' => $auth->authenticatorConfirm($user, $body),
+        };
+        if ($action === 'admin_auth_sign_out_everywhere') {
+            clearAdminCookie();
+        }
+    }
+    if ($answer === null) {
+        jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);
+    }
+    jsonResponse($answer[0], $answer[1]);
+}
+
+// The admin pages reach the sync server through here, so the admin secret stays on the servers: the signed-in owner,
+// a fixed list of the sync server's admin actions, the answer passed back as it came (JSON, or a support photo).
+if ($action === 'admin_platform' && ($method === 'GET' || $method === 'POST')) {
+    requireAdmin($licenseConfig);
+    $do = (string) ($_GET['do'] ?? '');
+    $allowed = ['list_all_devices', 'admin_list_support_tickets', 'admin_support_thread', 'admin_support_attachment', 'admin_support_react',
+        'admin_support_reply', 'admin_close_support_ticket', 'admin_revoke_device', 'admin_revoke_shop', 'admin_license_report',
+        'admin_license_check', 'admin_license_settings'];
+    if (!in_array($do, $allowed, true)) {
+        jsonResponse(['success' => false, 'message' => 'That is not something the admin pages ask the sync server.'], 404);
+    }
+    $query = ['action' => $do];
+    foreach ($_GET as $key => $value) {
+        if ($key === 'action' || $key === 'do') {
+            continue;
+        }
+        if (!is_string($key) || !is_string($value) || preg_match('/^[a-z_]{1,40}$/', $key) !== 1 || strlen($value) > 200) {
+            jsonResponse(['success' => false, 'message' => 'Bad request.'], 422);
+        }
+        $query[$key] = $value;
+    }
+    $payload = $method === 'POST' ? (string) file_get_contents('php://input') : '';
+    if (strlen($payload) > 30 * 1024 * 1024) {
+        jsonResponse(['success' => false, 'message' => 'Too large.'], 413);
+    }
+    $base = (string) $licenseConfig['platform_base_url'];
+    $ch = curl_init($base . (str_contains($base, '?') ? '&' : '?') . http_build_query($query));
+    $headers = ['X-Admin-Secret: ' . (string) $licenseConfig['admin_secret'], 'Accept: application/json, image/*'];
+    if ($method === 'POST') {
+        $headers[] = 'Content-Type: application/json';
+    }
+    $answerType = '';
+    curl_setopt_array($ch, [
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 60,
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HEADERFUNCTION => function ($handle, string $line) use (&$answerType): int {
+            if (stripos($line, 'Content-Type:') === 0) {
+                $answerType = strtolower(trim(substr($line, 13)));
+            }
+            return strlen($line);
+        },
+    ]);
+    if ($method === 'POST') {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+    }
+    $answer = curl_exec($ch);
+    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    if (!is_string($answer) || $status === 0) {
+        jsonResponse(['success' => false, 'message' => 'The sync server did not answer. Try again.'], 502);
+    }
+    $type = preg_match('#^image/(jpeg|png|webp|gif)\b#', $answerType, $m) === 1 ? 'image/' . $m[1] : 'application/json';
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    http_response_code($status >= 200 && $status < 600 ? $status : 502);
+    header('Content-Type: ' . $type);
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, max-age=0');
+    header('X-LiteSpeed-Cache-Control: no-cache');
+    echo $answer;
     exit;
 }
 

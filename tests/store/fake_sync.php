@@ -33,6 +33,18 @@ if (($_SERVER['HTTP_X_ADMIN_SECRET'] ?? '') !== (string) getenv('FAKE_SYNC_SECRE
 }
 $action = (string) ($_GET['action'] ?? '');
 $shopId = (int) ($_GET['shop_id'] ?? $body['shop_id'] ?? 0);
+// (2026-12-20) two of the dashboard's actions, for the admin pages' pass-through (tests/admin_auth/run.sh)
+if ($action === 'list_all_devices') {
+    $out(['success' => true, 'devices' => [['device_id' => 'dev-1', 'device_label' => 'Till 1']], 'echo' => ['method' => $_SERVER['REQUEST_METHOD'], 'q' => $_GET['q'] ?? null]]);
+}
+if ($action === 'admin_support_reply') {
+    $out(['success' => true, 'echo' => ['method' => $_SERVER['REQUEST_METHOD'], 'body' => $body]]);
+}
+if ($action === 'admin_support_attachment') {
+    header('Content-Type: image/png');
+    echo base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMAAAA0IAQH3pXFYAAAAAElFTkSuQmCC');
+    exit;
+}
 $view = static fn (array $p): array => array_diff_key($p, ['shop_id' => 1]);
 
 if ($action === 'store_inbox_shops') {

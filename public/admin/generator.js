@@ -5,9 +5,9 @@ async function supportRecovery(action) {
   password.hidden = true;
   password.value = '';
   try {
-    const response = await fetch(serverUrl() + '?action=' + action, {
+    const response = await NexaAdmin.fetch(serverUrl() + '?action=' + action, {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: deviceId }),
     });
     const data = await response.json();
@@ -21,19 +21,9 @@ async function supportRecovery(action) {
 }
 let countdownInterval = null;
 
-// Defaults to wherever this page is actually being served from (local
-// XAMPP or the live Render deployment) rather than a hardcoded
-// localhost URL, so the same file works correctly either way without
-// editing. On production, the field is pinned to the live license API.
-if (location.protocol === 'http:' || location.protocol === 'https:') {
-  document.getElementById('serverUrl').value = location.origin + '/index.php';
-}
-// The production generator must only edit the production license database.
-// An old value pasted into this field can make a successful save go to a
-// different deployment while live clients continue reading NameCrane.
-if (location.hostname === 'license.nexapos.cc') {
-  document.getElementById('serverUrl').readOnly = true;
-}
+// (2026-12-20) Signing in: admin-auth.js (email + password + authenticator code). The page only ever talks to the licence
+// server it is served from, so a save can never go to another deployment.
+NexaAdmin.start({ mount: document.getElementById('nxAuth') });
 loadSuggestedVersion();
 
 // Bumps just the last dotted segment ("1.0.1" -> "1.0.2") - the common
@@ -180,7 +170,7 @@ function togglePatchPublish() {
 async function loadSuggestedVersion() {
   const field = document.getElementById('publishVersion');
   try {
-    const res = await fetch(serverUrl() + '?action=latest_version');
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=latest_version');
     const data = await res.json();
     field.value = data.success && data.version ? suggestedNextVersion(data.version) : '1.0.0';
     setSuggestedDownloadUrls(field.value);
@@ -451,13 +441,11 @@ const PATCH_PUBLISH_FILES = [
 ];
 
 function serverUrl() {
-  if (location.hostname === 'license.nexapos.cc') {
-    return location.origin + '/index.php';
-  }
-  return document.getElementById('serverUrl').value.trim();
+  return new URL('../index.php', location.href).href;
 }
+/** Truthy once signed in. */
 function adminSecret() {
-  return document.getElementById('adminSecret').value.trim();
+  return window.NexaAdmin && NexaAdmin.signedIn() ? 'session' : '';
 }
 function expiryMinutes() {
   const preset = document.getElementById('expiryPreset').value;
@@ -490,9 +478,9 @@ async function generateKey() {
   document.getElementById('generateMsg').className = 'msg';
   try {
     const days = durationDays();
-    const res = await fetch(serverUrl() + '?action=issue', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=issue', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expiry_minutes: expiryMinutes(), license_duration_days: days }),
     });
     const data = await res.json();
@@ -605,9 +593,9 @@ async function revokeKey() {
   if (!code) return;
   document.getElementById('revokeMsg').className = 'msg';
   try {
-    const res = await fetch(serverUrl() + '?action=revoke', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=revoke', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
     });
     const data = await res.json();
@@ -628,9 +616,9 @@ async function unrevokeLicense() {
   btn.disabled = true;
   showMsg('unrevokeMsg', 'Restoring - this can take up to a minute if the platform server is waking up…', true);
   try {
-    const res = await fetch(serverUrl() + '?action=unrevoke', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=unrevoke', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: deviceId }),
     });
     const data = await res.json();
@@ -657,9 +645,9 @@ async function extendLicense() {
     return;
   }
   try {
-    const res = await fetch(serverUrl() + '?action=extend', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=extend', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code, extra_days: extraDays }),
     });
     const data = await res.json();
@@ -691,9 +679,9 @@ async function setLicenseExpiry() {
   const btn = document.getElementById('setExpiryBtn');
   btn.disabled = true;
   try {
-    const res = await fetch(serverUrl() + '?action=set_expiry', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=set_expiry', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code, valid_until: expiry.toISOString() }),
     });
     const data = await res.json();
@@ -722,9 +710,9 @@ async function setLicenseNeverExpires() {
   const btn = document.getElementById('setNeverExpiresBtn');
   btn.disabled = true;
   try {
-    const res = await fetch(serverUrl() + '?action=set_never_expires', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=set_never_expires', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
     });
     const data = await res.json();
@@ -756,9 +744,9 @@ function isPast(s) { return !!s && new Date(String(s).replace(' ', 'T') + 'Z').g
 function listTitle(text) { return node('div', 'list-title', text); }
 
 async function adminCall(action, body) {
-  const options = { cache: 'no-store', headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' } };
+  const options = { cache: 'no-store', headers: { 'Content-Type': 'application/json' } };
   if (body) { options.method = 'POST'; options.body = JSON.stringify(body); }
-  const res = await fetch(serverUrl() + '?action=' + action, options);
+  const res = await NexaAdmin.fetch(serverUrl() + '?action=' + action, options);
   return res.json();
 }
 
@@ -1324,9 +1312,9 @@ async function publishVersion() {
     return;
   }
   try {
-    const res = await fetch(serverUrl() + '?action=set_latest_version', {
+    const res = await NexaAdmin.fetch(serverUrl() + '?action=set_latest_version', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         version,
         windows_installer_url: windowsInstallerUrl,

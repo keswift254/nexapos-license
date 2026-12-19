@@ -169,10 +169,11 @@ test('"ago" text that changes at most once a minute, so rows are not rebuilt und
   assert.equal(roughAgo(now - 9 * DAY, now), '9 days ago');
 });
 
-test('the new state is declared before the page loads by itself with a saved secret', () => {
-  const autoLoad = script.indexOf('if (restoreAdminSecret()) loadDashboard();');
+test('the new state is declared before the page loads by itself (already signed in)', () => {
+  const autoLoad = script.indexOf("NexaAdmin.start({ mount: document.getElementById('nxAuth'), onSignedIn: loadDashboard });");
+  assert.ok(autoLoad > 0, 'the start-up load moved');
   for (const name of ['purchases', 'purchasesLoadedAt', 'shopFilter', 'shopSort', 'openShopId', 'autoRefreshPaused', 'lastLoadedAt',
-    'pendingActions', 'SHOP_FILTERS', 'QUIET_MS', 'UNDO_MS', 'lastHtml', 'ADMIN_SECRET_LONG_TTL_MS']) {
+    'pendingActions', 'SHOP_FILTERS', 'QUIET_MS', 'UNDO_MS', 'lastHtml']) {
     const atLet = script.indexOf(NL + 'let ' + name + ' ');
     const atConst = script.indexOf(NL + 'const ' + name + ' ');
     const where = Math.max(atLet, atConst);

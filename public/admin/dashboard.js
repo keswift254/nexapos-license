@@ -31,15 +31,10 @@ const LICENSE_MODE_WORDS = {
   full: 'NexaPOS payments are refused AND the shop\'s devices stop receiving each other\'s changes (their uploads are always kept)',
 };
 
-// Remembered so a page refresh doesn't force retyping the secret, but
-// not kept forever - cleared and re-prompted after ADMIN_SECRET_TTL_MS
-// of inactivity. The window slides forward on every successful load
-// (manual or auto), so it only actually expires once the page has sat
-// idle/closed for a full 20 minutes, not 20 minutes after first entry.
-const ADMIN_SECRET_KEY = 'nexapos.dashboard.adminSecret';
-const ADMIN_SECRET_TTL_MS = 20 * 60 * 1000;
-// "Keep me signed in on this computer": kept for this long since it was last used instead (the same sliding window).
-const ADMIN_SECRET_LONG_TTL_MS = 12 * 3600 * 1000;
+// (2026-12-20) Signing in is admin-auth.js (email + password + authenticator code); the admin secret is no longer typed or
+// kept here. Every request goes to this licence server (NexaAdmin.fetch), which reaches the sync server for the page.
+const PLATFORM_API = 'https://sync.nexapos.cc/index.php';   // only the ?action= part is used: NexaAdmin.fetch routes it
+const LICENSE_API = 'https://license.nexapos.cc/index.php';
 
 // Delete and Revoke are not sent straight away: a note at the bottom counts this long down with an Undo button, and
 // only then is the request sent (scheduleAction). Closing the page before then sends nothing.
@@ -72,8 +67,9 @@ const onlineObservedAt = new Map();
 let tickInterval = null;
 let autoRefreshInterval = null;
 
+/** Truthy once signed in (the old guards ask it before loading). */
 function adminSecret() {
-  return document.getElementById('adminSecret').value.trim();
+  return window.NexaAdmin && NexaAdmin.signedIn() ? 'session' : '';
 }
 function showMsg(id, text) {
   const el = document.getElementById(id);
@@ -88,54 +84,19 @@ function showOk(id, text) {
   el.className = text ? 'msg show ok' : 'msg';
 }
 
-function restoreAdminSecret() {
-  try {
-    const raw = localStorage.getItem(ADMIN_SECRET_KEY);
-    if (!raw) return false;
-    const { secret, savedAt, keep } = JSON.parse(raw);
-    const ttl = keep === true ? ADMIN_SECRET_LONG_TTL_MS : ADMIN_SECRET_TTL_MS;
-    if (!secret || typeof savedAt !== 'number' || Date.now() - savedAt >= ttl) {
-      localStorage.removeItem(ADMIN_SECRET_KEY);
-      return false;
-    }
-    document.getElementById('adminSecret').value = secret;
-    document.getElementById('keepSignedIn').checked = keep === true;
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-function saveAdminSecret(secret) {
-  try {
-    const keep = document.getElementById('keepSignedIn').checked === true;
-    localStorage.setItem(ADMIN_SECRET_KEY, JSON.stringify({ secret, savedAt: Date.now(), keep }));
-  } catch (e) {
-    // localStorage unavailable (private browsing, quota) - not fatal,
-    // just means the secret won't survive a refresh this time.
-  }
-}
-
 async function loadDashboard() {
-  const btn = document.getElementById('loadBtn');
-  const secret = adminSecret();
-  if (!secret) {
-    showMsg('loadMsg', 'Enter the admin secret first.');
-    return;
-  }
+  const btn = document.getElementById('refreshBtn');
+  if (!adminSecret()) return;
   btn.disabled = true;
   showMsg('loadMsg', '');
   try {
-    const platformUrl = document.getElementById('platformUrl').value.trim();
-    const licenseUrl = document.getElementById('licenseUrl').value.trim();
-
     // Support should become usable even when the device or license query is slow.
     refreshSupportTickets();
     refreshLicenseReport();
     refreshPurchases();
     const [devicesRes, licensesRes] = await Promise.all([
-      fetch(platformUrl + '?action=list_all_devices', { headers: { 'X-Admin-Secret': secret } }),
-      fetch(licenseUrl + '?action=list_licenses', { headers: { 'X-Admin-Secret': secret } }),
+      NexaAdmin.fetch(PLATFORM_API + '?action=list_all_devices'),
+      NexaAdmin.fetch(LICENSE_API + '?action=list_licenses'),
     ]);
     const devicesData = await devicesRes.json();
     const licensesData = await licensesRes.json();
@@ -189,7 +150,6 @@ async function loadDashboard() {
 
     deviceRows = [...unassignedEntries, ...orphanedEntries, ...deviceEntries]
       .sort((a, b) => entryCreatedAt(b) - entryCreatedAt(a));
-    saveAdminSecret(secret);
     document.body.classList.add('signed-in');
 
     const loadedAt = new Date();
@@ -217,10 +177,8 @@ async function refreshSupportTickets() {
   if (!secret) return;
   supportRefreshInFlight = true;
   try {
-    const platformUrl = document.getElementById('platformUrl').value.trim();
-    const response = await fetch(platformUrl + '?action=admin_list_support_tickets', {
-      headers: { 'X-Admin-Secret': secret },
-    });
+    const platformUrl = PLATFORM_API;
+    const response = await NexaAdmin.fetch(platformUrl + '?action=admin_list_support_tickets');
     const data = await response.json();
     if (!data.success || !Array.isArray(data.tickets)) {
       throw new Error(data.message || 'Could not load support tickets.');
@@ -639,9 +597,9 @@ const supportPhotoUrls = new Map();
 function supportPhotoUrl(id) {
   if (!supportPhotoUrls.has(id)) {
     const loading = (async () => {
-      const url = new URL(document.getElementById('platformUrl').value.trim());
+      const url = new URL(PLATFORM_API);
       url.search = new URLSearchParams({action:'admin_support_attachment',id:String(id)});
-      const response = await fetch(url, {headers: {'X-Admin-Secret': adminSecret()}});
+      const response = await NexaAdmin.fetch(url);
       if (!response.ok || !(response.headers.get('Content-Type') || '').startsWith('image/')) throw new Error('Photo unavailable');
       return URL.createObjectURL(await response.blob());
     })();
@@ -741,10 +699,10 @@ document.getElementById('ticketDialog').addEventListener('cancel', e => { if (me
 async function reactToMessage(messageId, emoji) {
   if (openTicketId === null) return;
   try {
-    const platformUrl = document.getElementById('platformUrl').value.trim();
-    const res = await fetch(platformUrl + '?action=admin_support_react', {
+    const platformUrl = PLATFORM_API;
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_support_react', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket_id: openTicketId, message_id: messageId, emoji }),
     });
     const data = await res.json();
@@ -829,11 +787,9 @@ async function refreshOpenTicketThread() {
   if (openTicketId === null) return;
   const ticketId = openTicketId;
   const secret = adminSecret();
-  const platformUrl = document.getElementById('platformUrl').value.trim();
+  const platformUrl = PLATFORM_API;
   try {
-    const res = await fetch(platformUrl + '?action=admin_support_thread&ticket_id=' + ticketId, {
-      headers: { 'X-Admin-Secret': secret },
-    });
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_support_thread&ticket_id=' + ticketId);
     const data = await res.json();
     if (openTicketId !== ticketId) return; // closed/switched while this was in flight
     if (!data.success) {
@@ -899,10 +855,10 @@ async function sendTicketReply() {
   showMsg('ticketReplyMsg', '');
   try {
     const secret = adminSecret();
-    const platformUrl = document.getElementById('platformUrl').value.trim();
-    const res = await fetch(platformUrl + '?action=admin_support_reply', {
+    const platformUrl = PLATFORM_API;
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_support_reply', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': secret, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket_id: openTicketId, message, reply_to_id: replyTarget ? replyTarget.id : undefined, attachments: ticketPhotos.map(photo => ({data: photo.data})) }),
     });
     const data = await res.json();
@@ -930,11 +886,11 @@ async function sendTicketReply() {
 async function resolveTicket() {
   if (openTicketId === null) return;
   const secret = adminSecret();
-  const platformUrl = document.getElementById('platformUrl').value.trim();
+  const platformUrl = PLATFORM_API;
   try {
-    const res = await fetch(platformUrl + '?action=admin_close_support_ticket', {
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_close_support_ticket', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': secret, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket_id: openTicketId }),
     });
     const data = await res.json();
@@ -1091,11 +1047,11 @@ function deleteDevice(clientId, label) {
 
 async function sendDeleteDevice(clientId) {
   const secret = adminSecret();
-  const platformUrl = document.getElementById('platformUrl').value.trim();
+  const platformUrl = PLATFORM_API;
   try {
-    const res = await fetch(platformUrl + '?action=admin_revoke_device', {
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_revoke_device', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': secret, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_id: clientId }),
     });
     const data = await res.json();
@@ -1123,11 +1079,11 @@ function revokeShop(shopId, name) {
 
 async function sendRevokeShop(shopId) {
   const secret = adminSecret();
-  const platformUrl = document.getElementById('platformUrl').value.trim();
+  const platformUrl = PLATFORM_API;
   try {
-    const res = await fetch(platformUrl + '?action=admin_revoke_shop', {
+    const res = await NexaAdmin.fetch(platformUrl + '?action=admin_revoke_shop', {
       method: 'POST',
-      headers: { 'X-Admin-Secret': secret, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ shop_id: shopId }),
     });
     const data = await res.json();
@@ -1249,23 +1205,17 @@ function updateRefreshStatus() {
 
 function signOut() {
   if (pendingActions.size && !confirm(`Sign out now? ${pendingActions.size} delete/revoke still counting down will be cancelled.`)) return;
-  try {
-    localStorage.removeItem(ADMIN_SECRET_KEY);
-  } catch (e) {
-    // Nothing saved to remove.
-  }
   for (const action of pendingActions.values()) clearTimeout(action.timer);
   pendingActions.clear();
-  document.getElementById('adminSecret').value = '';
-  location.reload();
+  NexaAdmin.signOut();
 }
 
 async function refreshPurchases() {
   if (!adminSecret() || Date.now() - purchasesLoadedAt < PURCHASES_REFRESH_MS) return;
   purchasesLoadedAt = Date.now();
   try {
-    const licenseUrl = document.getElementById('licenseUrl').value.trim();
-    const res = await fetch(licenseUrl + '?action=list_purchases', { headers: { 'X-Admin-Secret': adminSecret() } });
+    const licenseUrl = LICENSE_API;
+    const res = await NexaAdmin.fetch(licenseUrl + '?action=list_purchases');
     const data = await res.json();
     if (!data.success || !Array.isArray(data.purchases)) throw new Error(data.message || 'no purchases');
     purchases = data.purchases;
@@ -1466,7 +1416,8 @@ window.addEventListener('beforeunload', (event) => {
   if (pendingActions.size) event.preventDefault();
 });
 
-if (restoreAdminSecret()) loadDashboard();
+// Signed in (now, or already by the session cookie): load the page.
+NexaAdmin.start({ mount: document.getElementById('nxAuth'), onSignedIn: loadDashboard });
 
 // ---------------------------------------------------------------------------------------------------------------
 // Licence check: each shop's licence as the licence server knows it, and the enforcement switch
@@ -1474,10 +1425,10 @@ if (restoreAdminSecret()) loadDashboard();
 // Everything below is built with textContent - nothing the server sends is read as HTML.
 
 async function licenseCall(action, method, body) {
-  const platformUrl = document.getElementById('platformUrl').value.trim();
-  const headers = { 'X-Admin-Secret': adminSecret() };
+  const platformUrl = PLATFORM_API;
+  const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
-  const response = await fetch(platformUrl + '?action=' + action, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const response = await NexaAdmin.fetch(platformUrl + '?action=' + action, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const data = await response.json();
   if (!data.success) throw new Error(data.message || 'The licence check did not answer.');
   return data;
@@ -1622,7 +1573,7 @@ function renderLicenseReport() {
 }
 
 async function checkLicensesNow() {
-  if (!adminSecret()) { showMsg('licenseMsg', 'Enter the admin secret and load the dashboard first.'); return; }
+  if (!adminSecret()) { showMsg('licenseMsg', 'Sign in and load the dashboard first.'); return; }
   const btn = document.getElementById('licenseCheckBtn');
   btn.disabled = true;
   licenseBusy = true;
@@ -1643,7 +1594,7 @@ async function checkLicensesNow() {
 }
 
 async function saveLicenseSettings() {
-  if (!adminSecret()) { showMsg('licenseMsg', 'Enter the admin secret and load the dashboard first.'); return; }
+  if (!adminSecret()) { showMsg('licenseMsg', 'Sign in and load the dashboard first.'); return; }
   const mode = document.getElementById('licenseMode').value;
   const graceDays = Number(document.getElementById('licenseGrace').value);
   if (!Number.isInteger(graceDays) || graceDays < 0 || graceDays > 90) { showMsg('licenseMsg', 'Grace days must be a whole number from 0 to 90.'); return; }
@@ -1673,8 +1624,6 @@ async function saveLicenseSettings() {
 // Content-Security-Policy that refuses inline script (see public/.htaccess).
 (function wireControls() {
   function on(id, type, handler) { document.getElementById(id).addEventListener(type, handler); }
-  on('loadBtn', 'click', function (event) { loadDashboard(); });
-  on('adminSecret', 'keydown', function (event) { if (event.key === 'Enter') loadDashboard(); });
   on('pauseBtn', 'click', function (event) { toggleAutoRefresh(); });
   on('signOutBtn', 'click', function (event) { signOut(); });
   on('shopDialogClose', 'click', function (event) { closeShopDialog(); });

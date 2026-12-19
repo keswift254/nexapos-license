@@ -183,7 +183,7 @@
   button.small { width: auto; padding: 5px 12px; font-size: 12px; border-radius: 8px; }
   .empty { color: var(--muted); font-size: 12.5px; }
 </style>
-<link rel="stylesheet" href="admin-glass.css">
+<link rel="stylesheet" href="admin-glass.css?v=20261220.2">
 </head>
 <body class="generator">
   <div class="page-head">
@@ -191,11 +191,10 @@
     <p class="sub">Run this after a customer pays. The code is redeemable for a limited window and locks to whichever device activates it first.</p>
   </div>
 
+  <!-- Sign in (admin-auth.js); the rest of the page shows once signed in -->
+  <div class="card nx-auth-card"><div id="nxAuth"></div></div>
+
   <div class="card">
-    <label for="serverUrl">License server address</label>
-    <input id="serverUrl" value="http://localhost/nexapos_license/public/index.php">
-    <label for="adminSecret">Admin secret</label>
-    <input id="adminSecret" type="password" placeholder="paste your admin_secret here">
     <label for="expiryPreset">Activation window</label>
     <select id="expiryPreset">
       <option value="30">30 minutes (default)</option>
@@ -411,6 +410,7 @@
     <div class="msg" id="recoveryMsg"></div>
     <input id="recoveryPassword" readonly aria-label="One-time support password" hidden>
   </div>
-<script src="generator.js?v=4"></script>
+<script src="admin-auth.js?v=20261220"></script>
+<script src="generator.js?v=20261220"></script>
 </body>
 </html>

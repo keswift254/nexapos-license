@@ -551,7 +551,7 @@
     .shop-body { max-height: calc(100dvh - 70px); padding: 4px 12px 16px; }
   }
 </style>
-<link rel="stylesheet" href="admin-glass.css">
+<link rel="stylesheet" href="admin-glass.css?v=20261220.2">
 </head>
 <body>
   <div class="page-head">
@@ -562,26 +562,10 @@
     </div>
   </div>
 
-  <!-- Sign in: shown until a load works (body.signed-in hides it). -->
+  <!-- Sign in (admin-auth.js: email + password + authenticator code): shown until a load works (body.signed-in hides it). -->
   <div class="card" id="setupCard">
-    <details class="addr">
-      <summary>Server addresses</summary>
-      <div class="row">
-        <div>
-          <label for="platformUrl">nexapos_platform address</label>
-          <input id="platformUrl" value="https://sync.nexapos.cc/index.php">
-        </div>
-        <div>
-          <label for="licenseUrl">nexapos_license address</label>
-          <input id="licenseUrl" value="https://license.nexapos.cc/index.php">
-        </div>
-      </div>
-    </details>
-    <label for="adminSecret">Admin secret</label>
-    <input id="adminSecret" type="password" placeholder="paste your admin_secret here" autocomplete="current-password">
-    <label class="check"><input type="checkbox" id="keepSignedIn"> Keep me signed in on this computer for 12 hours (only on your own computer)</label>
-    <button id="loadBtn">Sign in</button>
-    <span class="meta" id="lastLoaded" style="margin-left:12px"></span>
+    <div id="nxAuth"></div>
+    <span class="meta" id="lastLoaded"></span>
     <div class="msg err" id="loadMsg"></div>
   </div>
 
@@ -833,6 +817,7 @@
     <img id="lightboxImage" alt="Photo">
   </dialog>
 
-<script src="dashboard.js?v=2"></script>
+<script src="admin-auth.js?v=20261220"></script>
+<script src="dashboard.js?v=20261220"></script>
 </body>
 </html>
