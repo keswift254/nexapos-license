@@ -85,7 +85,7 @@ test('every control that had an inline handler is still wired to the same action
       'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDeleteBtn click deleteProduct()',
       'orderMpesaBtn click useMpesaCode()', 'mpesaSaveBtn click saveMpesa()', 'mpesaCheckBtn click checkMpesa()',
       'orderTemplate change applyTemplate()', 'productDialog paste pastePhotos(event)', 'productDialog dragover event.preventDefault()',
-      'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()', 'darajaSaveBtn click saveDaraja()', 'darajaTestBtn click testDaraja()', 'darajaCheckBtn click checkDarajaTest()',
+      'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()', 'darajaSaveBtn click saveDaraja()', 'pastAccount change pastAccountChosen()', 'linkBtn click linkOrder()', 'darajaTestBtn click testDaraja()', 'darajaCheckBtn click checkDarajaTest()',
       "pastDialogClose click document.getElementById('pastDialog').close()", 'addPastItemBtn click addPastItem()', 'pastSaveBtn click savePastSale()', "addStorageBtn click addOptionRow('storage')", "addColourBtn click addOptionRow('colour')",
     ],
   };

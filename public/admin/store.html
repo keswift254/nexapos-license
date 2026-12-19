@@ -126,7 +126,7 @@
     dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
   }
 </style>
-<link rel="stylesheet" href="admin-glass.css">
+<link rel="stylesheet" href="admin-glass.css?v=20261220">
 </head>
 <body>
 <div class="page">
@@ -226,6 +226,13 @@
   <div class="dlg-head"><h2 id="orderTitle" style="margin:0">Order</h2><button id="orderDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
     <div id="orderBody"></div>
+    <div id="linkBox" hidden>
+      <h2 style="margin-top:18px">Move this sale to another account</h2>
+      <p class="muted small" style="margin-top:0">If the buyer signed up on nexapos.cc with another email, move the sale to their account so they can review what they bought.</p>
+      <div class="row"><select id="linkAccount" aria-label="Account to move this sale to" style="max-width:420px"></select>
+        <button id="linkBtn" type="button" class="ghost">Move the sale</button></div>
+      <div class="msg" id="linkMsg"></div>
+    </div>
     <h2 style="margin-top:18px">Update this order</h2>
     <label for="orderTemplate">Ready-made update (fills in the status and the message; change them if you like)</label>
     <select id="orderTemplate"></select>
@@ -256,6 +263,8 @@
   <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made before the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
     <p class="muted small" style="margin-top:0">For buyers you sold to by hand. It is saved as a delivered order (the stock is not changed), and the buyer can sign in on nexapos.cc with this email to review what they bought and add photos. Their review shows "Verified purchase" with the delivery date.</p>
+    <label for="pastAccount">Buyer who already has an account (or leave this and type the email below)</label>
+    <select id="pastAccount"></select>
     <div class="two">
       <div><label for="pastEmail">Buyer's email</label><input id="pastEmail" type="email" maxlength="190" autocomplete="off"></div>
       <div><label for="pastDate">Delivered on</label><input id="pastDate" type="date"></div>
@@ -316,6 +325,6 @@
   </div>
 </dialog>
 
-<script src="store.js"></script>
+<script src="store.js?v=20261220"></script>
 </body>
 </html>

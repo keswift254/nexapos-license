@@ -287,6 +287,52 @@ function drawOrder(o) {
   document.getElementById('orderTemplate').value = '';
   document.getElementById('orderMpesaBox').hidden = !['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status);
   showPaymentBox();
+  const linkBox = document.getElementById('linkBox');
+  linkBox.hidden = o.payment !== 'manual';
+  say('linkMsg', '', '');
+  if (!linkBox.hidden) fillAccounts(document.getElementById('linkAccount'), 'Choose the account', o.customer ? o.customer.email : '');
+}
+
+// ---- customer accounts in pickers (past sales) -------------------------------------------------------------------------
+let accounts = null;
+
+/** Buyers with an account; the ones who signed in (and so chose a username) first. */
+async function fillAccounts(select, firstText, skipEmail) {
+  clear(select).appendChild(el('option', { value: '', text: 'Loading the accounts...' }));
+  if (accounts === null) {
+    const data = await api('store_admin_customers');
+    if (!data.success) { clear(select).appendChild(el('option', { value: '', text: data.message || 'The accounts could not be loaded.' })); return; }
+    accounts = data.customers.slice().sort((a, b) => (b.username ? 1 : 0) - (a.username ? 1 : 0));
+  }
+  clear(select).appendChild(el('option', { value: '', text: firstText }));
+  for (const c of accounts) {
+    if (c.email === skipEmail) continue;
+    select.appendChild(el('option', { value: c.email, text: (c.username ? c.username + ' · ' : '') + c.email + (c.name ? ' · ' + c.name : '') + (c.username ? '' : ' (not signed in yet)') }));
+  }
+}
+
+function pastAccountChosen() {
+  const c = (accounts || []).find((a) => a.email === document.getElementById('pastAccount').value);
+  if (!c) return;
+  document.getElementById('pastEmail').value = c.email;
+  if (c.name) document.getElementById('pastName').value = c.name;
+  if (c.phone) document.getElementById('pastPhone').value = c.phone;
+}
+
+async function linkOrder() {
+  const number = currentOrder.number;
+  const email = document.getElementById('linkAccount').value;
+  if (!email) { say('linkMsg', 'err', 'Choose the account first.'); return; }
+  const button = document.getElementById('linkBtn');
+  button.disabled = true;
+  say('linkMsg', '', 'Moving...');
+  const data = await api('store_admin_link_order', { number, email });
+  button.disabled = false;
+  if (!data.success) { say('linkMsg', 'err', data.message || 'It could not be moved.'); return; }
+  accounts = null;
+  await loadOrders();
+  drawOrder(data.order);
+  say('linkMsg', 'ok', 'Moved to ' + email + '. They can now review it on My account.');
 }
 
 async function useMpesaCode() {
@@ -718,6 +764,8 @@ async function openPastSale() {
   document.getElementById('pastInvite').checked = true;
   clear(document.getElementById('pastItems'));
   document.getElementById('pastDialog').showModal();
+  accounts = null;
+  fillAccounts(document.getElementById('pastAccount'), 'A new buyer - I type the email below', '');
   const data = await api('store_admin_products');
   if (!data.success) { say('pastMsg', 'err', data.message); return; }
   pastProducts = data.products;
@@ -892,6 +940,8 @@ async function checkMpesa() {
   on('orderTemplate', 'change', function (event) { applyTemplate(); });
   on('recordPastBtn', 'click', function (event) { openPastSale(); });
   on('darajaSaveBtn', 'click', function (event) { saveDaraja(); });
+  on('pastAccount', 'change', function (event) { pastAccountChosen(); });
+  on('linkBtn', 'click', function (event) { linkOrder(); });
   on('darajaTestBtn', 'click', function (event) { testDaraja(); });
   on('darajaCheckBtn', 'click', function (event) { checkDarajaTest(); });
   on('pastDialogClose', 'click', function (event) { document.getElementById('pastDialog').close(); });

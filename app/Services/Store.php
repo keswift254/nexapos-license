@@ -915,9 +915,15 @@ final class Store
             $this->pdo->rollBack();
             throw $e;
         }
-        // the customer's own details are filled in for next time when they had none
-        $this->pdo->prepare("UPDATE store_customers SET name = IF(name = '', ?, name), phone = IF(phone = '', ?, phone), address = IF(address = '', ?, address), town = IF(town = '', ?, town) WHERE id = ?")
-            ->execute([$name, $phone, $address, $town, $customer['id']]);
+        // the delivery details are kept on the account for next time: always when the customer ticks "save as my delivery
+        // address" (save_address: true), otherwise only the ones the account did not have yet
+        if (($body['save_address'] ?? false) === true) {
+            $this->pdo->prepare('UPDATE store_customers SET name = ?, phone = ?, address = ?, town = ? WHERE id = ?')
+                ->execute([$name, $phone, $address, $town, $customer['id']]);
+        } else {
+            $this->pdo->prepare("UPDATE store_customers SET name = IF(name = '', ?, name), phone = IF(phone = '', ?, phone), address = IF(address = '', ?, address), town = IF(town = '', ?, town) WHERE id = ?")
+                ->execute([$name, $phone, $address, $town, $customer['id']]);
+        }
 
         $summary = $this->itemsText($lines) . "\nTotal: " . self::money($total) . "\n\nDeliver to: $name, $phone\n$address, $town" . ($notes !== '' ? "\nNotes: $notes" : '');
         if ($method === 'request') {
@@ -2753,16 +2759,49 @@ final class Store
     }
 
     /** @return array{0: array, 1: int} */
+    /**
+     * Moves a sale recorded by hand (a past sale) to another customer's account - e.g. the buyer signed up with another
+     * email - so they can review what they bought. Online orders never move.
+     */
+    public function adminLinkOrder(array $body): array
+    {
+        if (!self::validUtf8($body['number'] ?? null) || !self::validUtf8($body['email'] ?? null)) {
+            return self::fail('Some of the text could not be read. Type it again.');
+        }
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''));
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ($order['payment_method'] !== 'manual') {
+            return self::fail('Only sales you recorded by hand (sales before the online shop) can be moved to another account.');
+        }
+        $c = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
+        $c->execute([strtolower(trim((string) ($body['email'] ?? '')))]);
+        $customer = $c->fetch(PDO::FETCH_ASSOC);
+        if (!$customer) {
+            return self::fail('No account has that email. The buyer signs up on nexapos.cc first, or record the sale with their email.');
+        }
+        if ((int) $customer['id'] === (int) $order['customer_id']) {
+            return self::fail('This sale is already on that account.');
+        }
+        $this->pdo->prepare('UPDATE store_orders SET customer_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND payment_method = \'manual\'')->execute([$customer['id'], $order['id']]);
+        // dated like the sale's last update, so "Verified purchase - delivered <date>" keeps the real delivery day
+        $this->pdo->prepare("INSERT INTO store_order_events (order_id, status, note, by_owner, created_at)
+                             SELECT ?, ?, 'Added to your account, so you can review what you bought.', 1, MAX(created_at) FROM store_order_events WHERE order_id = ?")
+            ->execute([$order['id'], $order['status'], $order['id']]);
+        return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']), true)], 200];
+    }
+
     public function adminCustomers(): array
     {
         $rows = $this->pdo->query(
-            "SELECT c.id, c.email, c.name, c.phone, c.town, c.created_at, c.last_seen_at,
+            "SELECT c.id, c.email, c.username, c.name, c.phone, c.town, c.created_at, c.last_seen_at,
                     (SELECT COUNT(*) FROM store_orders o WHERE o.customer_id = c.id) AS orders,
                     (SELECT COALESCE(SUM(total_cents), 0) FROM store_orders o WHERE o.customer_id = c.id AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) AS paid_cents
              FROM store_customers c ORDER BY c.id DESC LIMIT 1000"
         )->fetchAll(PDO::FETCH_ASSOC);
         return [['success' => true, 'customers' => array_map(static fn (array $c): array => [
-            'email' => (string) $c['email'], 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'town' => (string) $c['town'],
+            'email' => (string) $c['email'], 'username' => (string) ($c['username'] ?? ''), 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'town' => (string) $c['town'],
             'orders' => (int) $c['orders'], 'paid_cents' => (int) $c['paid_cents'], 'created_at' => (string) $c['created_at'],
             'last_seen_at' => $c['last_seen_at'] === null ? null : (string) $c['last_seen_at'],
         ], $rows)], 200];

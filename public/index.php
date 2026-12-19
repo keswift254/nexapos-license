@@ -1521,7 +1521,7 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
         'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
         'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
-        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST',
+        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1544,6 +1544,7 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_save_daraja' => $store->adminSaveDaraja($body),
             'store_admin_daraja_test' => $store->adminDarajaTest($body),
             'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),
+            'store_admin_link_order' => $store->adminLinkOrder($body),
         };
         jsonResponse($payload, $status);
     }

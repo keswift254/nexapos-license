@@ -443,6 +443,40 @@ check "...with the delivery day" "$(jget "$r" product.review_list.0.delivered_at
 check "...and the photo" "$(jget "$r" product.review_list.0.images)" "[$RP3]"
 check "...the username from the name given" "$(jget "$r" product.review_list.0.name)" "ot•••"
 r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "another past sale for the same buyer: same account" "$(sql "SELECT COUNT(*) FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")" "1"
+echo "--- moving a past sale to the account the buyer made"
+r=$(apost store_admin_record_past_sale "{\"email\":\"typo.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NL=$(jget "$r" order.number)
+B5="browser5-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"real.buyer@example.com\",\"browser_id\":\"$B5\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"real.buyer@example.com\",\"browser_id\":\"$B5\",\"code\":\"$(ecode real.buyer@example.com)\"}")" token)
+r=$(aget store_admin_customers); check "the owner's account list shows usernames" "$r" '"username":"'
+r=$(curl -s -X POST "$LI?action=store_admin_link_order" -H "Content-Type: application/json" -d "{\"number\":\"$NL\",\"email\":\"real.buyer@example.com\"}"); check "only the owner moves a sale" "$r" "admin secret"
+r=$(apost store_admin_link_order "{\"number\":\"$NL\",\"email\":\"nobody@example.com\"}"); check "an email with no account: refused" "$r" "No account has that email"
+ONLINE=$(sql "SELECT number FROM $DB.store_orders WHERE payment_method <> 'manual' ORDER BY id LIMIT 1")
+r=$(apost store_admin_link_order "{\"number\":\"$ONLINE\",\"email\":\"real.buyer@example.com\"}"); check "an online order never moves" "$r" "Only sales you recorded by hand"
+r=$(apost store_admin_link_order "{\"number\":\"$NL\",\"email\":\"REAL.buyer@example.com \"}"); check "the past sale moves to the buyer's account" "$(jget "$r" success)" "true"
+check "...the owner sees the new account on it" "$(jget "$r" order.customer.email)" "real.buyer@example.com"
+r=$(apost store_admin_link_order "{\"number\":\"$NL\",\"email\":\"real.buyer@example.com\"}"); check "...moving it again to the same account: said so" "$r" "already on that account"
+r=$(cget store_my_orders); check "the buyer sees the sale" "$(jget "$r" orders.0.number)" "$NL"; check "...and can review the phone" "$(jget "$r" reviewable.0.product_id)" "$PH"
+check "...told why it is there" "$r" "Added to your account"
+r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":4,\"body\":\"Bought it at the shop\"}"); check "...reviews it" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$PH"); check "...a verified purchase with the real delivery day (not the day it was moved)" "$r" "\"delivered_at\":\"$PAST 12:00:00\""
+check_not "...the old email's account keeps nothing" "$(sql "SELECT COUNT(*) FROM $DB.store_orders o JOIN $DB.store_customers c ON c.id = o.customer_id WHERE c.email = 'typo.buyer@example.com'")" "1"
+TOKEN=$TOKEN1
+
+echo "--- the delivery address is kept on the account"
+B6="browser6-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"address.keeper@example.com\",\"browser_id\":\"$B6\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"address.keeper@example.com\",\"browser_id\":\"$B6\",\"code\":\"$(ecode address.keeper@example.com)\"}")" token)
+cpost store_update_me '{"name":"Old Name","phone":"0722111000","address":"Moi Avenue 12","town":"Kisii"}' >/dev/null
+PA=$(jget "$(apost store_admin_save_product '{"name":"Address test item","price_cents":10000}')" id)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"New Name\",\"phone\":\"0733111222\",\"address\":\"Kenyatta Avenue\",\"town\":\"Nakuru\"},\"save_address\":true}")
+check "an order saving the address" "$(jget "$r" success)" "true"
+r=$(cget store_me); check "...the account has the new address" "$(jget "$r" customer.address)/$(jget "$r" customer.town)/$(jget "$r" customer.phone)/$(jget "$r" customer.name)" "Kenyatta Avenue/Nakuru/0733111222/New Name"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"Gift For Friend\",\"phone\":\"0744000111\",\"address\":\"Somewhere Else\",\"town\":\"Kisumu\"}}")
+r=$(cget store_me); check "an order not saving it leaves the saved address alone" "$(jget "$r" customer.address)/$(jget "$r" customer.town)" "Kenyatta Avenue/Nakuru"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"X\",\"phone\":\"0744000111\",\"address\":\"Y\",\"town\":\"Z\"},\"save_address\":\"yes\"}")
+r=$(cget store_me); check "...only a real true saves it" "$(jget "$r" customer.town)" "Nakuru"
+apost store_admin_delete_product "{\"id\":$PA}" >/dev/null
 TOKEN=$TOKEN1
 
 echo "=== categories ==="
