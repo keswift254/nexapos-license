@@ -167,7 +167,7 @@
         <div class="grow"><label for="orderFilter">Show</label><select id="orderFilter"></select></div>
         <div class="grow"><label for="orderSearch">Search (order number, email, name or phone)</label><input id="orderSearch" type="search" placeholder="Start typing..."></div>
       </div>
-      <div class="row" style="margin-top:8px"><button id="recordPastBtn" type="button" class="ghost">+ Record a sale made before the online shop</button></div>
+      <div class="row" style="margin-top:8px"><button id="recordPastBtn" type="button" class="ghost">+ Record a sale made outside the online shop</button></div>
       <div class="msg err" id="ordersMsg"></div>
       <div id="ordersList"></div>
     </section>
@@ -244,8 +244,8 @@
   <div class="dlg-body">
     <div id="orderBody"></div>
     <div id="linkBox" hidden>
-      <h2 style="margin-top:18px">Move this sale to another account</h2>
-      <p class="muted small" style="margin-top:0">If the buyer signed up on nexapos.cc with another email, move the sale to their account so they can review what they bought.</p>
+      <h2 id="linkTitle" style="margin-top:18px">Move this sale to another account</h2>
+      <p id="linkHelp" class="muted small" style="margin-top:0">If the buyer signed up on nexapos.cc with another email, move the sale to their account so they can review what they bought.</p>
       <div class="row"><select id="linkAccount" aria-label="Account to move this sale to" style="max-width:420px"></select>
         <button id="linkBtn" type="button" class="ghost">Move the sale</button></div>
       <div class="msg" id="linkMsg"></div>
@@ -277,14 +277,16 @@
 </dialog>
 
 <dialog id="pastDialog" aria-labelledby="pastTitle">
-  <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made before the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
+  <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made outside the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
-    <p class="muted small" style="margin-top:0">For buyers you sold to by hand. It is saved as a delivered order (the stock is not changed), and the buyer can sign in on nexapos.cc with this email to review what they bought and add photos. Their review shows "Verified purchase" with the delivery date.</p>
+    <p class="muted small" style="margin-top:0">For buyers you sold to by hand: already delivered, or still on the way (mark it delivered later as usual). The stock is not changed. With an email, the buyer signs in on nexapos.cc to follow the order and review it once delivered ("Verified purchase" with the delivery date). No email yet? Leave it empty and attach the order to their account later, after they sign up.</p>
+    <label for="pastStatus">Where the order is now</label>
+    <select id="pastStatus"><option value="delivered">Delivered</option><option value="shipped">On the way</option></select>
     <label for="pastAccount">Buyer who already has an account (or leave this and type the email below)</label>
     <select id="pastAccount"></select>
     <div class="two">
-      <div><label for="pastEmail">Buyer's email</label><input id="pastEmail" type="email" maxlength="190" autocomplete="off"></div>
-      <div><label for="pastDate">Delivered on</label><input id="pastDate" type="date"></div>
+      <div><label for="pastEmail">Buyer's email (optional)</label><input id="pastEmail" type="email" maxlength="190" autocomplete="off"></div>
+      <div><label for="pastDate" id="pastDateLabel">Delivered on</label><input id="pastDate" type="date"></div>
     </div>
     <div class="two">
       <div><label for="pastName">Name (optional)</label><input id="pastName" maxlength="120" autocomplete="off"></div>
@@ -295,7 +297,7 @@
     <button id="addPastItemBtn" type="button" class="ghost small-btn">+ Another item</button>
     <label for="pastNote">Note (optional, shown on their order)</label>
     <input id="pastNote" maxlength="300" placeholder="For example: Paid cash at the shop.">
-    <label class="check"><input type="checkbox" id="pastInvite" checked> Email the buyer an invitation to review</label>
+    <label class="check"><input type="checkbox" id="pastInvite" checked><span id="pastInviteText"> Email the buyer an invitation to review (only if you typed an email)</span></label>
     <div class="row" style="margin-top:12px"><button id="pastSaveBtn" type="button">Save the sale</button></div>
     <div class="msg" id="pastMsg"></div>
   </div>
@@ -342,6 +344,6 @@
   </div>
 </dialog>
 
-<script src="store.js?v=20261220.2"></script>
+<script src="store.js?v=20261220.4"></script>
 </body>
 </html>

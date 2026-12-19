@@ -319,6 +319,7 @@ check "...the order still waits" "$(status_of $NM1)" "awaiting_payment"
 till_pays QAB1CDE2FG 250050 "WANJIRU KAMAU" "254712***678"
 r=$(apost store_admin_check_mpesa '{}'); check "the exact total from the order's phone is matched automatically" "$(jget "$r" matched)" "1"
 check "...the order is paid" "$(status_of $NM1)" "paid"
+check "...and stays at Paid until the owner updates it" "$(sql "SELECT COUNT(*) FROM $DB.store_order_events WHERE order_id = (SELECT id FROM $DB.store_orders WHERE number='$NM1') AND status = 'processing'")" "0"
 check "...the payment is used on that order (no till can use it now)" "$(used_by QAB1CDE2FG)" "Website order $NM1"
 check "...the other payment is untouched" "$(used_by MPW0RONG1A)" ""
 M=$(mail_last second@example.com); check "the customer is emailed a receipt" "$(jget "$M" subject)" "Receipt for your NexaPOS order $NM1"
@@ -484,6 +485,44 @@ check "...told why it is there" "$r" "Added to your account"
 r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":4,\"body\":\"Bought it at the shop\"}"); check "...reviews it" "$(jget "$r" success)" "true"
 r=$(get store_product "id=$PH"); check "...a verified purchase with the real delivery day (not the day it was moved)" "$r" "\"delivered_at\":\"$PAST 12:00:00\""
 check_not "...the old email's account keeps nothing" "$(sql "SELECT COUNT(*) FROM $DB.store_orders o JOIN $DB.store_customers c ON c.id = o.customer_id WHERE c.email = 'typo.buyer@example.com'")" "1"
+echo "--- a hand-recorded order still on the way, with no account yet (2026-12-20)"
+SENT=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
+r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "delivered or on the way"
+r=$(apost store_admin_record_past_sale "{\"status\":\"shipped\",\"delivered_on\":\"$FUTURE\",\"items\":$PITEMS}"); check "a sent day still to come: refused" "$r" "the day it was sent"
+r=$(apost store_admin_record_past_sale "{\"email\":\"half@\",\"status\":\"shipped\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "a typed but broken email: refused" "$r" "leave it empty"
+STOCK_W=$(stock_of $PH)
+r=$(apost store_admin_record_past_sale "{\"name\":\"Achieng Odhiambo\",\"phone\":\"0733000222\",\"status\":\"shipped\",\"delivered_on\":\"$SENT\",\"note\":\"Paid cash, sent by bus.\",\"items\":$PITEMS}")
+NW=$(jget "$r" order.number); check "no email: saved, on the way" "$(jget "$r" order.status)" "shipped"
+check "...on no account" "$(jget "$r" order.has_account)" "false"
+check "...in the database too" "$(sql "SELECT IFNULL(customer_id,'none') FROM $DB.store_orders WHERE number='$NW'")" "none"
+check "...told it is on the way" "$(jget "$r" order.history.0.note)" "on the way; recorded by NexaPOS. Paid cash, sent by bus."
+r=$(aget store_admin_orders "q=$NW"); check "the owner finds it in the orders" "$(jget "$r" orders.0.number)" "$NW"
+r=$(aget store_admin_orders "status=shipped"); check "...and under On the way" "$r" "\"number\":\"$NW\""
+B7="browser7-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"later.buyer@example.com\",\"browser_id\":\"$B7\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"later.buyer@example.com\",\"browser_id\":\"$B7\",\"code\":\"$(ecode later.buyer@example.com)\"}")" token)
+r=$(cget store_my_orders); check "the buyer's new account does not see it yet" "$(jget "$r" orders)" "[]"
+r=$(apost store_admin_link_order "{\"number\":\"$NW\",\"email\":\"later.buyer@example.com\"}"); check "the owner attaches it once they signed up" "$(jget "$r" order.has_account)" "true"
+check "...the account shows on it" "$(jget "$r" order.customer.email)" "later.buyer@example.com"
+r=$(cget store_my_orders); check "the buyer now follows it" "$(jget "$r" orders.0.number)" "$NW"; check "...still on the way" "$(jget "$r" orders.0.status)" "shipped"
+check "...told why it is there" "$r" "so you can follow it here"
+check "...nothing to review before delivery" "$(jget "$r" reviewable)" "[]"
+r=$(apost store_admin_update_order "{\"number\":\"$NW\",\"status\":\"delivered\"}"); check "the owner marks it delivered as usual" "$(jget "$r" order.status)" "delivered"
+check "...the buyer is emailed" "$(jget "$(mail_last later.buyer@example.com)" subject)" "$NW"
+check "...the shop's stock is still not touched" "$(stock_of $PH)" "$STOCK_W"
+r=$(cget store_my_orders); check "...now they can review it" "$(jget "$r" reviewable.0.product_id)" "$PH"
+RW1=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id); RW2=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id)
+r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":3,\"body\":\"Came by bus\",\"images\":[$RW1]}"); check "...they review it with their own photo" "$(jget "$r" success)" "true"
+r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":5,\"body\":\"Works very well after a week\",\"images\":[$RW2]}"); check "...and edit the review, changing the photo" "$(jget "$r" success)" "true"
+check "...one review, edited" "$(sql "SELECT CONCAT(COUNT(*), ':', MAX(r.rating), ':', MAX(r.body)) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'later.buyer@example.com'")" "1:5:Works very well after a week"
+check "...the old photo is gone, the new one kept" "$(sql "SELECT GROUP_CONCAT(i.id) FROM $DB.store_images i JOIN $DB.store_reviews r ON r.id = i.review_id JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'later.buyer@example.com'")" "$RW2"
+r=$(get store_product "id=$PH"); check "...shown on the product page" "$r" "Works very well after a week"
+check "...as a verified purchase" "$("$PHP" -r '$d=json_decode($argv[1],true); foreach($d["product"]["review_list"] as $x){ if($x["body"]==="Works very well after a week"){ echo $x["verified"]?"true":"false"; } }' "$r")" "true"
+aget store_admin_reviews >/dev/null
+check "...and no automatic rating is added on top" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'later.buyer@example.com' AND r.auto = 1")" "0"
+r=$(apost store_admin_record_past_sale "{\"email\":\"onway.buyer@example.com\",\"status\":\"shipped\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); NW2=$(jget "$r" order.number)
+check "with an email: the buyer is told it is on the way" "$(jget "$(mail_last onway.buyer@example.com)" subject)" "Your NexaPOS order $NW2 is on the way"
+check "...and how to follow it" "$(jget "$(mail_last onway.buyer@example.com)" text)" "/account/"
 TOKEN=$TOKEN1
 
 echo "--- the delivery address is kept on the account"
@@ -650,6 +689,8 @@ r=$(cget store_me); check "the token no longer works" "$r" '"signed_out":true'
 
 echo "=== customer accounts: password, forgot password, authenticator app ==="
 totp_now() { "$PHP" -r 'require $argv[1]; $k=License\Services\Totp::unbase32($argv[2]); echo License\Services\Totp::hotp($k, intdiv(time(), 30) + (int) $argv[3]);' "$LIC/app/Services/Totp.php" "$1" "${2:-0}"; }
+# every test runs from 127.0.0.1, which may ask for 10 codes an hour: the earlier sections' codes count as an hour old here
+sql "UPDATE $DB.license_email_codes SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
 SB="secure-browser-$TS-abcdef"; SE="secure.person@example.com"
 post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$(ecode $SE)\"}"); TOKEN=$(jget "$r" token)

@@ -37,7 +37,7 @@ final class Store
         'requested' => 'Request sent - waiting for confirmation',
         'awaiting_payment' => 'Confirmed - pay using the details given',
         'paid' => 'Paid',
-        'processing' => 'Being prepared',
+        'processing' => 'Order in preparation',
         'shipped' => 'On the way',
         'delivered' => 'Delivered',
         'cancelled' => 'Cancelled',
@@ -74,7 +74,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v7_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v8_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -131,7 +131,7 @@ final class Store
             'CREATE TABLE IF NOT EXISTS store_orders (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 number VARCHAR(20) NOT NULL UNIQUE,
-                customer_id INT NOT NULL,
+                customer_id INT NULL,
                 status VARCHAR(20) NOT NULL,
                 payment_method VARCHAR(10) NOT NULL,
                 total_cents INT NOT NULL,
@@ -337,6 +337,12 @@ final class Store
         $column->execute(['store_order_items', 'name']);
         if ((int) $column->fetchColumn() < 250) {
             $pdo->exec('ALTER TABLE store_order_items MODIFY name VARCHAR(250) NOT NULL');
+        }
+        // (2026-12-20) a sale the owner records by hand may have no account yet (attached later, when the buyer signs up)
+        $nullable = $pdo->prepare('SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?');
+        $nullable->execute(['store_orders', 'customer_id']);
+        if ($nullable->fetchColumn() === 'NO') {
+            $pdo->exec('ALTER TABLE store_orders MODIFY customer_id INT NULL');
         }
         self::$tablesChecked = true;
         @file_put_contents($note, gmdate('c'));
@@ -1349,6 +1355,7 @@ final class Store
             $c->execute([$order['customer_id']]);
             $customer = $c->fetch(PDO::FETCH_ASSOC) ?: ['email' => '', 'name' => '', 'phone' => ''];
             $view['customer'] = ['email' => (string) $customer['email'], 'name' => (string) $customer['name'], 'phone' => (string) $customer['phone']];
+            $view['has_account'] = $order['customer_id'] !== null;
             $view['stock_taken'] = (int) $order['stock_taken'] === 1;
             $p = $this->pdo->prepare('SELECT reference, amount_minor, status, paystack_status, created_at, paid_at FROM store_payments WHERE order_id = ? ORDER BY id');
             $p->execute([$order['id']]);
@@ -1599,7 +1606,8 @@ final class Store
             $order = $lock->fetch(PDO::FETCH_ASSOC);
             $shouldHold = in_array($status, self::STOCK_TAKEN_IN, true);
             $holds = (int) $order['stock_taken'] === 1;
-            if ($shouldHold !== $holds) {
+            // a sale the owner recorded by hand never touches the shop's stock (the item left outside the online shop)
+            if ($shouldHold !== $holds && $order['payment_method'] !== 'manual') {
                 $items = $this->pdo->prepare('SELECT product_id, name, quantity FROM store_order_items WHERE order_id = ? AND product_id IS NOT NULL');
                 $items->execute([$order['id']]);
                 foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $item) {
@@ -2267,6 +2275,8 @@ final class Store
      * The owner records a sale made by hand before the online shop: a delivered order for that email (the buyer's account is
      * made if they have none), so the buyer can sign in with the email and review what they bought, with photos. The stock is
      * not touched (the item left long ago) and no automatic rating is given (the owner wants the buyer's own words).
+     * (2026-12-20) Also an order that is still on the way ("shipped"; the owner marks it delivered later as usual), and the
+     * email is optional: with none the sale is on no account until the owner moves it to the buyer's (store_admin_link_order).
      */
     public function adminRecordPastSale(array $body): array
     {
@@ -2276,9 +2286,14 @@ final class Store
             }
         }
         $email = strtolower(trim((string) ($body['email'] ?? '')));
-        if (strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
-            return self::fail("Enter the buyer's email address.");
+        if ($email !== '' && (strlen($email) > 190 || filter_var($email, FILTER_VALIDATE_EMAIL) === false)) {
+            return self::fail("Enter the buyer's email address correctly, or leave it empty and add it later.");
         }
+        $status = (string) ($body['status'] ?? 'delivered');
+        if ($status !== 'delivered' && $status !== 'shipped') {
+            return self::fail('Choose where the order is now: delivered or on the way.');
+        }
+        $delivered = $status === 'delivered';
         $name = self::line($body['name'] ?? '', 120);
         $phone = trim((string) ($body['phone'] ?? '')) === '' ? '' : self::phone($body['phone']);
         if ($phone === null) {
@@ -2288,7 +2303,7 @@ final class Store
         $day = (string) ($body['delivered_on'] ?? '');
         $when = \DateTimeImmutable::createFromFormat('!Y-m-d', $day, new \DateTimeZone('UTC'));
         if ($when === false || $when->format('Y-m-d') !== $day || $when->getTimestamp() > time() || $when->getTimestamp() < time() - 5 * 366 * 86400) {
-            return self::fail('Choose the day it was delivered (today or earlier, at most 5 years ago).');
+            return self::fail('Choose the day it was ' . ($delivered ? 'delivered' : 'sent') . ' (today or earlier, at most 5 years ago).');
         }
         $items = $body['items'] ?? null;
         if (!is_array($items) || $items === [] || count($items) > 20 || !self::isList($items)) {
@@ -2319,31 +2334,41 @@ final class Store
         $at = $day . ' 12:00:00';
         $this->pdo->beginTransaction();
         try {
-            $this->pdo->prepare('INSERT IGNORE INTO store_customers (email, name, phone, town, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
-                ->execute([$email, $name, $phone, $town]);
-            $c = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
-            $c->execute([$email]);
-            $customer = $c->fetch(PDO::FETCH_ASSOC);
-            $this->pdo->prepare("UPDATE store_customers SET name = IF(name = '', ?, name), phone = IF(phone = '', ?, phone), town = IF(town = '', ?, town) WHERE id = ?")
-                ->execute([$name, $phone, $town, $customer['id']]);
+            $customerId = null;
+            if ($email !== '') {
+                $this->pdo->prepare('INSERT IGNORE INTO store_customers (email, name, phone, town, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
+                    ->execute([$email, $name, $phone, $town]);
+                $c = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
+                $c->execute([$email]);
+                $customer = $c->fetch(PDO::FETCH_ASSOC);
+                $customerId = (int) $customer['id'];
+                $this->pdo->prepare("UPDATE store_customers SET name = IF(name = '', ?, name), phone = IF(phone = '', ?, phone), town = IF(town = '', ?, town) WHERE id = ?")
+                    ->execute([$name, $phone, $town, $customerId]);
+            }
             $number = $this->newNumber();
             $this->pdo->prepare(
                 "INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_notes, stock_taken, paid_at, created_at, updated_at)
-                 VALUES (?, ?, 'delivered', 'manual', ?, ?, ?, '', ?, '', 0, ?, ?, UTC_TIMESTAMP())"
-            )->execute([$number, $customer['id'], $total, $name !== '' ? $name : $email, $phone, $town, $at, $at]);
+                 VALUES (?, ?, ?, 'manual', ?, ?, ?, '', ?, '', 0, ?, ?, UTC_TIMESTAMP())"
+            )->execute([$number, $customerId, $status, $total, $name !== '' ? $name : ($email !== '' ? $email : 'Buyer'), $phone, $town, $at, $at]);
             $orderId = (int) $this->pdo->lastInsertId();
             $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents, auto_review_done) VALUES (?, ?, ?, ?, ?, ?, 1)');
             foreach ($lines as $l) {
                 $insert->execute([$orderId, $l['product_id'], $l['name'], $l['unit'], $l['qty'], $l['total']]);
             }
-            $note = 'Bought before the online shop; recorded by NexaPOS.' . (self::line($body['note'] ?? '', 300) !== '' ? ' ' . self::line($body['note'], 300) : '');
-            $this->pdo->prepare("INSERT INTO store_order_events (order_id, status, note, by_owner, created_at) VALUES (?, 'delivered', ?, 1, ?)")->execute([$orderId, $note, $at]);
+            $note = ($delivered ? 'Bought before the online shop; recorded by NexaPOS.' : 'Ordered outside the online shop and on the way; recorded by NexaPOS.')
+                . (self::line($body['note'] ?? '', 300) !== '' ? ' ' . self::line($body['note'], 300) : '');
+            $this->pdo->prepare('INSERT INTO store_order_events (order_id, status, note, by_owner, created_at) VALUES (?, ?, ?, 1, ?)')->execute([$orderId, $status, $note, $at]);
             $this->pdo->commit();
         } catch (\Throwable $e) {
             $this->pdo->rollBack();
             throw $e;
         }
-        if (($body['invite'] ?? true) !== false) {
+        if ($email !== '' && ($body['invite'] ?? true) !== false && !$delivered) {
+            $this->mail($email, 'Your NexaPOS order ' . $number . ' is on the way',
+                'Hello' . ($name !== '' ? ' ' . explode(' ', $name)[0] : '') . ",\n\nThank you for your order:\n" . $this->itemsText($lines)
+                . "\nSent: " . self::day($day) . "\n\nYou can follow it on " . $this->siteBase() . "/account/ - sign in with this email address (we send you a 4-digit code). "
+                . "We will email you when it is delivered, and then you can review what you bought.\n\nThank you!");
+        } elseif ($email !== '' && ($body['invite'] ?? true) !== false) {
             $this->mail($email, 'Review what you bought from NexaPOS',
                 'Hello' . ($name !== '' ? ' ' . explode(' ', $name)[0] : '') . ",\n\nThank you for buying from NexaPOS:\n" . $this->itemsText($lines)
                 . "\nDelivered: " . self::day($day) . "\n\nWe now have an online shop, and we would love to hear what you think. Sign in on "
@@ -2829,7 +2854,7 @@ final class Store
         $this->saveSetting('auto_reviews_at', (string) time());
         $due = $this->pdo->query(
             "SELECT i.id, i.product_id, o.customer_id FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
-             WHERE o.status = 'delivered' AND i.auto_review_done = 0 AND i.product_id IS NOT NULL
+             WHERE o.status = 'delivered' AND i.auto_review_done = 0 AND i.product_id IS NOT NULL AND o.customer_id IS NOT NULL
                AND (SELECT MAX(e.created_at) FROM store_order_events e WHERE e.order_id = o.id AND e.status = 'delivered') < DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . self::AUTO_REVIEW_DAYS . " DAY)
              LIMIT 500"
         )->fetchAll(PDO::FETCH_ASSOC);
@@ -2913,7 +2938,7 @@ final class Store
             $like = '%' . addcslashes($q, '%_\\') . '%';
             array_push($args, $like, $like, $like, $like);
         }
-        $stmt = $this->pdo->prepare('SELECT o.* FROM store_orders o JOIN store_customers c ON c.id = o.customer_id' . ($where !== [] ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY o.id DESC LIMIT 200');
+        $stmt = $this->pdo->prepare('SELECT o.* FROM store_orders o LEFT JOIN store_customers c ON c.id = o.customer_id' . ($where !== [] ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY o.id DESC LIMIT 200');
         $stmt->execute($args);
         return [['success' => true, 'orders' => array_map(fn (array $o): array => $this->orderView($o, true), $stmt->fetchAll(PDO::FETCH_ASSOC))], 200];
     }
@@ -3272,14 +3297,14 @@ final class Store
         if (!$customer) {
             return self::fail('No account has that email. The buyer signs up on nexapos.cc first, or record the sale with their email.');
         }
-        if ((int) $customer['id'] === (int) $order['customer_id']) {
+        if ($order['customer_id'] !== null && (int) $customer['id'] === (int) $order['customer_id']) {
             return self::fail('This sale is already on that account.');
         }
         $this->pdo->prepare('UPDATE store_orders SET customer_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND payment_method = \'manual\'')->execute([$customer['id'], $order['id']]);
         // dated like the sale's last update, so "Verified purchase - delivered <date>" keeps the real delivery day
         $this->pdo->prepare("INSERT INTO store_order_events (order_id, status, note, by_owner, created_at)
-                             SELECT ?, ?, 'Added to your account, so you can review what you bought.', 1, MAX(created_at) FROM store_order_events WHERE order_id = ?")
-            ->execute([$order['id'], $order['status'], $order['id']]);
+                             SELECT ?, ?, ?, 1, MAX(created_at) FROM store_order_events WHERE order_id = ?")
+            ->execute([$order['id'], $order['status'], $order['status'] === 'delivered' ? 'Added to your account, so you can review what you bought.' : 'Added to your account, so you can follow it here.', $order['id']]);
         return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']), true)], 200];
     }
 

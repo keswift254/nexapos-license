@@ -19,7 +19,7 @@ const STATUS_LABEL = {
   requested: 'Order request - confirm it',
   awaiting_payment: 'Confirmed - waiting for payment',
   paid: 'Paid',
-  processing: 'Being prepared',
+  processing: 'Order in preparation',
   shipped: 'On the way',
   delivered: 'Delivered',
   cancelled: 'Cancelled',
@@ -176,7 +176,8 @@ function drawOverview(data) {
   };
   tiles.appendChild(tile(counts.requested || 0, 'Requests to confirm', 'requested'));
   tiles.appendChild(tile(counts.awaiting_payment || 0, 'Waiting for payment', 'awaiting_payment'));
-  tiles.appendChild(tile(counts.paid || 0, 'Paid - to send', 'paid'));
+  tiles.appendChild(tile(counts.paid || 0, 'Paid - to prepare', 'paid'));
+  tiles.appendChild(tile(counts.processing || 0, 'In preparation', 'processing'));
   tiles.appendChild(tile(counts.shipped || 0, 'On the way', 'shipped'));
   tiles.appendChild(tile(money(data.paid_this_month_cents), 'Paid this month', ''));
   tiles.appendChild(tile(money(data.paid_total_cents), 'Paid in total', ''));
@@ -226,10 +227,10 @@ async function loadOrders() {
     const items = o.items.map((i) => i.quantity + ' × ' + i.name).join(', ');
     body.appendChild(el('tr', { class: 'click', 'data-order': o.number, tabindex: '0' }, [
       el('td', {}, [el('strong', { text: o.number }), el('div', { class: 'muted small', text: when(o.created_at) })]),
-      el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.customer.email })]),
+      el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.has_account === false ? 'No account yet' : o.customer.email })]),
       el('td', { class: 'hide-small', text: items }),
       el('td', { text: money(o.total_cents) }),
-      el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : 'Request' })]),
+      el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by hand' : 'Request') })]),
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Order', 'Customer', 'Items', 'Total', 'Status'].map((h, i) => el('th', { class: i === 2 ? 'hide-small' : null, text: h })))]), body]));
@@ -256,7 +257,7 @@ function drawOrder(o) {
   box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) })]));
   const d = o.delivery;
   box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Customer and delivery' }));
-  box.appendChild(el('div', { class: 'pre', text: [o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
+  box.appendChild(el('div', { class: 'pre', text: [o.has_account === false ? 'Not on an account yet (attach it below when the buyer has one)' : o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
   if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
   if (o.mpesa && o.mpesa.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
@@ -280,7 +281,8 @@ function drawOrder(o) {
   }
   box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Updates' }));
   box.appendChild(history);
-  document.getElementById('orderStatus').value = o.status;
+  // a paid order's next update is "Order in preparation" (owner 2026-12-20): suggested, saved only when the owner presses Save
+  document.getElementById('orderStatus').value = o.status === 'paid' ? 'processing' : o.status;
   document.getElementById('orderPaymentDetails').value = o.payment_details || '';
   document.getElementById('orderMpesaCode').value = '';
   document.getElementById('orderEta').value = o.eta_date || '';
@@ -291,8 +293,14 @@ function drawOrder(o) {
   showPaymentBox();
   const linkBox = document.getElementById('linkBox');
   linkBox.hidden = o.payment !== 'manual';
+  const noAccount = o.has_account === false;
+  document.getElementById('linkTitle').textContent = noAccount ? 'Attach this order to an account' : 'Move this sale to another account';
+  document.getElementById('linkHelp').textContent = noAccount
+    ? 'Once the buyer has signed up on nexapos.cc, choose their account: the order then shows on their My account page (and they can review it once delivered).'
+    : 'If the buyer signed up on nexapos.cc with another email, move the sale to their account so they can review what they bought.';
+  document.getElementById('linkBtn').textContent = noAccount ? 'Attach the order' : 'Move the sale';
   say('linkMsg', '', '');
-  if (!linkBox.hidden) fillAccounts(document.getElementById('linkAccount'), 'Choose the account', o.customer ? o.customer.email : '');
+  if (!linkBox.hidden) fillAccounts(document.getElementById('linkAccount'), 'Choose the account', o.has_account === false ? '' : (o.customer ? o.customer.email : ''));
 }
 
 // ---- customer accounts in pickers (past sales) -------------------------------------------------------------------------
@@ -327,14 +335,14 @@ async function linkOrder() {
   if (!email) { say('linkMsg', 'err', 'Choose the account first.'); return; }
   const button = document.getElementById('linkBtn');
   button.disabled = true;
-  say('linkMsg', '', 'Moving...');
+  say('linkMsg', '', currentOrder.has_account === false ? 'Attaching...' : 'Moving...');
   const data = await api('store_admin_link_order', { number, email });
   button.disabled = false;
   if (!data.success) { say('linkMsg', 'err', data.message || 'It could not be moved.'); return; }
   accounts = null;
   await loadOrders();
   drawOrder(data.order);
-  say('linkMsg', 'ok', 'Moved to ' + email + '. They can now review it on My account.');
+  say('linkMsg', 'ok', 'It is now on ' + email + "'s account" + (data.order.status === 'delivered' ? ': they can review it on My account.' : ': they can follow it on My account.'));
 }
 
 async function useMpesaCode() {
@@ -764,6 +772,8 @@ async function openPastSale() {
   date.max = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
   date.value = '';
   document.getElementById('pastInvite').checked = true;
+  document.getElementById('pastStatus').value = 'delivered';
+  pastStatusChanged();
   clear(document.getElementById('pastItems'));
   document.getElementById('pastDialog').showModal();
   accounts = null;
@@ -792,6 +802,15 @@ function addPastItem() {
   ]));
 }
 
+/** "Delivered" or "On the way": the date's label and the email the buyer gets follow the choice. */
+function pastStatusChanged() {
+  const onTheWay = document.getElementById('pastStatus').value === 'shipped';
+  document.getElementById('pastDateLabel').textContent = onTheWay ? 'Sent on' : 'Delivered on';
+  document.getElementById('pastInviteText').textContent = onTheWay
+    ? ' Email the buyer that it is on the way (only if you typed an email)'
+    : ' Email the buyer an invitation to review (only if you typed an email)';
+}
+
 async function savePastSale() {
   const items = [];
   for (const row of document.getElementById('pastItems').children) {
@@ -803,6 +822,7 @@ async function savePastSale() {
   }
   const body = {
     email: document.getElementById('pastEmail').value, name: document.getElementById('pastName').value, phone: document.getElementById('pastPhone').value,
+    status: document.getElementById('pastStatus').value,
     delivered_on: document.getElementById('pastDate').value, note: document.getElementById('pastNote').value, invite: document.getElementById('pastInvite').checked, items,
   };
   const button = document.getElementById('pastSaveBtn');
@@ -813,7 +833,10 @@ async function savePastSale() {
   if (!data.success) { say('pastMsg', 'err', data.message || 'It could not be saved.'); return; }
   document.getElementById('pastDialog').close();
   await loadOrders();   // (it clears the orders message, so the note comes after)
-  say('ordersMsg', 'ok', 'Saved as order ' + data.order.number + (body.invite ? ' - the buyer was emailed an invitation to review.' : '.'));
+  const emailed = body.invite && body.email.trim() !== '';
+  say('ordersMsg', 'ok', 'Saved as order ' + data.order.number
+    + (body.email.trim() === '' ? ' - on no account yet: open it and attach it when the buyer has signed up.'
+      : (emailed ? (body.status === 'shipped' ? ' - the buyer was emailed that it is on the way.' : ' - the buyer was emailed an invitation to review.') : '.')));
   refreshOverview();
 }
 
@@ -1067,6 +1090,7 @@ async function checkMpesa() {
   on('pastDialogClose', 'click', function (event) { document.getElementById('pastDialog').close(); });
   on('addPastItemBtn', 'click', function (event) { addPastItem(); });
   on('pastSaveBtn', 'click', function (event) { savePastSale(); });
+  on('pastStatus', 'change', function (event) { pastStatusChanged(); });
   on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
 
