@@ -53,7 +53,7 @@ class Database
         // another data centre each time. Once this process has seen the columns exist it leaves
         // a small note in the temp directory and later requests skip the question; the note
         // expires after a few hours so a restored old backup still gets re-checked.
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_app_version_columns_' . sha1(self::$databaseKey);
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_app_version_columns_v2_' . sha1(self::$databaseKey);
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < self::CHECK_NOTE_TTL_SECONDS) {
             self::$installerMigrationChecked = true;
@@ -67,7 +67,7 @@ class Database
                  'patch_from_version', 'android_patch_url', 'android_patch_sha256',
                  'windows_installer_patch_url', 'windows_installer_patch_sha256',
                  'windows_legacy_installer_patch_url', 'windows_legacy_installer_patch_sha256',
-                 'patch_applier_url', 'patch_applier_sha256')"
+                 'patch_applier_url', 'patch_applier_sha256', 'release_signature')"
         );
         $columns->execute();
         $existing = array_fill_keys($columns->fetchAll(PDO::FETCH_COLUMN), true);
@@ -88,6 +88,9 @@ class Database
             'windows_legacy_installer_patch_sha256' => 'ALTER TABLE app_version ADD COLUMN windows_legacy_installer_patch_sha256 CHAR(64) NULL',
             'patch_applier_url' => 'ALTER TABLE app_version ADD COLUMN patch_applier_url VARCHAR(500) NULL',
             'patch_applier_sha256' => 'ALTER TABLE app_version ADD COLUMN patch_applier_sha256 CHAR(64) NULL',
+            // The release details signed with the vendor's offline key (app 2.1.8+ refuses a
+            // Windows update without a valid one) - see set_latest_version.
+            'release_signature' => 'ALTER TABLE app_version ADD COLUMN release_signature VARCHAR(100) NULL',
         ];
         foreach ($statements as $column => $statement) {
             if (isset($existing[$column])) {
@@ -102,6 +105,46 @@ class Database
             }
         }
         self::$installerMigrationChecked = true;
+        @file_put_contents($note, gmdate('c'));
+    }
+
+    private static bool $emailCodeTableChecked = false;
+
+    /**
+     * The 4-digit codes emailed before a purchase, to prove the receipt address is
+     * typed right and belongs to the buyer. Only a hash of each code is kept;
+     * verified_at marks a code that was entered correctly. Same "ask once, leave a
+     * note" idea as ensurePurchaseTable.
+     */
+    public static function ensureEmailCodeTable(): void
+    {
+        if (self::$emailCodeTableChecked || !self::$connection) {
+            return;
+        }
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_email_codes_' . sha1(self::$databaseKey);
+        $noteTime = @filemtime($note);
+        if ($noteTime !== false && (time() - $noteTime) < self::CHECK_NOTE_TTL_SECONDS) {
+            self::$emailCodeTableChecked = true;
+            return;
+        }
+        self::$connection->exec(
+            'CREATE TABLE IF NOT EXISTS license_email_codes (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                email VARCHAR(190) NOT NULL,
+                device_id VARCHAR(64) NOT NULL,
+                code_hash CHAR(64) NOT NULL,
+                attempts INT NOT NULL DEFAULT 0,
+                used TINYINT(1) NOT NULL DEFAULT 0,
+                verified_at TIMESTAMP NULL,
+                ip_address VARCHAR(45) NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX (email, device_id, created_at),
+                INDEX (device_id, created_at),
+                INDEX (ip_address, created_at)
+            )'
+        );
+        self::$emailCodeTableChecked = true;
         @file_put_contents($note, gmdate('c'));
     }
 

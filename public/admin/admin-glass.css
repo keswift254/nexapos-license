@@ -1,0 +1,72 @@
+/* NexaPOS glass design for the admin pages (owner, 2026-12-13): the same flowing indigo background and frosted glass
+   cards as nexapos.cc, in the pages' own NexaPOS indigo colours (owner: keep the original colours so it matches the
+   app). Light or dark follows the computer, as before. Loaded after each page's own styles; surfaces and shapes only -
+   no layout or behaviour. Served from this folder because the admin pages only allow their own files. */
+
+:root {
+  --glass: linear-gradient(150deg, rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.55) 55%), rgba(255, 255, 255, 0.35);
+  --glass-border: rgba(255, 255, 255, 0.85);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --field-glass: rgba(255, 255, 255, 0.72);
+  --glow: rgba(79, 70, 229, 0.45);
+  --page-bg: #eef0fa url("glass-bg-light.svg") center / cover no-repeat;
+  --cut: 20px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --glass: linear-gradient(150deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02) 45%), rgba(17, 19, 34, 0.6);
+    --glass-border: rgba(255, 255, 255, 0.1);
+    --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --field-glass: rgba(0, 0, 0, 0.3);
+    --glow: rgba(99, 102, 241, 0.6);
+    --page-bg: #07080f url("glass-bg.svg") center / cover no-repeat;
+  }
+}
+
+body { background: transparent; }
+body::before {
+  content: ""; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: -1;
+  background: var(--page-bg);
+}
+
+/* A word of the heading in the accent colour */
+h1 .gold { color: var(--accent); }
+
+/* Frosted glass cards and tiles */
+.card, .tile {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow), var(--glass-edge);
+}
+.card:hover { box-shadow: var(--shadow-hover, var(--shadow)), var(--glass-edge); }
+button.tile:hover:not(:disabled) { background: var(--glass); }
+
+/* The sign-in card (dashboard) and the generator's cards: cut top-left and bottom-right corners with an accent line */
+#setupCard, body.generator .card {
+  position: relative;
+  border-radius: 6px;
+  -webkit-clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+  clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+}
+#setupCard::before, #setupCard::after, body.generator .card::before, body.generator .card::after {
+  content: ""; position: absolute; width: calc(var(--cut) * 1.42); height: 1px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+}
+#setupCard::before, body.generator .card::before { top: 0; left: 0; transform-origin: 0 0; transform: translate(0, var(--cut)) rotate(-45deg); }
+#setupCard::after, body.generator .card::after { right: 0; bottom: 0; transform-origin: 100% 100%; transform: translate(0, calc(var(--cut) * -1)) rotate(-45deg); }
+#setupCard { padding: 28px 26px 26px; }
+
+/* Fields: see-through, with the page's own focus ring */
+.card input:not([type=checkbox]):not([type=radio]), .card select, .card textarea { background: var(--field-glass); }
+
+/* The sign-in button: full width with an arrow and a soft indigo glow */
+#loadBtn { width: 100%; padding: 13px; margin-top: 4px; font-size: 15px; box-shadow: 0 12px 28px -12px var(--glow); }
+#loadBtn::after { content: "  \2192"; }
+#lastLoaded:empty { display: none; }
+body.generator #generateBtn { box-shadow: 0 12px 28px -12px var(--glow); }
+
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .card, .tile { background: var(--card-bg); }
+}

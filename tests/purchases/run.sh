@@ -43,6 +43,7 @@ mail_last() { curl -s -G "$FP/_test/mail" --data-urlencode "to=$1"; }
 mail_count() { jget "$(curl -s -G "$FP/_test/mail_count" --data-urlencode "to=$1")" count; }
 
 cleanup() {
+  rm -f "$LIC/config/require_email_code.flag"
   kill_port $FP_PORT; kill_port $LI_PORT; kill_port $OFF_PORT; kill_port $SLOW_PORT; kill_port $NOTEST_PORT; kill_port $OLD_PORT
   sql "DROP DATABASE IF EXISTS $DB;"
   sql "DROP DATABASE IF EXISTS ${DB}_old;"
@@ -756,6 +757,21 @@ r=$(adm set_expiry "{\"code\":\"$EDITABLE\",\"valid_until\":\"2031-04-05T06:07:0
 check "set_expiry: succeeds" "$(jget "$r" success)" "true"
 check "set_expiry: normalizes the instant to UTC" "$(jget "$r" valid_until)" "2031-04-05 03:07:08"
 check "set_expiry: database holds the exact corrected instant" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE code='$EDITABLE';")" "2031-04-05 03:07:08"
+# owner, 2026-12-19: an expiring license made never-expiring, then given an end date again
+r=$(curl -s -X POST "$LI?action=set_never_expires" -H "Content-Type: application/json" -d "{\"code\":\"$EDITABLE\"}")
+check "set_never_expires: needs the admin secret" "$r" "Invalid or missing admin secret"
+r=$(adm set_never_expires '{}'); check "set_never_expires: needs a code" "$r" "code is required"
+r=$(adm set_never_expires '{"code":"NO-SUCH-KEY"}'); check "set_never_expires: unknown key is clear" "$r" "No license key"
+r=$(adm set_never_expires "{\"code\":\"$UNUSED\"}"); check "set_never_expires: unused key is refused" "$r" "not been activated"
+r=$(adm set_never_expires "{\"code\":\"$EDITABLE\"}")
+check "set_never_expires: succeeds" "$(jget "$r" success)/$(jget "$r" never_expires)/$(jget "$r" unchanged)" "true/true/"
+check "DB: no end date and no duration any more" "$(sql "SELECT CONCAT(IFNULL(valid_until,'NULL'),'|',IFNULL(valid_days,'NULL')) FROM $DB.license_keys WHERE code='$EDITABLE';")" "NULL|NULL"
+TOK_EDIT=$(sql "SELECT device_id FROM $DB.license_keys WHERE code='$EDITABLE';")
+st=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":[\"$TOK_EDIT\"]}")
+check "license_status: the device now has a never-expiring license" "$st" '"never_expires":true'
+r=$(adm set_never_expires "{\"code\":\"$EDITABLE\"}"); check "set_never_expires: twice is harmless" "$(jget "$r" success)/$(jget "$r" unchanged)" "true/true"
+r=$(adm set_expiry "{\"code\":\"$EDITABLE\",\"valid_until\":\"2032-01-02T03:04:05Z\"}")
+check "set_expiry: a never-expiring license gets an end date again" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE code='$EDITABLE';")" "2032-01-02 03:04:05"
 # a revoked license, and one nobody has used yet
 sql "UPDATE $DB.license_keys SET revoked = 1 WHERE code='$CODE2';"
 r=$(adm transfer_license "{\"code\":\"$CODE2\",\"new_device_id\":\"dev-x-$TS\"}")
@@ -808,6 +824,9 @@ check "trial: ends 3 hours from now (server clock)" "$(sql "SELECT TIMESTAMPDIFF
 check "trial: valid_until is what the key says" "$(jget "$r" valid_until)" "$(sql "SELECT valid_until FROM $DB.license_keys WHERE device_id='$T1';")"
 check "DB: one TRIAL- key, bound, activated, not 'never expires'" "$(sql "SELECT CONCAT(COUNT(*),'|',MIN(code LIKE 'TRIAL-%'),'|',MIN(activated_at IS NOT NULL),'|',MIN(valid_days),'|',MIN(valid_until IS NOT NULL)) FROM $DB.license_keys WHERE device_id='$T1';")" "1|1|1|0|1"
 check "DB: the trial is recorded with the machine key, platform and address" "$(sql "SELECT CONCAT(machine_hash,'|',platform,'|',ip_address) FROM $DB.license_trials WHERE device_id='$T1';")" "$MKA|android|127.0.0.1"
+TCODE=$(sql "SELECT code FROM $DB.license_keys WHERE device_id='$T1';")
+r=$(adm set_never_expires "{\"code\":\"$TCODE\"}"); check "set_never_expires: a free trial is refused" "$r" "free trial"
+check "DB: the trial still ends" "$(sql "SELECT valid_until IS NOT NULL FROM $DB.license_keys WHERE device_id='$T1';")" "1"
 v=$(curl -s -X POST "$LI?action=verify" -H "Authorization: Bearer $TT1")
 check "verify: the trial token is valid and says trial" "$(jget "$v" valid)/$(jget "$v" trial)" "true/true"
 r=$(post start_trial "{\"device_id\":\"$T1\",\"machine_key\":\"$MKA\",\"platform\":\"android\"}")
@@ -915,6 +934,173 @@ check_not "...but never the free trial" "$r" "TRIAL-"
 check "DB: the trial key stayed on the device that had it" "$(sql "SELECT device_id FROM $DB.license_keys WHERE code='$T2CODE';")" "$T2"
 r=$(post start_trial "{\"device_id\":\"$T2NEW\",\"platform\":\"windows\"}")
 check "the device the license moved to cannot start a trial (it holds a license)" "$(jget "$r" reason)" "licensed"
+
+section "confirm your email: a 4-digit code before paying (app 2.1.8)"
+REQFLAG="$LIC/config/require_email_code.flag"
+rm -f "$REQFLAG"
+ecode() { jget "$(mail_last "$1")" text | grep -o 'code is: [0-9]*' | grep -o '[0-9]*'; }   # the digits in the last mail to $1
+EDEV="dev-emailcheck-$TS"
+r=$(post checkout_email_code '{"device_id":"bad id","email":"a@b.co"}');           check "send: a bad device id is refused" "$r" "device_id is required"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV\",\"email\":\"not-an-email\"}"); check "send: a bad email is refused" "$r" "valid email"
+check "send: nothing is mailed for a refused request" "$(mail_count not-an-email)" "0"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV\",\"email\":\" Check@Example.com \"}")
+check "send: succeeds" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/false"
+check "send: names the (lower-cased) address it mailed" "$(jget "$r" message)" "check@example.com"
+EC1=$(ecode check@example.com)
+check "send: a 4-digit code is emailed" "${#EC1}" "4"
+check "send: the subject carries the code" "$(jget "$(mail_last check@example.com)" subject)" "$EC1"
+check "send: an HTML version is sent" "$(jget "$(mail_last check@example.com)" html)" "Confirm your email"
+check_not "send: the response never carries the code" "$r" "\"$EC1\""
+check "DB: only a 64-character hash of the code is stored" "$(sql "SELECT LENGTH(code_hash), code_hash = '$EC1' FROM $DB.license_email_codes WHERE device_id='$EDEV';" | tr '\t' ' ')" "64 0"
+WRONG=$([ "$EC1" = "1111" ] && echo 2222 || echo 1111)
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV\",\"email\":\"check@example.com\",\"code\":\"$WRONG\"}")
+check "verify: a wrong code is refused" "$r" "not right"
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV\",\"email\":\"check@example.com\",\"code\":\"12\"}")
+check "verify: too few digits is refused" "$r" "4-digit code"
+r=$(post checkout_email_verify "{\"device_id\":\"other-$EDEV\",\"email\":\"check@example.com\",\"code\":\"$EC1\"}")
+check "verify: the right code from ANOTHER device is refused" "$r" "not right"
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV\",\"email\":\"CHECK@example.com\",\"code\":\"${EC1:0:2} ${EC1:2:2}\"}")
+check "verify: the right code (any case, with a space) confirms the email" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/true"
+check "DB: verified_at is set" "$(sql "SELECT verified_at IS NOT NULL FROM $DB.license_email_codes WHERE device_id='$EDEV';")" "1"
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV\",\"email\":\"check@example.com\",\"code\":\"$EC1\"}")
+check "verify: a code works only once" "$r" "not right"
+N=$(mail_count check@example.com)
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV\",\"email\":\"check@example.com\"}")
+check "send again on the same device: already confirmed, no new code" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/true"
+check "...and no second email" "$(mail_count check@example.com)" "$N"
+
+EDEV2="dev-emailcheck2-$TS"
+post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\"}" >/dev/null; OLDC=$(ecode second@example.com)
+post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\"}" >/dev/null; NEWC=$(ecode second@example.com)
+if [ "$OLDC" != "$NEWC" ]; then
+  r=$(post checkout_email_verify "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\",\"code\":\"$OLDC\"}")
+  check "a newer code cancels the earlier one" "$r" "not right"
+else
+  check "a newer code cancels the earlier one (same digits by chance - skipped)" "x" "x"
+fi
+W2=$([ "$NEWC" = "1111" ] && echo 2222 || echo 1111)
+for i in 1 2 3 4; do post checkout_email_verify "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\",\"code\":\"$W2\"}" >/dev/null; done
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\",\"code\":\"$NEWC\"}")
+check "after 5 tries even the right code is refused" "$r" "Too many wrong codes"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\"}")
+check "a 3rd code in the hour is still sent" "$(jget "$r" success)" "true"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\"}")
+check "a 4th code in the hour is refused (3 per email per hour)" "$r" "Too many codes"
+
+EDEV3="dev-emailcheck3-$TS"
+post checkout_email_code "{\"device_id\":\"$EDEV3\",\"email\":\"late@example.com\"}" >/dev/null; LC=$(ecode late@example.com)
+sql "UPDATE $DB.license_email_codes SET expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 MINUTE) WHERE device_id='$EDEV3';"
+r=$(post checkout_email_verify "{\"device_id\":\"$EDEV3\",\"email\":\"late@example.com\",\"code\":\"$LC\"}")
+check "an expired code is refused" "$r" "not right"
+
+fake mode '{"mail_500":true}'
+r=$(post checkout_email_code "{\"device_id\":\"$EDEV3\",\"email\":\"bounce@example.com\"}")
+fake mode '{"mail_500":false}'
+check "mail service down: a clear message" "$r" "could not be emailed"
+check "...and the unsent code does not count against the customer" "$(sql "SELECT COUNT(*) FROM $DB.license_email_codes WHERE email='bounce@example.com';")" "0"
+
+# Old apps (no code step) keep working until the vendor switches the requirement on.
+r=$(post checkout_start "{\"device_id\":\"$EDEV3\",\"plan_id\":\"m3\",\"email\":\"late@example.com\"}")
+check "switch OFF: an unconfirmed email can still start a payment (apps before 2.1.8)" "$(jget "$r" success)" "true"
+echo on > "$REQFLAG"
+r=$(post checkout_start "{\"device_id\":\"$EDEV2\",\"plan_id\":\"m3\",\"email\":\"second@example.com\"}")
+check "switch ON: an unconfirmed email cannot start a payment" "$(jget "$r" email_code_required)" "true"
+check "switch ON: ...nothing was recorded" "$(sql "SELECT COUNT(*) FROM $DB.license_purchases WHERE device_id='$EDEV2';")" "0"
+r=$(post checkout_start "{\"device_id\":\"other-$EDEV\",\"plan_id\":\"m3\",\"email\":\"check@example.com\"}")
+check "switch ON: an email confirmed on ANOTHER device does not count" "$(jget "$r" email_code_required)" "true"
+r=$(post checkout_start "{\"device_id\":\"$EDEV\",\"plan_id\":\"m3\",\"email\":\"Check@Example.com\"}")
+check "switch ON: the confirmed email on its own device starts the payment" "$(jget "$r" success)" "true"
+sql "UPDATE $DB.license_email_codes SET verified_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 25 HOUR) WHERE device_id='$EDEV';"
+r=$(post checkout_start "{\"device_id\":\"$EDEV\",\"plan_id\":\"m6\",\"email\":\"check@example.com\"}")
+check "switch ON: a confirmation older than a day must be done again" "$(jget "$r" email_code_required)" "true"
+rm -f "$REQFLAG"
+
+section "website email check: nexapos.cc shows the downloads only after a 4-digit code (2026-12-13)"
+sql "DELETE FROM $DB.lead_attempts; UPDATE $DB.license_email_codes SET ip_address='10.9.9.9' WHERE ip_address='127.0.0.1';"
+BID="browserA${TS}xyz"; BID2="browserB${TS}xyz"; BID3="browserC${TS}xyz"
+SEMAIL="site-$TS@example.com"
+lead() { post register_lead "{\"name\":\"Ann\",\"email\":\"$1\",\"business_name\":\"Ann Shop\",\"phone\":\"0712345678\",\"browser_id\":\"$2\",\"code\":\"$3\"}"; }
+r=$(post register_lead "{\"name\":\"Ann\",\"email\":\"$SEMAIL\",\"phone\":\"0712345678\"}")
+check "register without a code (old page): refused, the page is told to ask for the code" "$(jget "$r" email_code_required)" "true"
+check "...nothing was registered" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "0"
+check "...and no welcome email" "$(mail_count "$SEMAIL")" "0"
+r=$(post site_email_code "{\"browser_id\":\"short\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "send: a bad browser id is refused" "$r" "Reload the page"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"not-an-email\",\"purpose\":\"register\"}")
+check "send: a bad email is refused" "$r" "valid email"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "send (register): a code is emailed" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/false"
+SC=$(ecode "$SEMAIL")
+check "send: 4 digits" "${#SC}" "4"
+check "send: the email says to type it on the website" "$(jget "$(mail_last "$SEMAIL")" text)" "Type it on nexapos.cc"
+check "send: ...in the HTML too" "$(jget "$(mail_last "$SEMAIL")" html)" "on nexapos.cc"
+check_not "send: the response never carries the code" "$r" "\"$SC\""
+check "DB: stored under site- + the browser id" "$(sql "SELECT COUNT(*) FROM $DB.license_email_codes WHERE device_id='site-$BID';")" "1"
+WS=$([ "$SC" = "1111" ] && echo 2222 || echo 1111)
+r=$(lead "$SEMAIL" "$BID" "$WS")
+check "register with a wrong code: refused" "$r" "not right"
+check "...and the page keeps the code step" "$(jget "$r" email_code_required)" "true"
+check "...nothing registered" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "0"
+r=$(lead "$SEMAIL" "$BID2" "$SC")
+check "register with the right code but from ANOTHER browser: refused" "$r" "not right"
+r=$(lead "$SEMAIL" "$BID" "$SC")
+check "register with the right code: registered" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/"
+check "DB: the lead is saved once" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "1"
+check "the welcome email is sent" "$(jget "$(mail_last "$SEMAIL")" subject)" "Welcome to NexaPOS"
+N=$(mail_count "$SEMAIL")
+r=$(lead "$SEMAIL" "$BID" "")
+check "register again in the same browser today (no code): just the downloads" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/true"
+check "...no second welcome email" "$(mail_count "$SEMAIL")" "$N"
+r=$(lead "$SEMAIL" "$BID3" "")
+check "the same email from a new browser needs its own code" "$(jget "$r" email_code_required)" "true"
+r=$(post site_email_code "{\"browser_id\":\"$BID\",\"email\":\"$SEMAIL\",\"purpose\":\"register\"}")
+check "asking again in the confirmed browser: no new code needed" "$(jget "$r" confirmed)" "true"
+check "...and no email" "$(mail_count "$SEMAIL")" "$N"
+
+# Already registered? (lookup)
+r=$(post site_email_code "{\"browser_id\":\"$BID3\",\"email\":\"nobody-$TS@example.com\",\"purpose\":\"lookup\"}")
+check "lookup: an email not on file is told so" "$r" "don't have that email"
+check "...and no code is mailed to it" "$(mail_count "nobody-$TS@example.com")" "0"
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\"}")
+check "lookup without a code: refused (nobody can test emails without the inbox)" "$(jget "$r" email_code_required)" "true"
+r=$(post check_lead "{\"email\":\"$SEMAIL\"}")
+check "lookup from the old page (no browser id): refused" "$(jget "$r" email_code_required)" "true"
+r=$(post site_email_code "{\"browser_id\":\"$BID3\",\"email\":\"$SEMAIL\",\"purpose\":\"lookup\"}")
+check "lookup: a code is emailed for a registered email" "$(jget "$r" success)/$(jget "$r" confirmed)" "true/false"
+LC2=$(ecode "$SEMAIL")
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\",\"code\":\"$LC2\"}")
+check "lookup with the right code: the downloads" "$(jget "$r" success)" "true"
+r=$(post check_lead "{\"email\":\"$SEMAIL\",\"browser_id\":\"$BID3\"}")
+check "lookup again in that browser today: no code needed" "$(jget "$r" success)" "true"
+r=$(post check_lead "{\"email\":\"check@example.com\",\"browser_id\":\"$EDEV\"}")
+check "an email confirmed in the APP does not count on the website" "$(jget "$r" email_code_required)" "true"
+r=$(post checkout_start "{\"device_id\":\"site-$BID\",\"plan_id\":\"m3\",\"email\":\"$SEMAIL\"}")
+check "(switch OFF) a website confirmation is not an app device either - nothing special happens" "$(jget "$r" success)" "true"
+echo on > "$REQFLAG"
+r=$(post checkout_start "{\"device_id\":\"dev-site-x-$TS\",\"plan_id\":\"m3\",\"email\":\"$SEMAIL\"}")
+check "switch ON: a website confirmation does not let an app device pay unconfirmed" "$(jget "$r" email_code_required)" "true"
+rm -f "$REQFLAG"
+for i in 1 2 3 4 5 6; do r=$(post site_email_code "{\"browser_id\":\"$BID2\",\"email\":\"nobody2-$TS@example.com\",\"purpose\":\"lookup\"}"); done
+check "lookups are limited per connection (5 an hour, shared with registrations)" "$r" "Too many attempts"
+
+section "signed releases: set_latest_version stores the signature, latest_version serves it"
+SIG='OS+ifipPSr5nQzJYDfvd5KlR79MYveX+//57K8Rhf1rsNtk3O7e3vtdQ8l14r/vEjn6KbWhvFN/XkGkqIyPoCQ=='
+H64=ab220a797bdad6b1b37c7cfcdf5129ac93a42a4c13cd9b28f57d69bf57b37d5a
+pub() { curl -s -X POST "$LI?action=set_latest_version" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$1"; }
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"$SIG\"}")
+check "publish with a signature" "$r" '"success":true'
+r=$(curl -s "$LI?action=latest_version")
+check "latest_version serves the signature unchanged" "$(jget "$r" release_signature)" "$SIG"
+check "...with the release" "$(jget "$r" version)" "2.1.8"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"abc\"}")
+check "a signature that is not 64 bytes is refused" "$r" "64-byte signature"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\\nandroid_url=y\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\",\"release_signature\":\"$SIG\"}")
+check "a line break inside a signed value is refused" "$r" "line breaks"
+r=$(pub "{\"version\":\"2.1.8\",\"windows_installer_url\":\"https://x.example/s.exe\",\"windows_installer_sha256\":\"$H64\",\"android_url\":\"https://x.example/a.apk\"}")
+check "publishing without a signature still works (the app decides)" "$r" '"success":true'
+check "...and clears the old signature" "$(jget "$(curl -s "$LI?action=latest_version")" release_signature)" ""
+r=$(curl -s -X POST "$LI?action=set_latest_version" -H "Content-Type: application/json" -d '{"version":"9.9.9"}')
+check "publishing still needs the admin secret" "$r" "admin secret"
 
 section "nothing else broke"
 issue=$(curl -s -X POST "$LI?action=issue" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"license_duration_days":30}')

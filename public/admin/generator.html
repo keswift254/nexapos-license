@@ -183,10 +183,11 @@
   button.small { width: auto; padding: 5px 12px; font-size: 12px; border-radius: 8px; }
   .empty { color: var(--muted); font-size: 12.5px; }
 </style>
+<link rel="stylesheet" href="admin-glass.css">
 </head>
-<body>
+<body class="generator">
   <div class="page-head">
-    <h1>NexaPOS Key Generator</h1>
+    <h1>NexaPOS Key <span class="gold">Generator</span></h1>
     <p class="sub">Run this after a customer pays. The code is redeemable for a limited window and locks to whichever device activates it first.</p>
   </div>
 
@@ -255,13 +256,14 @@
   </div>
 
   <div class="card" id="setExpiryCard">
-    <div class="card-title"><span class="emoji">📅</span> Change a license expiry date</div>
+    <div class="card-title"><span class="emoji">📅</span> Change a license term</div>
     <label for="setExpiryCode">Activated license code</label>
-    <input id="setExpiryCode" placeholder="the activated code to correct">
+    <input id="setExpiryCode" placeholder="the activated code to change">
     <label for="setExpiryDate">New expiry date and time (your local time)</label>
     <input id="setExpiryDate" type="datetime-local">
     <button id="setExpiryBtn">Change expiry date</button>
-    <div class="hint" style="margin-top:10px">This replaces the current end date exactly and can shorten or extend access. For a normal renewal, use Extend a license above.</div>
+    <button id="setNeverExpiresBtn" class="secondary" type="button">Make it never expire</button>
+    <div class="hint" style="margin-top:10px"><b>Change expiry date</b> replaces the end date exactly - it can shorten or extend access, and gives a never-expiring license an end date. <b>Make it never expire</b> takes the end date away. The device learns either on its next check. For a normal renewal, use Extend a license above.</div>
     <div class="msg" id="setExpiryMsg"></div>
   </div>
 
@@ -388,6 +390,14 @@
     <button class="secondary" id="hashFilesBtn">Fetch &amp; verify files</button>
     <div class="msg" id="hashMsg"></div>
     <div class="divider-space"></div>
+    <div class="sign-box">
+      <label>Sign this release</label>
+      <button class="secondary" id="copyReleaseTextBtn" type="button">Copy release text</button>
+      <label for="publishSignature">Signature</label>
+      <input id="publishSignature" placeholder="Paste the signature" autocomplete="off" spellcheck="false">
+      <div class="msg" id="signMsg"></div>
+    </div>
+    <div class="divider-space"></div>
     <button id="publishBtn" disabled>Publish update</button>
     <div class="msg" id="publishMsg"></div>
   </div>
@@ -401,6 +411,6 @@
     <div class="msg" id="recoveryMsg"></div>
     <input id="recoveryPassword" readonly aria-label="One-time support password" hidden>
   </div>
-<script src="generator.js?v=2"></script>
+<script src="generator.js?v=4"></script>
 </body>
 </html>

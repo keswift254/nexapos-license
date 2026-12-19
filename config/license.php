@@ -89,4 +89,24 @@ if (is_file($localConfig)) {
     $config = array_replace_recursive($config, require $localConfig);
 }
 
+// The mailbox the code and receipt emails go out through when there is no Brevo key (on
+// NameCrane there is none - it lived in Render's settings). Same file format as the sync
+// server's config/support.local.php (support_email_from + smtp_host/port/secure/user/pass),
+// so that file can simply be copied here as mail.local.php. Private: never committed.
+$config['smtp'] = $config['smtp'] ?? [];
+$mailConfig = __DIR__ . '/mail.local.php';
+if (is_file($mailConfig)) {
+    $mail = require $mailConfig;
+    if (is_array($mail)) {
+        if (($config['mail_from'] ?? '') === '' && trim((string) ($mail['support_email_from'] ?? '')) !== '') {
+            $config['mail_from'] = trim((string) $mail['support_email_from']);
+        }
+        foreach (['host', 'port', 'secure', 'user', 'pass', 'verify_peer', 'timeout'] as $key) {
+            if (array_key_exists('smtp_' . $key, $mail)) {
+                $config['smtp'][$key] = $mail['smtp_' . $key];
+            }
+        }
+    }
+}
+
 return $config;

@@ -709,6 +709,37 @@ async function setLicenseExpiry() {
   }
 }
 
+/** Owner, 2026-12-19: an expiring license made never-expiring (set_expiry does the other way round). */
+async function setLicenseNeverExpires() {
+  const code = document.getElementById('setExpiryCode').value.trim();
+  document.getElementById('setExpiryMsg').className = 'msg';
+  if (!code) {
+    showMsg('setExpiryMsg', 'Enter the activated license code.', false);
+    return;
+  }
+  if (!confirm(`Make license ${code.toUpperCase()} never expire?\n\nThis takes away its current end date.`)) return;
+
+  const btn = document.getElementById('setNeverExpiresBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetch(serverUrl() + '?action=set_never_expires', {
+      method: 'POST',
+      headers: { 'X-Admin-Secret': adminSecret(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      showMsg('setExpiryMsg', data.unchanged ? 'This license already never expires.' : 'Done - this license now never expires.', true);
+    } else {
+      showMsg('setExpiryMsg', data.message || 'Could not change that license.', false);
+    }
+  } catch (e) {
+    showMsg('setExpiryMsg', 'Could not reach the license server: ' + e, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ---- Customers and purchases -------------------------------------------------
 // Everything below builds its rows with textContent, never innerHTML: emails and
 // device IDs are typed into the app by whoever installs it, so they are not
@@ -1091,7 +1122,109 @@ async function urlExists(url) {
   }
 }
 
+// ---------------------------------------------------------------- signed releases
+// The public halves of the two keys that sign releases (release-tools/update-signing - the private
+// keys never leave the vendor's PC). The same two are built into the app (2.1.8+), which refuses a
+// Windows update whose details are not signed by one of them. Checked here too, only to catch a
+// paste mistake before it reaches every till.
+const RELEASE_SIGNING_KEYS = {
+  MAIN: 'CJK7MoefCCPA/oi411rDrxbjjT9kZf0+FXsZfYXIaqQ=',
+  BACKUP: 'kNGIFRoXL4GmMOPDd5ppdEQoHldZy7kIqY3XeM0YTjE=',
+};
+
+// The exact text that is signed: every detail that decides what a till downloads and runs, as the
+// server will store and serve it (trimmed, hashes in lower case, a hash dropped when its URL is
+// blank). Must match releaseSigningText() in the app's update_signature.dart and sign-release.html.
+function releaseSigningText(f) {
+  const s = (v) => String(v ?? '').trim();
+  const sha = (url, value) => (s(url) ? s(value).toLowerCase() : '');
+  return [
+    'NexaPOS release v1',
+    'version=' + s(f.version),
+    'windows_installer_url=' + s(f.windowsInstallerUrl),
+    'windows_installer_sha256=' + s(f.windowsInstallerSha256).toLowerCase(),
+    'windows_legacy_installer_url=' + s(f.legacyUrl),
+    'windows_legacy_installer_sha256=' + sha(f.legacyUrl, f.legacySha256),
+    'android_url=' + s(f.androidUrl),
+    'android_sha256=' + s(f.androidSha256).toLowerCase(),
+    'patch_from_version=' + s(f.patchFromVersion),
+    'android_patch_url=' + s(f.androidPatchUrl),
+    'android_patch_sha256=' + sha(f.androidPatchUrl, f.androidPatchSha256),
+    'windows_installer_patch_url=' + s(f.windowsInstallerPatchUrl),
+    'windows_installer_patch_sha256=' + sha(f.windowsInstallerPatchUrl, f.windowsInstallerPatchSha256),
+    'windows_legacy_installer_patch_url=' + s(f.windowsLegacyPatchUrl),
+    'windows_legacy_installer_patch_sha256=' + sha(f.windowsLegacyPatchUrl, f.windowsLegacyPatchSha256),
+    'patch_applier_url=' + s(f.patchApplierUrl),
+    'patch_applier_sha256=' + sha(f.patchApplierUrl, f.patchApplierSha256),
+  ].join('\n') + '\n';
+}
+
+/** 'MAIN' / 'BACKUP' when [signatureB64] signs [text] with that key, 'bad' when it does not, 'unsupported' when this browser cannot check. */
+async function checkReleaseSignature(text, signatureB64) {
+  let signature;
+  try {
+    signature = Uint8Array.from(atob(String(signatureB64).trim()), (c) => c.charCodeAt(0));
+  } catch (_) {
+    return 'bad';
+  }
+  if (signature.length !== 64) return 'bad';
+  const data = new TextEncoder().encode(text);
+  for (const [name, keyB64] of Object.entries(RELEASE_SIGNING_KEYS)) {
+    let key;
+    try {
+      key = await crypto.subtle.importKey('raw', Uint8Array.from(atob(keyB64), (c) => c.charCodeAt(0)), { name: 'Ed25519' }, false, ['verify']);
+    } catch (_) {
+      return 'unsupported';
+    }
+    if (await crypto.subtle.verify({ name: 'Ed25519' }, key, signature, data)) return name;
+  }
+  return 'bad';
+}
+
+/** Everything the publish form says, exactly as publishVersion sends it. */
+function currentReleaseFields() {
+  return {
+    version: document.getElementById('publishVersion').value.trim(),
+    windowsInstallerUrl: document.getElementById('publishWindowsInstallerUrl').value.trim(),
+    androidUrl: document.getElementById('publishAndroidUrl').value.trim(),
+    windowsInstallerSha256: document.getElementById('publishWindowsInstallerSha256').value.trim(),
+    androidSha256: document.getElementById('publishAndroidSha256').value.trim(),
+    releaseNotes: document.getElementById('publishNotes').value.trim(),
+    legacyUrl: includeLegacy() ? document.getElementById('publishWindowsLegacyUrl').value.trim() : '',
+    legacySha256: includeLegacy() ? document.getElementById('publishWindowsLegacySha256').value.trim() : '',
+    patchFromVersion: includePatches() ? document.getElementById('publishPatchFromVersion').value.trim() : '',
+    androidPatchUrl: includePatches() ? document.getElementById('publishAndroidPatchUrl').value.trim() : '',
+    androidPatchSha256: includePatches() ? document.getElementById('publishAndroidPatchSha256').value.trim() : '',
+    windowsInstallerPatchUrl: includePatches() ? document.getElementById('publishWindowsInstallerPatchUrl').value.trim() : '',
+    windowsInstallerPatchSha256: includePatches() ? document.getElementById('publishWindowsInstallerPatchSha256').value.trim() : '',
+    windowsLegacyPatchUrl: includePatches() ? document.getElementById('publishWindowsLegacyPatchUrl').value.trim() : '',
+    windowsLegacyPatchSha256: includePatches() ? document.getElementById('publishWindowsLegacyPatchSha256').value.trim() : '',
+    patchApplierUrl: includePatches() ? document.getElementById('publishPatchApplierUrl').value.trim() : '',
+    patchApplierSha256: includePatches() ? document.getElementById('publishPatchApplierSha256').value.trim() : '',
+  };
+}
+
+async function copyReleaseText() {
+  const text = releaseSigningText(currentReleaseFields());
+  try {
+    await navigator.clipboard.writeText(text);
+    showMsg('signMsg', 'Release text copied. Paste it into sign-release.html on your PC, then paste the signature here.', true);
+  } catch (_) {
+    showMsg('signMsg', 'Could not copy automatically. Allow clipboard access for this page and try again.', false);
+  }
+}
+
+async function showSignatureState() {
+  const signature = document.getElementById('publishSignature').value.trim();
+  if (!signature) { document.getElementById('signMsg').className = 'msg'; return; }
+  const state = await checkReleaseSignature(releaseSigningText(currentReleaseFields()), signature);
+  if (state === 'MAIN' || state === 'BACKUP') showMsg('signMsg', `Signature checks out (${state === 'MAIN' ? 'main' : 'backup'} key).`, true);
+  else if (state === 'unsupported') showMsg('signMsg', 'This browser cannot check signatures - update Chrome or Edge. The tills will still check it.', false);
+  else showMsg('signMsg', 'This signature does not match the details above. Copy the release text and sign again.', false);
+}
+
 async function publishVersion() {
+  const releaseFields = currentReleaseFields();
   const version = document.getElementById('publishVersion').value.trim();
   const windowsInstallerUrl = document.getElementById('publishWindowsInstallerUrl').value.trim();
   const androidUrl = document.getElementById('publishAndroidUrl').value.trim();
@@ -1152,6 +1285,21 @@ async function publishVersion() {
       return;
     }
   }
+  // Every Windows till on 2.1.8 or later refuses an update whose details are not signed with one
+  // of RELEASE_SIGNING_KEYS - an unsigned or wrongly signed publish would strand them.
+  const releaseSignature = document.getElementById('publishSignature').value.trim();
+  if (!releaseSignature) {
+    showMsg('publishMsg', 'Sign this release first (see "Sign this release" above) - Windows NexaPOS 2.1.8 and later will not install an unsigned update.', false);
+    return;
+  }
+  const signatureState = await checkReleaseSignature(releaseSigningText(releaseFields), releaseSignature);
+  if (signatureState === 'bad') {
+    showMsg('publishMsg', 'The signature does not match these details. After any change, copy the release text and sign again.', false);
+    return;
+  }
+  if (signatureState === 'unsupported' && !confirm('This browser cannot check the signature (update Chrome or Edge). Publish anyway? If the signature is wrong, Windows tills will refuse this update.')) {
+    return;
+  }
   const publishBtn = document.getElementById('publishBtn');
   publishBtn.disabled = true;
   showMsg('publishMsg', 'Checking that every URL actually exists before publishing…', true);
@@ -1201,6 +1349,7 @@ async function publishVersion() {
         windows_legacy_installer_patch_sha256: windowsLegacyPatchSha256,
         patch_applier_url: patchApplierUrl,
         patch_applier_sha256: patchApplierSha256,
+        release_signature: releaseSignature,
         release_notes: releaseNotes,
       }),
     });
@@ -1242,6 +1391,7 @@ async function publishVersion() {
   on('unrevokeBtn', 'click', function (event) { unrevokeLicense(); });
   on('extendBtn', 'click', function (event) { extendLicense(); });
   on('setExpiryBtn', 'click', function (event) { setLicenseExpiry(); });
+  on('setNeverExpiresBtn', 'click', function (event) { setLicenseNeverExpires(); });
   on('findQuery', 'keydown', function (event) { if (event.key === 'Enter') findCustomer(); });
   on('findBtn', 'click', function (event) { findCustomer(); });
   on('moveBtn', 'click', function (event) { moveLicense(); });
@@ -1273,6 +1423,8 @@ async function publishVersion() {
   on('publishPatchApplierSha256', 'input', function (event) { updatePublishButtonState(); });
   on('hashFilesBtn', 'click', function (event) { hashBothPublishFiles(); });
   on('publishBtn', 'click', function (event) { publishVersion(); });
+  on('copyReleaseTextBtn', 'click', function (event) { copyReleaseText(); });
+  on('publishSignature', 'input', function (event) { showSignatureState(); });
   on('resetAuthenticatorBtn', 'click', function (event) { supportRecovery('reset_authenticator'); });
   on('supportAccessBtn', 'click', function (event) { supportRecovery('issue_support_access'); });
 })();

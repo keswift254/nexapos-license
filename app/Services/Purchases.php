@@ -114,6 +114,15 @@ final class Purchases
         if (!$this->paystack->enabled()) {
             return [['success' => false, 'message' => 'Online payment is not available yet. Contact NexaPOS for a license key.'], 503];
         }
+        // "Confirm your email" (EmailCheck). Asked of every app only once the vendor
+        // creates config/require_email_code.flag - apps before 2.1.8 have no code step.
+        if (self::emailCodeRequired() && !(new EmailCheck($this->pdo, $this->config))->confirmedRecently($email, $deviceId)) {
+            return [[
+                'success' => false,
+                'email_code_required' => true,
+                'message' => 'Confirm your email first: choose the plan again and enter the 4-digit code we email you. If NexaPOS does not ask for a code, update NexaPOS first.',
+            ], 422];
+        }
 
         Database::ensurePurchaseTable();
 
@@ -203,6 +212,12 @@ final class Purchases
 
         $this->pdo->prepare('UPDATE license_purchases SET authorization_url = ? WHERE id = ?')->execute([substr($url, 0, 500), $id]);
         return [$this->startedPayload($reference, $url, $plan), 200];
+    }
+
+    /** Is the emailed 4-digit code required before every checkout? (see EmailCheck) */
+    public static function emailCodeRequired(): bool
+    {
+        return is_file(__DIR__ . '/../../config/require_email_code.flag');
     }
 
     /** @return array{0: array, 1: int} */

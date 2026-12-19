@@ -16,6 +16,7 @@ spl_autoload_register(function (string $class): void {
 use License\Core\Database;
 use License\Core\LicenseCode;
 use License\Core\SupportRecovery;
+use License\Services\EmailCheck;
 use License\Services\Mailer;
 use License\Services\Paystack;
 use License\Services\Plans;
@@ -188,6 +189,88 @@ if ($action === 'health' && $method === 'GET') {
 }
 
 /**
+ * The website's email check (owner, 2026-12-13): nexapos.cc shows the download links only
+ * after the visitor has confirmed their email with a 4-digit code (EmailCheck, the same
+ * codes the app uses before paying). The browser is the "device": the page keeps a random
+ * id and sends it as browser_id; codes and confirmations are stored under "site-" + that id.
+ */
+function siteEmailDevice(array $body): ?string
+{
+    $browserId = trim((string) ($body['browser_id'] ?? ''));
+    return preg_match('/^[A-Za-z0-9_-]{16,58}$/', $browserId) === 1 ? 'site-' . $browserId : null;
+}
+
+/**
+ * Has the visitor proven [$email] is theirs - by the code they typed now, or by a code
+ * confirmed in this browser within the last day? Null when yes; otherwise the answer to
+ * send back (email_code_required tells the page to show the code step).
+ */
+function siteEmailProblem(PDO $pdo, array $config, array $body, string $email): ?array
+{
+    $device = siteEmailDevice($body);
+    $check = new EmailCheck($pdo, $config);
+    $code = trim((string) ($body['code'] ?? ''));
+    if ($device !== null && $code !== '') {
+        [$payload, $status] = $check->verify(['device_id' => $device, 'email' => $email, 'code' => $code]);
+        if ($status === 200 && ($payload['confirmed'] ?? false) === true) {
+            return null;
+        }
+        return [$payload + ['email_code_required' => true], $status];
+    }
+    if ($device !== null && $check->confirmedRecently($email, $device)) {
+        return null;
+    }
+    return [['success' => false, 'email_code_required' => true, 'message' => 'Confirm your email with the 4-digit code we email you first.'], 422];
+}
+
+/** One more registration or lookup from this connection - false once it made 5 in the last hour. */
+function leadAttemptAllowed(PDO $pdo): bool
+{
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    if ($ip === '') {
+        return true;
+    }
+    $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+    $recent->execute([$ip]);
+    if ((int) $recent->fetchColumn() >= 5) {
+        return false;
+    }
+    $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)')->execute([$ip]);
+    return true;
+}
+
+/**
+ * The website asks for a code. purpose "register" (the Get NexaPOS form) mails a code to
+ * any address; purpose "lookup" (Already registered?) first checks the email is on file -
+ * which the lookup always told, and still under the same per-connection limit - so no code
+ * is mailed for an address that would lead nowhere. confirmed:true = this browser already
+ * confirmed this email today, no code needed.
+ */
+if ($action === 'site_email_code' && $method === 'POST') {
+    $body = requestBody();
+    $email = strtolower(trim((string) ($body['email'] ?? '')));
+    $device = siteEmailDevice($body);
+    if ($device === null) {
+        jsonResponse(['success' => false, 'message' => 'Reload the page and try again.'], 422);
+    }
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        jsonResponse(['success' => false, 'message' => 'Enter a valid email address.'], 422);
+    }
+    if (($body['purpose'] ?? '') === 'lookup') {
+        if (!leadAttemptAllowed($pdo)) {
+            jsonResponse(['success' => false, 'message' => 'Too many attempts from this connection. Try again later.'], 429);
+        }
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM leads WHERE email = ?');
+        $stmt->execute([$email]);
+        if ((int) $stmt->fetchColumn() === 0) {
+            jsonResponse(['success' => false, 'message' => "We don't have that email on file. Register below instead."], 404);
+        }
+    }
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->send(['device_id' => $device, 'email' => $email], callerIp(), true);
+    jsonResponse($payload, $status);
+}
+
+/**
  * Public registration from the marketing/download site - a lead, not a
  * gate. See leads' own schema comment: purchase and key issuance stay
  * manual, this just tells the vendor who downloaded and how to follow
@@ -212,6 +295,13 @@ if ($action === 'register_lead' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Enter a valid phone number starting with 07 or 01 (10 digits).'], 422);
     }
 
+    // The email must be confirmed with a code first (see siteEmailProblem) - before the
+    // per-connection limit below, so a mistyped code does not use up a registration.
+    $problem = siteEmailProblem($pdo, $licenseConfig, $body, $email);
+    if ($problem !== null) {
+        jsonResponse($problem[0], $problem[1]);
+    }
+
     // This is the one action on this server callable cross-origin by
     // anyone (see the CORS comment above) with no auth of any kind - and
     // a successful call sends two real emails (vendor notification +
@@ -220,15 +310,8 @@ if ($action === 'register_lead' && $method === 'POST') {
     // vendor's inbox. leads.email being UNIQUE already stops the same
     // address being hit twice; this stops the same submitter from just
     // moving on to a new address each time.
-    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-    if ($ip !== '') {
-        $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
-        $recent->execute([$ip]);
-        if ((int) $recent->fetchColumn() >= 5) {
-            jsonResponse(['success' => false, 'message' => 'Too many registrations from this connection. Try again later.'], 429);
-        }
-        $log = $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)');
-        $log->execute([$ip]);
+    if (!leadAttemptAllowed($pdo)) {
+        jsonResponse(['success' => false, 'message' => 'Too many registrations from this connection. Try again later.'], 429);
     }
 
     // leads.email is UNIQUE - catching the constraint violation is the
@@ -239,7 +322,9 @@ if ($action === 'register_lead' && $method === 'POST') {
         $insert->execute([$name, $email, $businessName !== '' ? $businessName : null, $phone]);
     } catch (\PDOException $e) {
         if ((int) $e->getCode() === 23000) {
-            jsonResponse(['success' => false, 'message' => 'This email is already registered. Check your inbox, or contact us on WhatsApp if you need help.'], 409);
+            // Already registered - and the visitor has just proven the email is theirs, so
+            // they simply get the downloads (no second welcome email).
+            jsonResponse(['success' => true, 'already_registered' => true]);
         }
         throw $e;
     }
@@ -300,21 +385,12 @@ if ($action === 'check_lead' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Enter a valid email address.'], 422);
     }
 
-    // Shares register_lead's own IP throttle pool (same table, same
-    // limit) rather than a separate counter - confirming/denying
-    // whether an email is registered is itself a small enumeration
-    // surface worth rate limiting, same spirit as that existing check,
-    // and a combined per-IP budget across both lead actions is simpler
-    // than maintaining two.
-    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-    if ($ip !== '') {
-        $recent = $pdo->prepare('SELECT COUNT(*) FROM lead_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
-        $recent->execute([$ip]);
-        if ((int) $recent->fetchColumn() >= 5) {
-            jsonResponse(['success' => false, 'message' => 'Too many attempts from this connection. Try again later.'], 429);
-        }
-        $log = $pdo->prepare('INSERT INTO lead_attempts (ip_address) VALUES (?)');
-        $log->execute([$ip]);
+    // Only for the person who owns the email: the code mailed by site_email_code (which
+    // also carries the per-connection limit this lookup used to have), or this browser
+    // confirmed it today.
+    $problem = siteEmailProblem($pdo, $licenseConfig, $body, $email);
+    if ($problem !== null) {
+        jsonResponse($problem[0], $problem[1]);
     }
 
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM leads WHERE email = ?');
@@ -652,30 +728,43 @@ if (in_array($action, ['reset_authenticator', 'issue_support_access'], true) && 
             ON DUPLICATE KEY UPDATE authenticator_generation = authenticator_generation + 1')->execute([$deviceId]);
         jsonResponse(['success' => true, 'message' => 'Reset queued. On the device, connect to the internet and click Check for approved reset.']);
     }
-    $code = bin2hex(random_bytes(24));
-    $pdo->prepare('INSERT INTO device_security_recovery (device_id, access_hash, access_expires_at) VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))
-        ON DUPLICATE KEY UPDATE access_hash = VALUES(access_hash), access_expires_at = VALUES(access_expires_at), access_used_at = NULL')
-        ->execute([$deviceId, hash('sha256', $code)]);
+    // 6 characters (2.1.6, was 48 hex): easy to read out over the phone. Still one use, 15 minutes, this device only,
+    // and only with that device's own activation token - plus at most 5 wrong tries (see redeem_support_access).
+    $code = SupportRecovery::newCode();
+    $pdo->prepare('INSERT INTO device_security_recovery (device_id, access_hash, access_expires_at, access_attempts)
+        VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 0)
+        ON DUPLICATE KEY UPDATE access_hash = VALUES(access_hash), access_expires_at = VALUES(access_expires_at),
+          access_used_at = NULL, access_attempts = 0')
+        ->execute([$deviceId, SupportRecovery::hash($deviceId, $code)]);
     jsonResponse(['success' => true, 'username' => 'nexapos-support', 'password' => $code,
-        'message' => 'One-time support password. Expires in 15 minutes; bound to this device.']);
+        'message' => 'One-time support code. Expires in 15 minutes; works once, on this device only; 5 wrong tries cancel it.']);
 }
 
 if ($action === 'redeem_support_access' && $method === 'POST') {
     $body = requestBody();
     $deviceId = trim((string) ($body['device_id'] ?? ''));
-    $code = trim((string) ($body['password'] ?? ''));
+    $code = SupportRecovery::normalize((string) ($body['password'] ?? ''));
     $token = preg_replace('/^Bearer\s+/i', '', trim(headerValue('Authorization')));
-    if (!preg_match('/^[a-f0-9]{48}$/D', $code) || $deviceId === '' || $token === '') {
+    if ($code === null || $deviceId === '' || $token === '') {
         jsonResponse(['success' => false, 'message' => 'Invalid support credentials.'], 401);
     }
     SupportRecovery::ensureSchema($pdo);
-    $redeem = $pdo->prepare('UPDATE device_security_recovery r SET access_hash = NULL, access_used_at = UTC_TIMESTAMP()
-        WHERE r.device_id = ? AND r.access_hash = ? AND r.access_expires_at > UTC_TIMESTAMP()
+    $device = 'r.device_id = ? AND r.access_hash IS NOT NULL AND r.access_expires_at > UTC_TIMESTAMP()
         AND EXISTS (SELECT 1 FROM license_keys k WHERE k.device_id = r.device_id
-          AND k.activation_token_hash = ? AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP()))');
-    $redeem->execute([$deviceId, hash('sha256', $code), hash('sha256', $token)]);
+          AND k.activation_token_hash = ? AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP()))';
+    // Count the try BEFORE checking the code, atomically, so racing requests cannot get more than MAX_ATTEMPTS.
+    $spend = $pdo->prepare('UPDATE device_security_recovery r SET access_attempts = access_attempts + 1
+        WHERE ' . $device . ' AND r.access_attempts < ' . SupportRecovery::MAX_ATTEMPTS);
+    $spend->execute([$deviceId, hash('sha256', $token)]);
+    if ($spend->rowCount() !== 1) {
+        jsonResponse(['success' => false, 'message' => 'Support code expired, already used, or tried too many times. Ask NexaPOS support for a new one.'], 401);
+    }
+    $hashes = [SupportRecovery::hash($deviceId, $code), hash('sha256', $code)]; // the second: a pre-2.1.6 password
+    $redeem = $pdo->prepare('UPDATE device_security_recovery r SET access_hash = NULL, access_used_at = UTC_TIMESTAMP()
+        WHERE ' . $device . ' AND r.access_hash IN (?, ?)');
+    $redeem->execute([$deviceId, hash('sha256', $token), $hashes[0], $hashes[1]]);
     if ($redeem->rowCount() !== 1) {
-        jsonResponse(['success' => false, 'message' => 'Support password expired, already used, or belongs to another device.'], 401);
+        jsonResponse(['success' => false, 'message' => 'That support code is not right. Check it with NexaPOS support.'], 401);
     }
     jsonResponse(['success' => true]);
 }
@@ -920,6 +1009,41 @@ if ($action === 'set_expiry' && $method === 'POST') {
 }
 
 /**
+ * Admin (owner, 2026-12-19): turns an activated license that has an end date into one that never expires. The other way
+ * round - a never-expiring license given an end date - is set_expiry above. A free trial cannot be made a license this
+ * way (it would stay a trial, cash sales only): issue a real license instead. The app learns it on its next check and
+ * counts as never expiring from then on (its saved end date is cleared).
+ */
+if ($action === 'set_never_expires' && $method === 'POST') {
+    requireAdmin($licenseConfig);
+    $body = requestBody();
+    $code = strtoupper(trim((string) ($body['code'] ?? '')));
+    if ($code === '') {
+        jsonResponse(['success' => false, 'message' => 'code is required.'], 422);
+    }
+    $stmt = $pdo->prepare('SELECT id, activated_at, revoked, valid_until FROM license_keys WHERE code = ?');
+    $stmt->execute([$code]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        jsonResponse(['success' => false, 'message' => 'No license key with that code.'], 404);
+    }
+    if ($row['activated_at'] === null) {
+        jsonResponse(['success' => false, 'message' => 'This key has not been activated yet - it has no license expiry to change.'], 422);
+    }
+    if ((int) $row['revoked'] === 1) {
+        jsonResponse(['success' => false, 'message' => 'This key has been revoked. Unrevoke it before changing its expiry.'], 422);
+    }
+    if (isset(Trials::trialKeyIds($pdo, [(int) $row['id']])[(int) $row['id']])) {
+        jsonResponse(['success' => false, 'message' => 'This is a free trial. Issue a real license instead.'], 422);
+    }
+    if ($row['valid_until'] === null) {
+        jsonResponse(['success' => true, 'valid_until' => null, 'never_expires' => true, 'unchanged' => true]);
+    }
+    $pdo->prepare('UPDATE license_keys SET valid_until = NULL, valid_days = NULL WHERE code = ?')->execute([$code]);
+    jsonResponse(['success' => true, 'valid_until' => null, 'never_expires' => true]);
+}
+
+/**
  * Public - the app checks this (piggybacking on its existing periodic
  * sync timer, see nexapos_mobile's UpdateService) to see if a newer
  * build exists. No auth: version metadata isn't sensitive, and every
@@ -927,7 +1051,12 @@ if ($action === 'set_expiry' && $method === 'POST') {
  */
 if ($action === 'latest_version' && $method === 'GET') {
     try {
-        $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes, updated_at FROM app_version WHERE id = 1');
+        try {
+            $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_signature, release_notes, updated_at FROM app_version WHERE id = 1');
+        } catch (\PDOException $e) {
+            if (($e->errorInfo[1] ?? null) !== 1054) throw $e;
+            $stmt = $pdo->query('SELECT version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes, updated_at FROM app_version WHERE id = 1');
+        }
     } catch (\PDOException $e) {
         // Keep existing installs checking for updates while the one-time
         // column migrations are being applied to the live database.
@@ -949,6 +1078,7 @@ if ($action === 'latest_version' && $method === 'GET') {
         jsonResponse(['success' => false, 'message' => 'No version has been published yet.'], 404);
     }
     $row['windows_installer_url'] = $row['windows_installer_url'] ?? null;
+    $row['release_signature'] = $row['release_signature'] ?? null;
     $row['windows_installer_sha256'] = $row['windows_installer_sha256'] ?? null;
     $row['windows_legacy_installer_url'] = $row['windows_legacy_installer_url'] ?? null;
     $row['windows_legacy_installer_sha256'] = $row['windows_legacy_installer_sha256'] ?? null;
@@ -1027,6 +1157,24 @@ if ($action === 'set_latest_version' && $method === 'POST') {
         'windows_legacy_installer_patch' => ['windows_legacy_installer_patch_url', 'windows_legacy_installer_patch_sha256'],
         'patch_applier' => ['patch_applier_url', 'patch_applier_sha256'],
     ];
+    // The release details signed on the vendor's own PC (release-tools/update-signing):
+    // base64 of a 64-byte Ed25519 signature. Stored as given; the APP checks it against
+    // the public keys built into it, so this server never needs (or holds) the key.
+    $releaseSignature = trim((string) ($body['release_signature'] ?? ''));
+    if ($releaseSignature !== '') {
+        $raw = base64_decode($releaseSignature, true);
+        if ($raw === false || strlen($raw) !== 64) {
+            jsonResponse(['success' => false, 'message' => 'release_signature must be the base64 of a 64-byte signature, or left blank.'], 422);
+        }
+    }
+    // A line break inside any signed value would make two different releases read the
+    // same once joined into the signed text.
+    foreach (['version', 'windows_installer_url', 'android_url', 'windows_legacy_installer_url', 'patch_from_version',
+        'android_patch_url', 'windows_installer_patch_url', 'windows_legacy_installer_patch_url', 'patch_applier_url'] as $field) {
+        if (preg_match('/[\x00-\x1F\x7F]/', (string) ($body[$field] ?? '')) === 1) {
+            jsonResponse(['success' => false, 'message' => "$field must not contain line breaks or control characters."], 422);
+        }
+    }
     $patchValues = [];
     foreach ($patchPairs as $label => [$urlField, $shaField]) {
         $url = trim((string) ($body[$urlField] ?? ''));
@@ -1042,8 +1190,8 @@ if ($action === 'set_latest_version' && $method === 'POST') {
     }
     try {
         $upsert = $pdo->prepare('
-            INSERT INTO app_version (id, version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_notes)
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO app_version (id, version, windows_url, windows_installer_url, android_url, windows_sha256, windows_installer_sha256, android_sha256, windows_legacy_installer_url, windows_legacy_installer_sha256, patch_from_version, android_patch_url, android_patch_sha256, windows_installer_patch_url, windows_installer_patch_sha256, windows_legacy_installer_patch_url, windows_legacy_installer_patch_sha256, patch_applier_url, patch_applier_sha256, release_signature, release_notes)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE version = VALUES(version), windows_url = VALUES(windows_url),
                 windows_installer_url = VALUES(windows_installer_url), android_url = VALUES(android_url),
                 windows_sha256 = VALUES(windows_sha256), windows_installer_sha256 = VALUES(windows_installer_sha256),
@@ -1057,6 +1205,7 @@ if ($action === 'set_latest_version' && $method === 'POST') {
                 windows_legacy_installer_patch_url = VALUES(windows_legacy_installer_patch_url),
                 windows_legacy_installer_patch_sha256 = VALUES(windows_legacy_installer_patch_sha256),
                 patch_applier_url = VALUES(patch_applier_url), patch_applier_sha256 = VALUES(patch_applier_sha256),
+                release_signature = VALUES(release_signature),
                 release_notes = VALUES(release_notes)
         ');
         $upsert->execute([
@@ -1078,6 +1227,7 @@ if ($action === 'set_latest_version' && $method === 'POST') {
             $patchValues['windows_legacy_installer_patch_sha256'],
             $patchValues['patch_applier_url'],
             $patchValues['patch_applier_sha256'],
+            $releaseSignature !== '' ? $releaseSignature : null,
             $releaseNotes !== '' ? $releaseNotes : null,
         ]);
     } catch (\PDOException $e) {
@@ -1140,6 +1290,21 @@ if ($action === 'delete_plan' && $method === 'POST') {
 if ($action === 'plans' && $method === 'GET') {
     // ?v=2: the app understands `days` and `test` on a plan (see Purchases::plans).
     [$payload, $status] = purchasesService($pdo, $licenseConfig)->plans(($_GET['v'] ?? '') === '2');
+    jsonResponse($payload, $status);
+}
+
+/*
+ * "Confirm your email" before paying (app 2.1.8+): checkout_email_code emails a 4-digit
+ * code to the receipt address, checkout_email_verify checks what the customer typed.
+ * Both are the customer's own, like checkout_start: no admin secret.
+ */
+if ($action === 'checkout_email_code' && $method === 'POST') {
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->send(requestBody(), callerIp());
+    jsonResponse($payload, $status);
+}
+
+if ($action === 'checkout_email_verify' && $method === 'POST') {
+    [$payload, $status] = (new EmailCheck($pdo, $licenseConfig))->verify(requestBody());
     jsonResponse($payload, $status);
 }
 

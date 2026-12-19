@@ -56,12 +56,15 @@ test('every control that had an inline handler is still wired to the same action
       'ticketDialogClose click closeTicketDialog()', 'ticketResolveBtn click resolveTicket()', 'ticketReplyBtn click sendTicketReply()',
       'licenseCheckBtn click checkLicensesNow()', 'licenseSaveBtn click saveLicenseSettings()',
       'licenseMode change licenseSettingsEdited = true', 'licenseGrace input licenseSettingsEdited = true',
+      "adminSecret keydown if (event.key === 'Enter') loadDashboard()", 'pauseBtn click toggleAutoRefresh()',
+      'signOutBtn click signOut()', 'shopDialogClose click closeShopDialog()',
     ],
     generator: [
       'expiryPreset change onExpiryPresetChange()', 'durationPreset change onDurationPresetChange()', 'generateBtn click generateKey()',
       'revokeBtn click revokeKey()', 'unrevokeBtn click unrevokeLicense()', 'extendBtn click extendLicense()',
       'setExpiryBtn click setLicenseExpiry()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
       'moveBtn click moveLicense()', 'purchasesBtn click loadPurchases()', 'plansBtn click loadPlans()',
+      'copyReleaseTextBtn click copyReleaseText()', 'publishSignature input showSignatureState()',
       ...['windowsInstaller:publishWindowsInstallerUrl', 'android:publishAndroidUrl', 'windowsLegacy:publishWindowsLegacyUrl',
         'androidPatch:publishAndroidPatchUrl', 'windowsInstallerPatch:publishWindowsInstallerPatchUrl',
         'windowsLegacyPatch:publishWindowsLegacyPatchUrl', 'patchApplier:publishPatchApplierUrl']

@@ -20,6 +20,8 @@ class Mailer
     private string $fromEmail;
     private string $fromName;
     private string $baseUrl;
+    /** @var array<string,mixed> the NameCrane mailbox (see config/mail.local.php); used when there is no Brevo key */
+    private array $smtp;
 
     public function __construct(array $config)
     {
@@ -28,6 +30,7 @@ class Mailer
         $this->fromName = (string) ($config['mail_from_name'] ?? 'NexaPOS');
         // Only ever changed to point the tests at a fake.
         $this->baseUrl = rtrim((string) ($config['brevo_base_url'] ?? 'https://api.brevo.com'), '/');
+        $this->smtp = (array) ($config['smtp'] ?? []);
     }
 
     /**
@@ -37,8 +40,12 @@ class Mailer
      */
     public function send(string $toEmail, string $subject, string $textBody, ?string $htmlBody = null, ?string $replyTo = null): void
     {
+        if ($this->fromEmail !== '' && $this->apiKey === '' && trim((string) ($this->smtp['host'] ?? '')) !== '') {
+            $this->sendThroughMailbox($toEmail, $subject, $textBody, $htmlBody, $replyTo);
+            return;
+        }
         if ($this->apiKey === '' || $this->fromEmail === '') {
-            throw new \RuntimeException('Mail is not configured (BREVO_API_KEY/MAIL_FROM).');
+            throw new \RuntimeException('Mail is not configured (BREVO_API_KEY/MAIL_FROM, or the mailbox in config/mail.local.php).');
         }
 
         $payload = [
@@ -81,6 +88,49 @@ class Mailer
             $decoded = json_decode((string) $raw, true);
             $message = is_array($decoded) ? (string) ($decoded['message'] ?? $raw) : (string) $raw;
             throw new \RuntimeException("Brevo rejected the email (HTTP $httpCode): $message");
+        }
+    }
+
+    /**
+     * Sends through the shop's own mailbox over authenticated SMTP - the same way (and the
+     * same mailbox settings) the sync server sends its support emails on NameCrane, whose
+     * PHP mail() is refused. Added 2026-12-19: there was no Brevo key on NameCrane, so the
+     * license server could not send any code email.
+     */
+    private function sendThroughMailbox(string $toEmail, string $subject, string $textBody, ?string $htmlBody, ?string $replyTo): void
+    {
+        if (!filter_var($toEmail, FILTER_VALIDATE_EMAIL) || !filter_var($this->fromEmail, FILTER_VALIDATE_EMAIL)
+            || preg_match('/[\r\n]/', $toEmail . $subject . $this->fromName . (string) $replyTo)) {
+            throw new \RuntimeException('The email address or subject is not valid.');
+        }
+        $headers = [];
+        if ($replyTo !== null && $replyTo !== '' && filter_var($replyTo, FILTER_VALIDATE_EMAIL)) {
+            $headers['Reply-To'] = $replyTo;
+        }
+        $secure = strtolower((string) ($this->smtp['secure'] ?? 'tls'));
+        if (!in_array($secure, ['ssl', 'tls', 'none'], true)) {
+            $secure = 'tls';
+        }
+        $host = trim((string) $this->smtp['host']);
+        $port = (int) ($this->smtp['port'] ?? 0) ?: match ($secure) {
+            'ssl' => 465,
+            'tls' => 587,
+            default => 25,
+        };
+        // This very server by the name "localhost": its certificate is for its public name.
+        $local = in_array(strtolower($host), ['localhost', '127.0.0.1', '::1'], true);
+        $verify = array_key_exists('verify_peer', $this->smtp) ? (bool) $this->smtp['verify_peer'] : !$local;
+        $client = new SmtpClient(
+            $host,
+            $port,
+            $secure,
+            (string) ($this->smtp['user'] ?? ''),
+            (string) ($this->smtp['pass'] ?? ''),
+            (int) ($this->smtp['timeout'] ?? 12) ?: 12,
+            $verify,
+        );
+        if (!$client->send($this->fromEmail, $this->fromName, $toEmail, $subject, $textBody, $headers, $htmlBody)) {
+            throw new \RuntimeException('The mailbox did not send the email: ' . $client->lastError);
         }
     }
 }

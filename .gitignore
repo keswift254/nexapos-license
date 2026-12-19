@@ -1,2 +1,3 @@
 config/local.php
 config/license.local.php
+config/mail.local.php
