@@ -153,8 +153,9 @@ async function refreshOverview() {
 function showTab(name) {
   tab = name;
   for (const button of document.querySelectorAll('#tabs button')) button.classList.toggle('on', button.dataset.tab === name);
-  for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa']) document.getElementById(panel + 'Panel').hidden = panel !== name;
+  for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery']) document.getElementById(panel + 'Panel').hidden = panel !== name;
   if (name === 'orders') loadOrders();
+  else if (name === 'delivery') loadDelivery();
   else if (name === 'products') loadProducts();
   else if (name === 'reviews') loadReviews();
   else if (name === 'mpesa') loadMpesa();
@@ -214,11 +215,15 @@ function drawOrder(o) {
   const box = clear(document.getElementById('orderBody'));
   box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: 'Placed ' + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : 'Order request') + (o.paid_at ? ' · paid ' + when(o.paid_at) : '') })]));
   if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account.' }));
+  if (o.delivery_fee_pending && ['requested', 'awaiting_payment'].includes(o.status)) box.appendChild(el('div', { class: 'warn-box', text: 'Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below before you confirm: it is added to what the customer pays.' }));
   for (const i of o.items) box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
-  box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) })]));
+  // (2026-12-21) last-mile delivery: the fee, or that it is still to be written (orders from before have none)
+  if (o.delivery_region || o.delivery_fee_cents !== null) box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Last-mile delivery' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' (' + o.delivery_region + ')' : '') }),
+    el('strong', { text: o.delivery_fee_pending ? 'to set' : money(o.delivery_fee_cents) })]));
+  box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) + (o.delivery_fee_pending ? ' + delivery' : '') })]));
   const d = o.delivery;
   box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Customer and delivery' }));
-  box.appendChild(el('div', { class: 'pre', text: [o.has_account === false ? 'Not on an account yet (attach it below when the buyer has one)' : o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
+  box.appendChild(el('div', { class: 'pre', text: [o.has_account === false ? 'Not on an account yet (attach it below when the buyer has one)' : o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, o.delivery_region ? 'Delivery region: ' + o.delivery_region : '', d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
   if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
   if (o.mpesa && o.mpesa.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
@@ -251,6 +256,9 @@ function drawOrder(o) {
   labelHint();
   document.getElementById('orderTemplate').value = '';
   document.getElementById('orderMpesaBox').hidden = !['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status);
+  // the delivery fee can be written (or changed) until the customer pays
+  document.getElementById('deliveryFeeBox').hidden = !['requested', 'awaiting_payment'].includes(o.status);
+  document.getElementById('orderDeliveryFee').value = o.delivery_fee_cents === null || o.delivery_fee_cents === undefined ? '' : String(o.delivery_fee_cents / 100);
   showPaymentBox();
   const linkBox = document.getElementById('linkBox');
   linkBox.hidden = o.payment !== 'manual';
@@ -364,6 +372,17 @@ async function saveOrder() {
   const details = document.getElementById('orderPaymentDetails').value;
   const body = { number: currentOrder.number, status, status_label: document.getElementById('orderStatusLabel').value, note: document.getElementById('orderNote').value, notify: document.getElementById('orderNotify').checked };
   if (!document.getElementById('paymentDetailsBox').hidden && details !== (currentOrder.payment_details || '')) body.payment_details = details;
+  if (!document.getElementById('deliveryFeeBox').hidden) {
+    const feeText = document.getElementById('orderDeliveryFee').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+    if (feeText !== '') {
+      if (!/^\d+(\.\d{1,2})?$/.test(feeText)) { say('orderMsg', 'err', 'Write the delivery fee in shillings, for example 500.'); return; }
+      const fee = Math.round(Number(feeText) * 100);
+      if (fee !== currentOrder.delivery_fee_cents) body.delivery_fee_cents = fee;
+    } else if (currentOrder.delivery_fee_pending && !['requested', 'cancelled'].includes(status)) {
+      say('orderMsg', 'err', 'Write the last-mile delivery fee first: the customer pays it with the order.');
+      return;
+    }
+  }
   const eta = document.getElementById('orderEta').value;
   if (eta !== (currentOrder.eta_date || '')) body.eta = eta;
   const paidSteps = ['paid', 'processing', 'shipped', 'delivered'];
@@ -381,6 +400,65 @@ async function saveOrder() {
   say('orderMsg', data.warnings && data.warnings.length ? 'err' : 'ok', data.warnings && data.warnings.length ? 'Saved. ' + data.warnings.join(' ') : 'Saved' + (body.notify ? ' - the customer was emailed.' : '.'));
   loadOrders();
   refreshOverview();
+}
+
+// ---- last-mile delivery fees (owner 2026-12-21) --------------------------------------------------------------------------
+function feeText(cents) { return cents === null || cents === undefined ? '' : String(cents / 100); }
+
+function deliveryRow(r) {
+  return el('div', { class: 'dl-row' }, [
+    el('input', { class: 'dl-region', maxlength: '60', placeholder: 'e.g. Nairobi', value: r ? r.region : '', 'aria-label': 'Place' }),
+    el('input', { class: 'dl-fee', 'data-kind': 'phone', inputmode: 'decimal', maxlength: '12', placeholder: 'Confirm first', value: r ? feeText(r.phone) : '', 'aria-label': 'Fee for a phone or small item, in KSh' }),
+    el('input', { class: 'dl-fee', 'data-kind': 'laptop', inputmode: 'decimal', maxlength: '12', placeholder: 'Confirm first', value: r ? feeText(r.laptop) : '', 'aria-label': 'Fee for a laptop, in KSh' }),
+    el('button', { type: 'button', class: 'ghost', 'data-remove-delivery': '1', text: 'Remove' }),
+  ]);
+}
+
+function drawDelivery(data) {
+  const box = clear(document.getElementById('deliveryRows'));
+  box.appendChild(el('div', { class: 'dl-row dl-head muted small' }, [el('span', { text: 'Place' }), el('span', { text: 'Phone or small item (KSh)' }), el('span', { text: 'Laptop (KSh)' }), el('span')]));
+  for (const r of data.regions || []) box.appendChild(deliveryRow(r));
+}
+
+async function loadDelivery() {
+  say('deliveryMsg', '', 'Loading...');
+  const data = await api('store_admin_delivery_fees');
+  if (!data.success) { say('deliveryMsg', 'err', data.message || 'The fees could not be loaded.'); return; }
+  say('deliveryMsg', '', '');
+  drawDelivery(data);
+}
+
+function addDeliveryRow() {
+  const box = document.getElementById('deliveryRows');
+  box.appendChild(deliveryRow(null));
+  box.lastChild.querySelector('input').focus();
+}
+
+async function saveDelivery() {
+  const regions = [];
+  for (const row of document.querySelectorAll('#deliveryRows .dl-row:not(.dl-head)')) {
+    const region = row.querySelector('.dl-region').value.trim();
+    const fees = {};
+    let typed = region !== '';
+    for (const input of row.querySelectorAll('.dl-fee')) {
+      const t = input.value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+      if (t === '') { fees[input.dataset.kind] = null; continue; }
+      typed = true;
+      if (!/^\d+(\.\d{1,2})?$/.test(t)) { say('deliveryMsg', 'err', (region || 'A place') + ': write the fee in shillings, for example 350, or leave it empty.'); return; }
+      fees[input.dataset.kind] = Math.round(Number(t) * 100);
+    }
+    if (!typed) continue;   // an empty row
+    if (region === '') { say('deliveryMsg', 'err', 'Give every place a name, or remove it.'); return; }
+    regions.push(Object.assign({ region }, fees));
+  }
+  const button = document.getElementById('deliverySaveBtn');
+  button.disabled = true;
+  say('deliveryMsg', '', 'Saving...');
+  const data = await api('store_admin_save_delivery_fees', { regions });
+  button.disabled = false;
+  if (!data.success) { say('deliveryMsg', 'err', data.message || 'They could not be saved.'); return; }
+  drawDelivery(data);
+  say('deliveryMsg', 'ok', 'Saved. The shop uses these fees from now on.');
 }
 
 // ---- products ------------------------------------------------------------------------------------------------------------
@@ -446,6 +524,7 @@ function openProduct(id) {
   document.getElementById('productStock').value = p && p.stock !== null ? String(p.stock) : '';
   document.getElementById('productStatus').value = p ? p.status : 'active';
   document.getElementById('productConfirmFirst').checked = !!(p && p.confirm_first);
+  document.getElementById('productDeliveryKind').value = p ? p.delivery_kind || 'phone' : 'phone';
   drawOptions(p ? p.options || {} : {});
   document.getElementById('productDeleteBtn').hidden = !p;
   say('productMsg', '', '');
@@ -570,6 +649,7 @@ async function saveProduct() {
     sale_ends: saleText === '' ? '' : saleEnds,
     status: document.getElementById('productStatus').value,
     confirm_first: document.getElementById('productConfirmFirst').checked,
+    delivery_kind: document.getElementById('productDeliveryKind').value,
     images: editing.images,
   };
   const options = readOptions();
@@ -1069,6 +1149,8 @@ async function checkMpesa() {
   on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
   on('addRamBtn', 'click', function (event) { addOptionRow('ram'); });
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
+  on('addDeliveryBtn', 'click', function (event) { addDeliveryRow(); });
+  on('deliverySaveBtn', 'click', function (event) { saveDelivery(); });
 
   // Buttons drawn from the server's data carry data- attributes; one listener reads them back (never run as code).
   document.addEventListener('click', function (event) {
@@ -1089,6 +1171,8 @@ async function checkMpesa() {
     if (copy) { copyProduct(Number(copy.dataset.copyProduct), copy); return; }
     const removeOption = event.target.closest('[data-remove-option]');
     if (removeOption) { removeOption.closest('.opt-row').remove(); return; }
+    const removeDelivery = event.target.closest('[data-remove-delivery]');
+    if (removeDelivery) { removeDelivery.closest('.dl-row').remove(); return; }
     const review = event.target.closest('[data-review]');
     if (review) reviewAction(Number(review.dataset.review), review.dataset.do);
   });

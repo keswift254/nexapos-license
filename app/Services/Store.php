@@ -48,6 +48,23 @@ final class Store
     private const PAID_STATUSES = ['paid', 'processing', 'shipped', 'delivered'];
 
     public const MAX_IMAGES = 11;   // (2026-12-20 owner: 11 photos a product)
+    // ---- last-mile delivery (owner 2026-12-21) ----
+    // Each product has a delivery kind; everything that is not a laptop pays the phone fees. An order pays ONE fee: the highest
+    // of its items for the region chosen. A region with no fee for a kind (or "Somewhere else") makes the order an order
+    // request: the owner sets the fee when confirming it.
+    public const DELIVERY_KINDS = ['phone' => 'Phone or small item', 'laptop' => 'Laptop'];
+    public const OTHER_REGION = 'Somewhere else';
+    private const DEFAULT_DELIVERY_FEES = [
+        ['region' => 'Nairobi', 'phone' => 35000, 'laptop' => 75000],
+        ['region' => 'Eldoret', 'phone' => 35000, 'laptop' => 75000],
+        ['region' => 'Kisumu', 'phone' => 35000, 'laptop' => 75000],
+        ['region' => 'Nakuru', 'phone' => 35000, 'laptop' => 75000],
+        ['region' => 'Makueni', 'phone' => 100000, 'laptop' => 75000],
+        ['region' => 'Bungoma', 'phone' => 50000, 'laptop' => null],
+        ['region' => 'Mombasa', 'phone' => null, 'laptop' => 100000],
+    ];
+    private const MAX_DELIVERY_FEE_CENTS = 10_000_000;   // KSh 100,000
+    private const MAX_REGIONS = 60;
     private const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
     private const MAX_LINES = 50;
     private const MAX_QUANTITY = 1000;
@@ -74,7 +91,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v10_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v11_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -354,6 +371,17 @@ final class Store
         if ($nullable->fetchColumn() === 'NO') {
             $pdo->exec('ALTER TABLE store_orders MODIFY customer_id INT NULL');
         }
+        // (2026-12-21) last-mile delivery: a kind per product (laptops pay the laptop fees), the region and fee on each order
+        // (fee NULL with a region = the owner sets it when confirming; region NULL = an order from before, shipping included)
+        $column->execute(['store_products', 'delivery_kind']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec("ALTER TABLE store_products ADD COLUMN delivery_kind VARCHAR(10) NOT NULL DEFAULT 'phone' AFTER shipping_time");
+            $pdo->exec("UPDATE store_products SET delivery_kind = 'laptop' WHERE LOWER(category) LIKE '%laptop%' OR LOWER(name) LIKE '%laptop%' OR LOWER(name) LIKE '%macbook%'");
+        }
+        $column->execute(['store_orders', 'delivery_region']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN delivery_region VARCHAR(80) NULL AFTER delivery_town, ADD COLUMN delivery_fee_cents INT NULL AFTER delivery_region');
+        }
         self::$tablesChecked = true;
         @file_put_contents($note, gmdate('c'));
     }
@@ -434,7 +462,7 @@ final class Store
     {
         $this->autoReviews();
         $rows = $this->pdo->query(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.delivery_kind, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
                     (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
@@ -446,7 +474,8 @@ final class Store
         foreach ($rows as $row) {
             $products[] = $this->publicProduct($row, $images[(int) $row['id']] ?? []);
         }
-        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystackOffered(), 'mpesa_prompt' => $this->darajaReady(), 'products' => $products], 200];
+        return [['success' => true, 'currency' => 'KES', 'paystack' => $this->paystackOffered(), 'mpesa_prompt' => $this->darajaReady(), 'products' => $products,
+            'delivery' => $this->deliveryInfo()], 200];
     }
 
     /** @return array{0: array, 1: int} */
@@ -454,7 +483,7 @@ final class Store
     {
         $this->autoReviews();
         $find = $this->pdo->prepare(
-            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.confirm_first, p.created_at, p.updated_at,
+            "SELECT p.id, p.name, p.description, p.price_cents, p.sale_price_cents, p.sale_ends_at, p.stock, p.options, p.category, p.shipping_time, p.delivery_kind, p.confirm_first, p.created_at, p.updated_at,
                     (SELECT AVG(r.rating) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS rating,
                     (SELECT COUNT(*) FROM store_reviews r WHERE r.product_id = p.id AND r.status = 'visible') AS reviews,
                     (SELECT COALESCE(SUM(i.quantity), 0) FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
@@ -493,7 +522,7 @@ final class Store
         $product = $this->publicProduct($row, $this->imagesFor([$id])[$id] ?? []);
         $product['review_list'] = $list;
         $product['rating_counts'] = $byStars;
-        return [['success' => true, 'product' => $product], 200];
+        return [['success' => true, 'product' => $product, 'delivery' => $this->deliveryInfo()], 200];
     }
 
     private function publicProduct(array $row, array $imageIds): array
@@ -520,6 +549,7 @@ final class Store
             'stock_left' => $stock === null ? null : max(0, $stock),
             'sold' => (int) ($row['sold'] ?? 0),
             'shipping_time' => (string) ($row['shipping_time'] ?? ''),
+            'delivery_kind' => self::deliveryKind($row['delivery_kind'] ?? null),
             'images' => $imageIds,
             'rating' => $row['rating'] === null ? null : round((float) $row['rating'], 1),
             'reviews' => (int) $row['reviews'],
@@ -1183,7 +1213,7 @@ final class Store
             }
         }
         $delivery = is_array($body['delivery'] ?? null) ? $body['delivery'] : [];
-        foreach (['name', 'phone', 'address', 'town', 'notes'] as $field) {
+        foreach (['name', 'phone', 'address', 'town', 'notes', 'region'] as $field) {
             if (!self::validUtf8($delivery[$field] ?? null)) {
                 return self::fail('Some of the text could not be read. Type it again.');
             }
@@ -1229,7 +1259,7 @@ final class Store
             return self::fail('Too many orders in a short time. Try again later, or chat with us.', 429);
         }
 
-        $find = $this->pdo->prepare('SELECT id, name, price_cents, sale_price_cents, sale_ends_at, stock, options, confirm_first FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
+        $find = $this->pdo->prepare('SELECT id, name, price_cents, sale_price_cents, sale_ends_at, stock, options, confirm_first, delivery_kind FROM store_products WHERE id IN (' . implode(',', array_fill(0, count($wanted), '?')) . ") AND status = 'active' AND deleted_at IS NULL");
         $find->execute(array_keys($wanted));
         $products = [];
         foreach ($find->fetchAll(PDO::FETCH_ASSOC) as $p) {
@@ -1265,6 +1295,15 @@ final class Store
             $total += (self::priceNow($p) + $extra) * $item['quantity'];
         }
         $lines = array_values($lines);
+        // (2026-12-21) last-mile delivery: one fee, the highest of the items' kinds for the region; unknown = confirmed first
+        [$region, $fee, $problem] = $this->deliveryFor($delivery['region'] ?? '', array_map(static fn (array $p): string => self::deliveryKind($p['delivery_kind'] ?? null), array_values($products)));
+        if ($problem !== null) {
+            return self::fail($problem);
+        }
+        if ($fee === null && $method !== 'request') {
+            return self::fail('We confirm the delivery fee to ' . ($region === self::OTHER_REGION ? 'your place' : $region) . ' with you first: send an order request.');
+        }
+        $total += $fee ?? 0;
         if ($total <= 0 || $total > 2_000_000_000) {
             return self::fail('This order cannot be placed. Chat with us.');
         }
@@ -1274,9 +1313,9 @@ final class Store
         try {
             $number = $this->newNumber();
             $this->pdo->prepare(
-                'INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_notes, ip_address, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())'
-            )->execute([$number, $customer['id'], $status, $method, $total, $name, $phone, $address, $town, $notes, $ip !== '' ? $ip : null]);
+                'INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_region, delivery_fee_cents, delivery_notes, ip_address, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())'
+            )->execute([$number, $customer['id'], $status, $method, $total, $name, $phone, $address, $town, $region, $fee, $notes, $ip !== '' ? $ip : null]);
             $orderId = (int) $this->pdo->lastInsertId();
             $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents) VALUES (?, ?, ?, ?, ?, ?)');
             foreach ($lines as $l) {
@@ -1298,7 +1337,8 @@ final class Store
                 ->execute([$name, $phone, $address, $town, $customer['id']]);
         }
 
-        $summary = $this->itemsText($lines) . "\nTotal: " . self::money($total) . "\n\nDeliver to: $name, $phone\n$address, $town" . ($notes !== '' ? "\nNotes: $notes" : '');
+        $summary = $this->itemsText($lines) . "\n" . self::deliveryLine(['delivery_region' => $region, 'delivery_fee_cents' => $fee]) . "\nTotal: " . self::money($total)
+            . ($fee === null ? ' + delivery' : '') . "\n\nDeliver to: $name, $phone\n$address, $town" . ($region !== self::OTHER_REGION ? " ($region)" : '') . ($notes !== '' ? "\nNotes: $notes" : '');
         if ($method === 'request') {
             $this->mail($this->ownerEmail(), "New order request $number: " . self::money($total),
                 "A customer sent an order request. Confirm it and give the payment details on the shop admin page.\n\nOrder: $number\nCustomer: " . $customer['email'] . "\n\n" . $summary);
@@ -1376,6 +1416,11 @@ final class Store
             'status_label' => ($order['status_label'] ?? null) === null ? null : (string) $order['status_label'],
             'payment' => (string) $order['payment_method'],
             'total_cents' => (int) $order['total_cents'],
+            // (2026-12-21) last-mile delivery: the items, the fee (null: not set yet, or an order from before) and the region
+            'items_cents' => (int) $order['total_cents'] - (int) ($order['delivery_fee_cents'] ?? 0),
+            'delivery_fee_cents' => ($order['delivery_fee_cents'] ?? null) === null ? null : (int) $order['delivery_fee_cents'],
+            'delivery_region' => ($order['delivery_region'] ?? null) === null ? null : (string) $order['delivery_region'],
+            'delivery_fee_pending' => ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null,
             'currency' => (string) $order['currency'],
             'delivery' => [
                 'name' => (string) $order['delivery_name'], 'phone' => (string) $order['delivery_phone'],
@@ -1710,6 +1755,114 @@ final class Store
     private function saveSetting(string $name, ?string $value): void
     {
         $this->pdo->prepare('INSERT INTO store_settings (name, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)')->execute([$name, $value]);
+    }
+
+    // ---- last-mile delivery fees (owner 2026-12-21) ----------------------------------------------------------------------
+    private static function deliveryKind(mixed $kind): string
+    {
+        return is_string($kind) && isset(self::DELIVERY_KINDS[$kind]) ? $kind : 'phone';
+    }
+
+    /** The owner's regions and fees: [['region' => 'Nairobi', 'phone' => 35000, 'laptop' => 75000], ...]; null = confirm first. */
+    private function deliveryFees(): array
+    {
+        $raw = $this->setting('delivery_fees');
+        $list = $raw === null ? null : json_decode($raw, true);
+        return is_array($list) ? $list : self::DEFAULT_DELIVERY_FEES;
+    }
+
+    /** What the shop shows: the regions, their fees and the "somewhere else" choice. */
+    private function deliveryInfo(): array
+    {
+        return ['regions' => $this->deliveryFees(), 'other' => self::OTHER_REGION, 'kinds' => self::DELIVERY_KINDS];
+    }
+
+    /**
+     * The region an order goes to and its fee: [region name, fee cents or null (the owner sets it), problem or null].
+     * One fee per order: the highest of its items' kinds; null when the region has no fee for one of them.
+     * @param list<string> $kinds
+     */
+    private function deliveryFor(mixed $region, array $kinds): array
+    {
+        $wanted = self::line($region, 80);
+        if ($wanted === '') {
+            return ['', null, 'Choose the region you want it delivered to.'];
+        }
+        if (strcasecmp($wanted, self::OTHER_REGION) === 0) {
+            return [self::OTHER_REGION, null, null];
+        }
+        foreach ($this->deliveryFees() as $row) {
+            if (strcasecmp((string) $row['region'], $wanted) !== 0) {
+                continue;
+            }
+            $fee = 0;
+            foreach (array_unique($kinds) as $kind) {
+                $f = $row[$kind] ?? null;
+                if (!is_int($f)) {
+                    return [(string) $row['region'], null, null];
+                }
+                $fee = max($fee, $f);
+            }
+            return [(string) $row['region'], $fee, null];
+        }
+        return ['', null, 'Choose your delivery region again: the list has changed. Reload the page if you do not see it.'];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminDeliveryFees(): array
+    {
+        return [['success' => true] + $this->deliveryInfo(), 200];
+    }
+
+    /** The owner's regions and fees (a fee left empty: the owner confirms the fee for that place first). @return array{0: array, 1: int} */
+    public function adminSaveDeliveryFees(array $body): array
+    {
+        $regions = $body['regions'] ?? null;
+        if (!is_array($regions) || !self::isList($regions) || count($regions) > self::MAX_REGIONS) {
+            return self::fail('At most ' . self::MAX_REGIONS . ' places.');
+        }
+        $clean = [];
+        $seen = [];
+        foreach ($regions as $row) {
+            if (!is_array($row) || !self::validUtf8($row['region'] ?? null)) {
+                return self::fail('Some of the text could not be read. Type it again.');
+            }
+            $name = self::line($row['region'] ?? '', 60);
+            if ($name === '') {
+                return self::fail('Give every place a name, or remove it.');
+            }
+            if (strcasecmp($name, self::OTHER_REGION) === 0) {
+                return self::fail('"' . self::OTHER_REGION . '" is always offered; give your places other names.');
+            }
+            if (isset($seen[mb_strtolower($name)])) {
+                return self::fail($name . ' is in the list twice.');
+            }
+            $seen[mb_strtolower($name)] = true;
+            $out = ['region' => $name];
+            foreach (array_keys(self::DELIVERY_KINDS) as $kind) {
+                $fee = $row[$kind] ?? null;
+                if ($fee !== null && (!is_int($fee) || $fee < 0 || $fee > self::MAX_DELIVERY_FEE_CENTS)) {
+                    return self::fail($name . ': write the fee in shillings, from 0 to 100,000 (or leave it empty to confirm it first).');
+                }
+                $out[$kind] = $fee;
+            }
+            $clean[] = $out;
+        }
+        $this->saveSetting('delivery_fees', json_encode($clean, JSON_UNESCAPED_UNICODE));
+        return [['success' => true] + $this->deliveryInfo(), 200];
+    }
+
+    /** "Last-mile delivery (Nairobi): KSh 350", or the words for a fee the owner still sets; '' for orders from before. */
+    private static function deliveryLine(array $order): string
+    {
+        $region = $order['delivery_region'] ?? null;
+        if ($region === null) {
+            return ($order['delivery_fee_cents'] ?? null) !== null ? 'Last-mile delivery: ' . self::money((int) $order['delivery_fee_cents']) : '';
+        }
+        $where = $region === self::OTHER_REGION ? '' : ' (' . $region . ')';
+        return ($order['delivery_fee_cents'] ?? null) === null
+            ? 'Last-mile delivery' . $where . ': we tell you the fee when we confirm your order.'
+            : 'Last-mile delivery' . $where . ': ' . self::money((int) $order['delivery_fee_cents']);
     }
 
     /**
@@ -2251,7 +2404,7 @@ final class Store
         $text = "Thank you - your payment was received.\n\n"
             . "RECEIPT " . $receipt['number'] . "\nNexaPOS - nexapos.cc\n"
             . 'Date: ' . gmdate('j M Y, H:i', (int) strtotime($receipt['paid_at'] . ' UTC') + 3 * 3600) . " (Kenya time)\nOrder: " . $order['number'] . "\n\n"
-            . $lines . "\nTotal: " . self::money((int) $order['total_cents'])
+            . $lines . (self::deliveryLine($order) !== '' ? self::deliveryLine($order) . "\n" : '') . "\nTotal: " . self::money((int) $order['total_cents'])
             . "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '')
             . "\n\nDeliver to: " . $order['delivery_name'] . ', ' . $order['delivery_phone'] . "\n" . $order['delivery_address'] . ', ' . $order['delivery_town']
             . ($ownerNote !== '' ? "\n\n" . $ownerNote : '')
@@ -3019,6 +3172,24 @@ final class Store
         } else {
             $label = $status === $order['status'] ? $currentLabel : null;
         }
+        // (2026-12-21) the last-mile delivery fee, set (or changed) by the owner before the customer pays
+        $fee = null;
+        if (array_key_exists('delivery_fee_cents', $body) && $body['delivery_fee_cents'] !== null) {
+            $fee = $body['delivery_fee_cents'];
+            if (!is_int($fee) || $fee < 0 || $fee > self::MAX_DELIVERY_FEE_CENTS) {
+                return self::fail('Write the delivery fee in shillings, from 0 to 100,000.');
+            }
+            if (!in_array($order['status'], ['requested', 'awaiting_payment'], true)) {
+                return self::fail('The delivery fee can only be set before the customer pays.');
+            }
+            if ($fee === (($order['delivery_fee_cents'] ?? null) === null ? null : (int) $order['delivery_fee_cents'])) {
+                $fee = null;   // unchanged
+            }
+        }
+        $feePending = ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null;
+        if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true)) {
+            return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: the customer pays it with the order.');
+        }
         $details = array_key_exists('payment_details', $body) && $body['payment_details'] !== null ? self::text($body['payment_details'], 2000) : null;
         if ($status === 'awaiting_payment' && ($details ?? (string) $order['payment_details']) === '') {
             return self::fail('Write the payment details the customer should use (for example the Paybill or Till number and the amount).');
@@ -3039,6 +3210,15 @@ final class Store
         }
         if ($details !== null) {
             $this->pdo->prepare('UPDATE store_orders SET payment_details = ? WHERE id = ?')->execute([$details === '' ? null : $details, $order['id']]);
+        }
+        if ($fee !== null) {
+            $sum = $this->pdo->prepare('SELECT COALESCE(SUM(line_total_cents), 0) FROM store_order_items WHERE order_id = ?');
+            $sum->execute([$order['id']]);
+            $newTotal = (int) $sum->fetchColumn() + $fee;
+            $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ? WHERE id = ?')->execute([$fee, $newTotal, $order['id']]);
+            $feeWords = 'Last-mile delivery' . (($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ': ' . self::money($fee) . '. Total to pay: ' . self::money($newTotal) . '.';
+            $note = $note === '' ? $feeWords : $note . "\n" . $feeWords;
+            $order = $this->orderByNumber((string) $order['number']);
         }
         if ($eta !== null) {
             $this->pdo->prepare('UPDATE store_orders SET eta_date = ? WHERE id = ?')->execute([$eta === '' ? null : $eta, $order['id']]);
@@ -3088,6 +3268,7 @@ final class Store
             'sale_price_cents' => $p['sale_price_cents'] === null ? null : (int) $p['sale_price_cents'], 'sale_ends' => self::saleLastDay($p['sale_ends_at']),
             'on_sale' => self::priceNow($p) < (int) $p['price_cents'],
             'options' => self::storedOptions($p['options']), 'category' => (string) $p['category'], 'shipping_time' => (string) $p['shipping_time'], 'confirm_first' => (int) $p['confirm_first'] === 1,
+            'delivery_kind' => self::deliveryKind($p['delivery_kind'] ?? null),
             'status' => (string) $p['status'], 'images' => $images[(int) $p['id']] ?? [], 'sold_orders' => (int) $p['sold_orders'],
             'updated_at' => (string) $p['updated_at'],
         ], $rows)], 200];
@@ -3133,6 +3314,15 @@ final class Store
                 return self::fail('Keep the shipping time short: at most 80 characters.');
             }
             $shippingTime = self::line($body['shipping_time'], 80);
+        }
+        // (2026-12-21) which last-mile delivery fees it pays; changed only when the page sends it (a new product without it:
+        // a laptop when its category says so, else phone fees)
+        $deliveryKind = null;
+        if (array_key_exists('delivery_kind', $body)) {
+            if (!is_string($body['delivery_kind']) || !isset(self::DELIVERY_KINDS[$body['delivery_kind']])) {
+                return self::fail('Choose which delivery fees it pays.');
+            }
+            $deliveryKind = $body['delivery_kind'];
         }
         $price = $body['price_cents'] ?? null;
         $stock = $body['stock'] ?? null;
@@ -3200,8 +3390,9 @@ final class Store
         $this->pdo->beginTransaction();
         try {
             if ($id === null) {
-                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, shipping_time, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
-                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $shippingTime ?? '', $confirmFirst ? 1 : 0, $status]);
+                $this->pdo->prepare('INSERT INTO store_products (name, description, price_cents, stock, options, category, shipping_time, delivery_kind, confirm_first, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+                    ->execute([$name, $description, $price, $stock, $optionsJson === '' ? null : $optionsJson, $category ?? '', $shippingTime ?? '',
+                        $deliveryKind ?? (stripos((string) $category, 'laptop') !== false ? 'laptop' : 'phone'), $confirmFirst ? 1 : 0, $status]);
                 $id = (int) $this->pdo->lastInsertId();
                 if ($saleSent && $sale !== null) {
                     $this->pdo->prepare('UPDATE store_products SET sale_price_cents = ?, sale_ends_at = ? WHERE id = ?')->execute([$sale, $saleEndsUtc, $id]);
@@ -3223,6 +3414,9 @@ final class Store
                 }
                 if ($shippingTime !== null) {
                     $this->pdo->prepare('UPDATE store_products SET shipping_time = ? WHERE id = ?')->execute([$shippingTime, $id]);
+                }
+                if ($deliveryKind !== null) {
+                    $this->pdo->prepare('UPDATE store_products SET delivery_kind = ? WHERE id = ?')->execute([$deliveryKind, $id]);
                 }
                 if ($saleSent) {
                     $this->pdo->prepare('UPDATE store_products SET sale_price_cents = ?, sale_ends_at = ? WHERE id = ?')->execute([$sale, $sale === null ? null : $saleEndsUtc, $id]);

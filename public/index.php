@@ -1721,7 +1721,7 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
         'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST',
         'store_admin_till_phones' => 'GET', 'store_admin_add_till_phone' => 'POST', 'store_admin_remove_till_phone' => 'POST',
-        'store_admin_daraja_qr_test' => 'POST',
+        'store_admin_daraja_qr_test' => 'POST', 'store_admin_delivery_fees' => 'GET', 'store_admin_save_delivery_fees' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1749,6 +1749,8 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_add_till_phone' => $store->adminAddTillPhone($body),
             'store_admin_remove_till_phone' => $store->adminRemoveTillPhone($body),
             'store_admin_daraja_qr_test' => $store->adminDarajaQrTest(),
+            'store_admin_delivery_fees' => $store->adminDeliveryFees(),
+            'store_admin_save_delivery_fees' => $store->adminSaveDeliveryFees($body),
         };
         jsonResponse($payload, $status);
     }

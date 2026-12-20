@@ -98,6 +98,10 @@
   .pre { white-space: pre-wrap; }
   .opt-rows .opt-row { display: grid; grid-template-columns: 1fr 160px auto; gap: 8px; align-items: center; margin-bottom: 6px; }
   .opt-rows .opt-row input { margin: 0; }
+  .dl-row { display: grid; grid-template-columns: 1fr 170px 170px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 760px; }
+  .dl-row input { margin: 0; }
+  .dl-head { margin-bottom: 2px; }
+  @media (max-width: 600px) { .dl-row { grid-template-columns: 1fr 1fr; } .dl-head { display: none; } }
   .opt-rows .cond-row { grid-template-columns: 140px 160px; }
   .opt-rows .past-row { grid-template-columns: 1.4fr 1fr 70px 110px auto; }
   @media (max-width: 600px) { .opt-rows .past-row { grid-template-columns: 1fr 1fr; } }
@@ -152,6 +156,7 @@
         <button type="button" data-tab="reviews">Reviews</button>
         <button type="button" data-tab="customers">Customers</button>
         <button type="button" data-tab="mpesa">Payments</button>
+        <button type="button" data-tab="delivery">Delivery</button>
       </div>
       <div class="row">
         <button id="refreshBtn" type="button" class="ghost">Refresh</button>
@@ -189,6 +194,14 @@
       <h2>Customers</h2>
       <div class="msg err" id="customersMsg"></div>
       <div id="customersList"></div>
+    </section>
+
+    <section class="card" id="deliveryPanel" hidden>
+      <h2>Last-mile delivery fees</h2>
+      <p class="muted small">The customer chooses their place in the cart and the fee is added to the order. An order pays one fee: the highest of its items (a phone and a laptop to Nairobi pay the laptop fee once). Leave a fee empty when you want to tell the customer the fee yourself: the order then comes to you as an order request and you write the fee when you confirm it. Customers can also choose "Somewhere else" (always confirmed by you). Each product says which fees it pays (Phone or small item / Laptop) in its editor.</p>
+      <div id="deliveryRows"></div>
+      <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
+      <div class="msg" id="deliveryMsg"></div>
     </section>
 
     <section class="card" id="mpesaPanel" hidden>
@@ -258,6 +271,10 @@
     <div id="paymentDetailsBox">
       <label for="orderPaymentDetails">Payment details for the customer (shown on their account and emailed)</label>
       <textarea id="orderPaymentDetails" maxlength="2000" placeholder="For example: Paybill 123456, account NX..., KSh 4,500. Delivery to Kisii included."></textarea>
+    </div>
+    <div id="deliveryFeeBox" hidden>
+      <label for="orderDeliveryFee">Last-mile delivery fee in KSh (added to the total the customer pays)</label>
+      <input id="orderDeliveryFee" inputmode="decimal" maxlength="12" placeholder="For example 500" style="max-width:220px">
     </div>
     <div id="orderMpesaBox" hidden>
       <label for="orderMpesaCode">Paid by M-Pesa but not matched? Type the M-Pesa code</label>
@@ -333,6 +350,8 @@
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
     <label>Condition (tick the ones you sell)</label>
     <div id="optCondition" class="opt-rows"></div>
+    <label for="productDeliveryKind">Last-mile delivery fee it pays (set the fees in the Delivery tab)</label>
+    <select id="productDeliveryKind"><option value="phone">Phone or small item</option><option value="laptop">Laptop</option></select>
     <label class="check"><input type="checkbox" id="productConfirmFirst"> Confirm with me first (for items you order in): customers send an order request instead of paying at once</label>
     <label for="productStatus">In the shop</label>
     <select id="productStatus"><option value="active">Shown</option><option value="hidden">Hidden (not in the shop)</option></select>
@@ -351,6 +370,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261220.8"></script>
+<script src="store.js?v=20261221.1"></script>
 </body>
 </html>

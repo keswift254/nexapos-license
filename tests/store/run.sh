@@ -134,7 +134,11 @@ r=$(cpost store_update_me '{"name":"Wanjiru Kamau","phone":"0712 345 678","addre
 r=$(cpost store_update_me '{"phone":"12345"}'); check "a bad phone: refused" "$r" "valid phone"
 
 echo "=== an order request ==="
-DEL='"delivery":{"name":"Wanjiru Kamau","phone":"+254712345678","address":"Moi Avenue 12","town":"Kisii","notes":"Call first"}'
+r=$(get store_products); check "the shop lists the owner's delivery places" "$r" '"region":"Makueni","phone":100000,"laptop":75000'
+check "...and the choice for other places" "$(jget "$r" delivery.other)" "Somewhere else"
+# the tests below deliver to "Testville", free, so their totals stay the items' prices (last-mile tests further down)
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}'); check "delivery places saved" "$(jget "$r" success)" "true"
+DEL='"delivery":{"name":"Wanjiru Kamau","phone":"+254712345678","address":"Moi Avenue 12","town":"Kisii","region":"Testville","notes":"Call first"}'
 r=$(cpost store_place_order "{\"payment\":\"cash\",\"items\":[{\"product_id\":$P1,\"quantity\":1}],$DEL}"); check "an odd payment: refused" "$r" "how you will pay"
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[],$DEL}"); check "an empty cart: refused" "$r" "cart is empty"
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$P1,\"quantity\":1.5}],$DEL}"); check "half an item: refused" "$r" "could not be read"
@@ -422,6 +426,60 @@ check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cent
 apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"cancelled\"}" >/dev/null
 check "a cancelled order no longer counts as bought" "$(jget "$(get store_product "id=$UP")" product.sold)" "0"
 
+echo "=== (2026-12-21) last-mile delivery ==="
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"nairobi","phone":1,"laptop":1}]}'); check "a place twice: refused" "$r" "twice"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Somewhere else","phone":1,"laptop":1}]}'); check "the other-places name: refused" "$r" "always offered"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Nairobi","phone":-5,"laptop":1}]}'); check "a fee below 0: refused" "$r" "from 0 to 100,000"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Nairobi","phone":"350","laptop":1}]}'); check "a fee as text: refused" "$r" "from 0 to 100,000"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"","phone":1,"laptop":1}]}'); check "a place without a name: refused" "$r" "a name"
+r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}')
+r=$(get store_admin_delivery_fees); check "the admin fees need the admin" "$r" '"success":false'
+r=$(apost store_admin_save_product '{"name":"Test phone","price_cents":2000000,"stock":9,"category":"Phones"}'); DPH=$(jget "$r" id)
+r=$(apost store_admin_save_product '{"name":"Test laptop","price_cents":5000000,"stock":9,"category":"Laptops"}'); DLP=$(jget "$r" id)
+r=$(get store_product "id=$DLP"); check "a product in Laptops pays the laptop fees" "$(jget "$r" product.delivery_kind)" "laptop"
+r=$(get store_product "id=$DPH"); check "...a phone the phone fees" "$(jget "$r" product.delivery_kind)" "phone"
+r=$(apost store_admin_save_product "{\"id\":$DPH,\"name\":\"Test phone\",\"price_cents\":2000000,\"stock\":9,\"delivery_kind\":\"truck\"}"); check "an unknown delivery kind: refused" "$r" "which delivery fees"
+ND='"delivery":{"name":"Achieng","phone":"0712000111","address":"Ngong Road","town":"Nairobi"'
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND}}"); check "no region: refused" "$r" "Choose the region"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Atlantis\"}}"); check "a region not on the list: refused" "$r" "list has changed"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":2}],$ND,\"region\":\"nairobi\"}}")
+check "a phone to Nairobi: KSh 350 last-mile delivery" "$(jget "$r" order.delivery_fee_cents)" "35000"
+check "...once for 2 phones, added to the total" "$(jget "$r" order.total_cents)" "4035000"
+check "...the items apart" "$(jget "$r" order.items_cents)" "4000000"
+check "...the region as written in the list" "$(jget "$r" order.delivery_region)" "Nairobi"
+D1=$(jget "$r" order.number)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1},{\"product_id\":$DLP,\"quantity\":1}],$ND,\"region\":\"Nairobi\"}}")
+check "a phone and a laptop: one fee, the highest (KSh 750)" "$(jget "$r" order.delivery_fee_cents)" "75000"
+check "...total" "$(jget "$r" order.total_cents)" "7075000"
+D2=$(jget "$r" order.number)
+apost store_admin_save_mpesa_settings '{"shop_id":7,"paystack_offered":true}' >/dev/null
+r=$(cpost store_place_order "{\"payment\":\"paystack\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}"); check "a phone to Mombasa (no fee set): paying now refused" "$r" "confirm the delivery fee to Mombasa"
+apost store_admin_save_mpesa_settings '{"shop_id":7,"paystack_offered":false}' >/dev/null
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}")
+check "...as an order request: taken, the fee still to set" "$(jget "$r" order.delivery_fee_pending)" "true"
+check "...the total is the items so far" "$(jget "$r" order.total_cents)" "2000000"
+D3=$(jget "$r" order.number)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DLP,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}"); check "a laptop to Mombasa: KSh 1,000" "$(jget "$r" order.delivery_fee_cents)" "100000"
+D4=$(jget "$r" order.number)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DLP,\"quantity\":1}],$ND,\"region\":\"Somewhere else\"}}"); check "somewhere else: the fee is set by the owner" "$(jget "$r" order.delivery_fee_pending)" "true"
+D5=$(jget "$r" order.number)
+check "the owner's email says the fee is still to set" "$(jget "$(mail_last owner@nexapos.test)" text)" "we tell you the fee when we confirm"
+r=$(apost store_admin_update_order "{\"number\":\"$D3\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 123456\"}"); check "approving without the fee: refused" "$r" "delivery fee to Mombasa first"
+r=$(apost store_admin_update_order "{\"number\":\"$D3\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 123456\",\"delivery_fee_cents\":\"500\"}"); check "a fee as text: refused" "$r" "from 0 to 100,000"
+r=$(apost store_admin_update_order "{\"number\":\"$D3\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 123456\",\"delivery_fee_cents\":120000}")
+check "approved with the fee" "$(jget "$r" order.delivery_fee_cents)" "120000"
+check "...added to the total" "$(jget "$r" order.total_cents)" "2120000"
+check "...no longer pending" "$(jget "$r" order.delivery_fee_pending)" "false"
+check "...the update says it" "$r" "Last-mile delivery to Mombasa: KSh 1,200. Total to pay: KSh 21,200."
+r=$(apost store_admin_update_order "{\"number\":\"$D3\",\"status\":\"awaiting_payment\",\"delivery_fee_cents\":100000}"); check "the fee can change before paying" "$(jget "$r" order.total_cents)" "2100000"
+r=$(apost store_admin_update_order "{\"number\":\"$D5\",\"status\":\"paid\"}"); check "marking paid without the fee: refused" "$r" "delivery fee first"
+r=$(apost store_admin_update_order "{\"number\":\"$D5\",\"status\":\"cancelled\"}"); check "cancelling without the fee: fine" "$(jget "$r" order.status)" "cancelled"
+r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\"}"); check "a known fee: paid as usual" "$(jget "$r" order.status)" "paid"
+check "the receipt shows the delivery" "$(jget "$(mail_last "$(jget "$(cget store_me)" customer.email)")" text)" "Last-mile delivery (Nairobi): KSh 350"
+r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "after paying the fee stays" "$r" "before the customer pays"
+for n in $D2 $D3 $D4; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\"}" >/dev/null; done
+
 echo "=== (2026-12-20) RAM choices ==="
 # (the customer has placed many test orders by now: the 10-orders-an-hour limit would refuse the next ones)
 sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
@@ -595,12 +653,12 @@ post store_sign_in_code "{\"email\":\"address.keeper@example.com\",\"browser_id\
 TOKEN=$(jget "$(post store_sign_in "{\"email\":\"address.keeper@example.com\",\"browser_id\":\"$B6\",\"code\":\"$(ecode address.keeper@example.com)\"}")" token)
 cpost store_update_me '{"name":"Old Name","phone":"0722111000","address":"Moi Avenue 12","town":"Kisii"}' >/dev/null
 PA=$(jget "$(apost store_admin_save_product '{"name":"Address test item","price_cents":10000}')" id)
-r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"New Name\",\"phone\":\"0733111222\",\"address\":\"Kenyatta Avenue\",\"town\":\"Nakuru\"},\"save_address\":true}")
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"New Name\",\"phone\":\"0733111222\",\"address\":\"Kenyatta Avenue\",\"town\":\"Nakuru\",\"region\":\"Testville\"},\"save_address\":true}")
 check "an order saving the address" "$(jget "$r" success)" "true"
 r=$(cget store_me); check "...the account has the new address" "$(jget "$r" customer.address)/$(jget "$r" customer.town)/$(jget "$r" customer.phone)/$(jget "$r" customer.name)" "Kenyatta Avenue/Nakuru/0733111222/New Name"
-r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"Gift For Friend\",\"phone\":\"0744000111\",\"address\":\"Somewhere Else\",\"town\":\"Kisumu\"}}")
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"Gift For Friend\",\"phone\":\"0744000111\",\"address\":\"Somewhere Else\",\"town\":\"Kisumu\",\"region\":\"Testville\"}}")
 r=$(cget store_me); check "an order not saving it leaves the saved address alone" "$(jget "$r" customer.address)/$(jget "$r" customer.town)" "Kenyatta Avenue/Nakuru"
-r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"X\",\"phone\":\"0744000111\",\"address\":\"Y\",\"town\":\"Z\"},\"save_address\":\"yes\"}")
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PA,\"quantity\":1}],\"delivery\":{\"name\":\"X\",\"phone\":\"0744000111\",\"address\":\"Y\",\"town\":\"Z\",\"region\":\"Testville\"},\"save_address\":\"yes\"}")
 r=$(cget store_me); check "...only a real true saves it" "$(jget "$r" customer.town)" "Nakuru"
 apost store_admin_delete_product "{\"id\":$PA}" >/dev/null
 TOKEN=$TOKEN1
@@ -633,7 +691,7 @@ r=$(apost store_admin_save_product "{\"id\":$PC,\"name\":\"Laptop to order\",\"p
 OLD_TOKEN=$TOKEN; B4="browser4-$TS-abcdefgh"
 post store_sign_in_code "{\"email\":\"payer@example.com\",\"browser_id\":\"$B4\"}" >/dev/null
 TOKEN=$(jget "$(post store_sign_in "{\"email\":\"payer@example.com\",\"browser_id\":\"$B4\",\"code\":\"$(ecode payer@example.com)\"}")" token)
-DD='"delivery":{"name":"Payer","phone":"0711222333","address":"Moi Avenue","town":"Nairobi"}'
+DD='"delivery":{"name":"Payer","phone":"0711222333","address":"Moi Avenue","town":"Nairobi","region":"Testville"}'
 r=$(cpost store_place_order "{\"payment\":\"mpesa\",\"items\":[{\"product_id\":$PD,\"quantity\":1}],$DD}"); check "paying by prompt while it is off: refused" "$r" "not available right now"
 r=$(apost store_admin_save_daraja '{"enabled":"yes"}'); check "the switch takes true or false only" "$r" "on or off"
 r=$(apost store_admin_save_daraja '{"enabled":true}'); check "the owner switches it on" "$(jget "$r" daraja.enabled)" "true"
@@ -782,8 +840,9 @@ check "...kept hashed" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c J
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\"}"); check "now the password alone is not enough" "$(jget "$r" totp_required)" "true"
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"000000\"}"); check "...a wrong authenticator code: refused" "$r" "not right"
 sql "UPDATE $DB.store_customers SET last_totp_step = 0 WHERE email='$SE'"
-r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$(totp_now $KEY)\"}"); check "...password + authenticator code signs in" "$(jget "$r" success)" "true"
-r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$(totp_now $KEY)\"}"); check "...the same code does not work twice" "$r" "not right"
+TC=$(totp_now $KEY)   # one code for both tries (two separate reads could fall either side of a 30-second step)
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$TC\"}"); check "...password + authenticator code signs in" "$(jget "$r" success)" "true"
+r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"$TC\"}"); check "...the same code does not work twice" "$r" "not right"
 post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null; EC=$(ecode $SE)
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\"}"); check "the emailed code alone is not enough either" "$(jget "$r" totp_required)" "true"
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"totp\":\"$B1\"}"); check "...the emailed code (not spent by the first try) + a backup code signs in" "$(jget "$r" success)" "true"
