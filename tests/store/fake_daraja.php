@@ -2,7 +2,8 @@
 // A FAKE Safaricom Daraja for tests/store/run.sh - nothing here talks to Safaricom. Keys it accepts: testkey/testsecret,
 // shortcode 174379, till 5551234, passkey testpasskey (the same test values run.sh gives the licence server).
 //
-// Test hooks: GET /_test/set?checkout=ID&state=paid|failed|waiting (how the customer answered the prompt);
+// Test hooks: GET /_test/set?checkout=ID&state=paid|failed|waiting|processing (how the customer answered the prompt;
+// processing = Safaricom's LIVE "ResultCode 4999, still under processing" answer while the prompt is on its way);
 // GET /_test/last (the last prompt asked for, with its checkout id); GET /_test/counts (prompts and questions so far).
 $stateFile = sys_get_temp_dir() . '/fake_daraja_state_' . ($_SERVER['SERVER_PORT'] ?? '0') . '.json';
 $state = is_file($stateFile) ? (json_decode((string) file_get_contents($stateFile), true) ?: []) : [];
@@ -86,6 +87,10 @@ if ($path === '/mpesa/stkpushquery/v1/query') {
     }
     if ($p['state'] === 'waiting') {
         $out(['requestId' => 'r', 'errorCode' => '500.001.1001', 'errorMessage' => 'The transaction is being processed'], 500);
+    }
+    if ($p['state'] === 'processing') {
+        $out(['ResponseCode' => '0', 'ResponseDescription' => 'The service request has been accepted successsfully', 'MerchantRequestID' => 'm',
+            'CheckoutRequestID' => $body['CheckoutRequestID'], 'ResultCode' => '4999', 'ResultDesc' => 'The transaction is still under processing']);
     }
     if ($p['state'] === 'paid') {
         $out(['ResponseCode' => '0', 'ResponseDescription' => 'The service request has been accepted successsfully', 'MerchantRequestID' => 'm',
