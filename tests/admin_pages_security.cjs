@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {execFileSync} = require('node:child_process');
 
-const pages = ['dashboard', 'generator'];
+const pages = ['dashboard', 'generator', 'store'];
 const read = (path) => fs.readFileSync(path, 'utf8');
 
 /** The source of one top-level function of a script, found by its name and matching braces. */
@@ -52,17 +52,17 @@ test('no admin script builds HTML with an inline handler, and every wired contro
 test('every control that had an inline handler is still wired to the same action', () => {
   const expected = {
     dashboard: [
-      'loadBtn click loadDashboard()', 'search input renderRows()', 'refreshBtn click loadDashboard()',
+      'search input renderRows()', 'refreshBtn click loadDashboard()',
       'ticketDialogClose click closeTicketDialog()', 'ticketResolveBtn click resolveTicket()', 'ticketReplyBtn click sendTicketReply()',
       'licenseCheckBtn click checkLicensesNow()', 'licenseSaveBtn click saveLicenseSettings()',
       'licenseMode change licenseSettingsEdited = true', 'licenseGrace input licenseSettingsEdited = true',
-      "adminSecret keydown if (event.key === 'Enter') loadDashboard()", 'pauseBtn click toggleAutoRefresh()',
+      'pauseBtn click toggleAutoRefresh()',
       'signOutBtn click signOut()', 'shopDialogClose click closeShopDialog()',
     ],
     generator: [
       'expiryPreset change onExpiryPresetChange()', 'durationPreset change onDurationPresetChange()', 'generateBtn click generateKey()',
       'revokeBtn click revokeKey()', 'unrevokeBtn click unrevokeLicense()', 'extendBtn click extendLicense()',
-      'setExpiryBtn click setLicenseExpiry()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
+      'setExpiryBtn click setLicenseExpiry()', 'setNeverExpiresBtn click setLicenseNeverExpires()', "findQuery keydown if (event.key === 'Enter') findCustomer()", 'findBtn click findCustomer()',
       'moveBtn click moveLicense()', 'purchasesBtn click loadPurchases()', 'plansBtn click loadPlans()',
       'copyReleaseTextBtn click copyReleaseText()', 'publishSignature input showSignatureState()',
       ...['windowsInstaller:publishWindowsInstallerUrl', 'android:publishAndroidUrl', 'windowsLegacy:publishWindowsLegacyUrl',
@@ -76,6 +76,18 @@ test('every control that had an inline handler is still wired to the same action
       'hashFilesBtn click hashBothPublishFiles()', 'publishBtn click publishVersion()',
       "resetAuthenticatorBtn click supportRecovery('reset_authenticator')", "supportAccessBtn click supportRecovery('issue_support_access')",
     ],
+    store: [
+      'signOutBtn click signOut()', 'refreshBtn click refresh()',
+      'orderFilter change loadOrders()', 'orderSearch input clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300)',
+      "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change stageChanged()', 'orderSaveBtn click saveOrder()',
+      'addProductBtn click openProduct(null)', "productDialogClose click document.getElementById('productDialog').close()",
+      "productPhotoBtn click document.getElementById('productPhotoFile').click()", 'productPhotoFile change addPhotos()',
+      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDialog input productEdited(event)', 'productDialog change productEdited(event)', 'draftDiscardBtn click discardDraft()', 'productDeleteBtn click deleteProduct()',
+      'orderMpesaBtn click useMpesaCode()', 'mpesaSaveBtn click saveMpesa()', 'mpesaCheckBtn click checkMpesa()',
+      'orderTemplate change applyTemplate()', 'productDialog paste pastePhotos(event)', 'productDialog dragover event.preventDefault()',
+      'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()', 'darajaSaveBtn click saveDaraja()', 'pastAccount change pastAccountChosen()', 'linkBtn click linkOrder()', 'tillShowBtn click showTillPhones()', "tillShopNo keydown if (event.key === 'Enter') showTillPhones()", 'tillAddBtn click addTillPhone()', 'tillCopyBtn click copyTillLink()', 'tillKeyDoneBtn click hideTillLink()', 'tillPhones click tillPhonesClick(event)', 'mpesaShop change mpesaShopChosen()', 'darajaQrTestBtn click testDarajaQr()', 'darajaTestBtn click testDaraja()', 'darajaCheckBtn click checkDarajaTest()',
+      "pastDialogClose click document.getElementById('pastDialog').close()", 'addPastItemBtn click addPastItem()', 'pastSaveBtn click savePastSale()', 'pastStatus change pastStatusChanged()', "addStorageBtn click addOptionRow('storage')", "addRamBtn click addOptionRow('ram')", 'addDeliveryBtn click addDeliveryRow()', 'deliverySaveBtn click saveDelivery()', 'partsOn change partsSwitched()', "addPartBtn click addPartRow('')", 'partsRows input partsChanged()', 'orderDeliveryFee input partsChanged()', 'couponSendBtn click sendCoupon()', "addColourBtn click addOptionRow('colour')",
+    ],
   };
   for (const page of pages) {
     const wired = [...read(`public/admin/${page}.js`).matchAll(/\bon\('([^']+)', '([a-z]+)', function \(event\) \{ (.*); \}\);/g)]
@@ -84,9 +96,9 @@ test('every control that had an inline handler is still wired to the same action
   }
 });
 
-test('the licence check state exists before the dashboard loads by itself (a saved admin secret)', () => {
+test('the licence check state exists before the dashboard loads by itself (already signed in)', () => {
   const script = read('public/admin/dashboard.js');
-  const autoLoad = script.indexOf('if (restoreAdminSecret()) loadDashboard();');
+  const autoLoad = script.indexOf("NexaAdmin.start({ mount: document.getElementById('nxAuth'), onSignedIn: loadDashboard });");
   assert.ok(autoLoad > 0, 'the start-up load moved');
   // A let/const used before its line runs throws (temporal dead zone): every top-level one the licence check reads
   // on its first call must be declared above the start-up load.
@@ -144,7 +156,7 @@ test('the license host sends a strict CSP and frame ban for the admin pages, and
   assert.ok(scriptSrc && !/unsafe-inline|unsafe-eval|\*/.test(scriptSrc), `script-src is not strict: ${scriptSrc}`);
   assert.match(csp, /frame-ancestors 'none'/);
   assert.match(csp, /default-src 'none'/);
-  assert.match(htaccess, /FilesMatch "\^\(dashboard\|generator\)\\\.html\$"/);
+  assert.match(htaccess, /FilesMatch "\^\(dashboard\|generator\|store\)\\\.html\$"/);
   assert.match(htaccess, /X-Frame-Options "DENY"/);
   assert.match(htaccess, /Redirect 301 \/dashboard\.html \/admin\/dashboard\.html/);
   assert.match(htaccess, /Redirect 301 \/generator\.html \/admin\/generator\.html/);
@@ -162,4 +174,45 @@ $_SERVER['HTTP_CF_CONNECTING_IP'] = '198.51.100.1';
 $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.2';
 echo callerIp();`], {encoding: 'utf8'});
   assert.equal(out, '203.0.113.7');
+});
+
+// (2026-12-20) the admin sign-in: the admin secret is no longer typed, sent or kept by any admin page
+test('no admin page sends or keeps the admin secret; every page signs in with admin-auth.js first', () => {
+  for (const page of pages) {
+    const script = read(`public/admin/${page}.js`);
+    assert.doesNotMatch(script, /X-Admin-Secret/, `${page}.js still sends the admin secret`);
+    // (2026-12-21) the only thing an admin page may keep in localStorage is the shop page's unsaved product draft (no secret)
+    for (const [, key] of script.matchAll(/localStorage\.setItem\(([^,]*),/g)) {
+      assert.ok(page === 'store' && key === 'draftKey(editing.id)', `${page}.js still saves something in localStorage: ${key}`);
+    }
+    assert.doesNotMatch(script, /sessionStorage\.setItem|document\.cookie\s*=/, `${page}.js still keeps something in the browser`);
+    assert.doesNotMatch(script, /getElementById\('(adminSecret|platformUrl|licenseUrl|serverUrl|keepSignedIn|loadBtn)'\)/, `${page}.js still reads an old sign-in field`);
+    assert.match(script, /NexaAdmin\.start\(\{ mount: document\.getElementById\('nxAuth'\)/, `${page}.js does not start the sign-in`);
+    const html = read(`public/admin/${page}.html`);
+    assert.match(html, /\sid="nxAuth"/, `${page}.html has no sign-in box`);
+    assert.doesNotMatch(html, /id="(adminSecret|platformUrl|licenseUrl|serverUrl)"/, `${page}.html still has an old secret/address field`);
+    const auth = html.indexOf('<script src="admin-auth.js');
+    const own = html.indexOf(`<script src="${page}.js`);
+    assert.ok(auth > 0 && auth < own, `${page}.html must load admin-auth.js before ${page}.js`);
+    // every call that reaches a server with the session goes through NexaAdmin.fetch (it adds the header + cookie)
+    for (const [call] of script.matchAll(/(?<![.\w])fetch\([^)]*/g)) {
+      assert.doesNotMatch(call, /platformUrl|licenseUrl|serverUrl\(\) \+|API \+/, `${page}.js calls the server without the session: ${call}`);
+    }
+  }
+});
+
+test('admin-auth.js builds no HTML from text, keeps no secret, and asks the sync server only what the server allows', () => {
+  const script = read('public/admin/admin-auth.js');
+  new vm.Script(script);
+  assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, 'admin-auth.js writes HTML');
+  assert.doesNotMatch(script, /localStorage\.setItem|sessionStorage/, 'admin-auth.js keeps something in the browser');
+  assert.doesNotMatch(script, /X-Admin-Secret'\s*[,:]/, 'admin-auth.js sends the admin secret');
+  assert.match(script, /headers\.delete\('X-Admin-Secret'\)/);
+  const pageList = [...script.match(/PLATFORM_ACTIONS = new Set\(\[([\s\S]*?)\]\)/)[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).sort();
+  const server = read('public/index.php');
+  const serverList = [...server.match(/\$allowed = \[([\s\S]*?)\];/)[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).sort();
+  assert.deepEqual(pageList, serverList, 'the pages and the server disagree on the sync actions');
+  // the CORS answer must never allow the admin header (that is what keeps other sites from using the session)
+  const allow = server.match(/Access-Control-Allow-Headers: ([^']+)'/)[1];
+  assert.doesNotMatch(allow, /X-NexaPOS-Admin/i);
 });

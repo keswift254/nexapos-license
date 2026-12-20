@@ -1,3 +1,5 @@
 config/local.php
 config/license.local.php
 config/mail.local.php
+config/daraja.local.php
+config/admin-reset.flag

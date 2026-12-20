@@ -22,17 +22,28 @@ use License\Services\Paystack;
 use License\Services\Plans;
 use License\Services\Purchases;
 use License\Services\Recovery;
+use License\Services\AdminAuth;
+use License\Services\Daraja;
+use License\Services\Store;
 use License\Services\TrialRefused;
 use License\Services\Trials;
 
-function jsonResponse(array $payload, int $status = 200): void
+function jsonResponse(array $payload, int $status = 200, int $publicSeconds = 0): void
 {
     while (ob_get_level() > 0) {
         ob_end_clean();
     }
     http_response_code($status);
     header('Content-Type: application/json');
-    header('Cache-Control: no-store, max-age=0');
+    if ($publicSeconds > 0 && $status === 200) {
+        // (2026-12-19) the same answer for every visitor (the shop's items): browsers and the LiteSpeed server may keep it
+        // for a few seconds, so many visitors at once do not each ask the database. Never used for anything personal.
+        header('Cache-Control: public, max-age=' . $publicSeconds);
+        header('X-LiteSpeed-Cache-Control: public,max-age=' . $publicSeconds);
+    } else {
+        header('Cache-Control: no-store, max-age=0');
+        header('X-LiteSpeed-Cache-Control: no-cache');
+    }
     echo json_encode($payload);
     exit;
 }
@@ -134,13 +145,77 @@ function headerValue(string $name): string
     return '';
 }
 
+/**
+ * The admin: (2026-12-20) the signed-in owner of an admin page (session cookie + the X-NexaPOS-Admin header, which only
+ * the admin pages' own requests carry), or - for servers calling servers, and in a browser only until the admin sign-in
+ * is set up - the admin secret. Once an admin account exists the secret works for license_status alone (the sync
+ * server's licence check), so a secret seen or saved in a browser opens nothing else.
+ */
 function requireAdmin(array $licenseConfig): void
 {
+    global $action;
+    $auth = adminAuth();
+    if (adminPageRequest()) {
+        $user = $auth->sessionUser(adminToken());
+        if ($user !== null) {
+            $GLOBALS['adminUser'] = $user;
+            return;
+        }
+    }
     $secret = trim(headerValue('X-Admin-Secret'));
     $expected = (string) $licenseConfig['admin_secret'];
-    if ($expected === '' || !hash_equals($expected, $secret)) {
-        jsonResponse(['success' => false, 'message' => 'Invalid or missing admin secret.'], 401);
+    if ($secret !== '' && $expected !== '' && hash_equals($expected, $secret)) {
+        if (!$auth->accountsExist() || $action === 'license_status') {
+            return;
+        }
+        jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'The admin secret no longer opens the admin pages: sign in with your email, password and authenticator code.'], 401);
     }
+    jsonResponse(['success' => false, 'signed_out' => true, 'message' => $auth->accountsExist() ? 'Sign in again.' : 'Invalid or missing admin secret.'], 401);
+}
+
+function adminAuth(): AdminAuth
+{
+    static $auth = null;
+    if ($auth === null) {
+        global $pdo, $licenseConfig;
+        $auth = new AdminAuth($pdo, $licenseConfig, __DIR__ . '/../config/admin-reset.flag');
+    }
+    return $auth;
+}
+
+/** Only the admin pages' own requests carry it: a page on another site cannot (the CORS answer does not allow it). */
+function adminPageRequest(): bool
+{
+    return headerValue('X-NexaPOS-Admin') === '1';
+}
+
+function httpsRequest(): bool
+{
+    $https = strtolower((string) ($_SERVER['HTTPS'] ?? ''));
+    return ($https !== '' && $https !== 'off') || (string) ($_SERVER['SERVER_PORT'] ?? '') === '443';
+}
+
+/** "__Host-" on https: only this host, Secure, path / - a cookie no other site or subdomain can set. */
+function adminCookieName(): string
+{
+    return httpsRequest() ? AdminAuth::COOKIE_SECURE : AdminAuth::COOKIE_PLAIN;
+}
+
+function adminToken(): string
+{
+    $token = $_COOKIE[adminCookieName()] ?? '';
+    return is_string($token) ? $token : '';
+}
+
+function setAdminCookie(string $token, bool $keep): void
+{
+    setcookie(adminCookieName(), $token, ['expires' => $keep ? time() + AdminAuth::MAX_SECONDS : 0, 'path' => '/',
+        'secure' => httpsRequest(), 'httponly' => true, 'samesite' => 'Strict']);
+}
+
+function clearAdminCookie(): void
+{
+    setcookie(adminCookieName(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => httpsRequest(), 'httponly' => true, 'samesite' => 'Strict']);
 }
 
 set_exception_handler(function (\Throwable $e): void {
@@ -172,6 +247,122 @@ header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Secre
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 if ($method === 'OPTIONS') {
     http_response_code(204);
+    exit;
+}
+
+// ---- signing in to the admin pages (2026-12-20) ---------------------------------------------------------------------
+// Every one needs the X-NexaPOS-Admin header (only the admin pages send it), so no other site can drive them.
+if (str_starts_with($action, 'admin_auth_')) {
+    if (!adminPageRequest()) {
+        jsonResponse(['success' => false, 'message' => 'Open the admin page.'], 403);
+    }
+    $auth = adminAuth();
+    $agent = mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 200);
+    $answer = null;
+    if ($action === 'admin_auth_status' && $method === 'GET') {
+        $answer = $auth->status(adminToken());
+    } elseif ($method === 'POST' && in_array($action, ['admin_auth_setup_begin', 'admin_auth_setup_confirm', 'admin_auth_sign_in', 'admin_auth_sign_out'], true)) {
+        $body = requestBody();
+        if ($action === 'admin_auth_setup_begin') {
+            $answer = $auth->setupBegin($body, callerIp());
+        } elseif ($action === 'admin_auth_setup_confirm' || $action === 'admin_auth_sign_in') {
+            $answer = $action === 'admin_auth_sign_in' ? $auth->signIn($body, callerIp(), $agent) : $auth->setupConfirm($body, callerIp(), $agent);
+            if (($answer[0]['success'] ?? false) === true) {
+                setAdminCookie((string) $answer[0]['token'], ($answer[0]['keep'] ?? false) === true);
+                unset($answer[0]['token']); // the page never sees it: the HttpOnly cookie carries it
+            }
+        } else {
+            $answer = $auth->signOut(adminToken());
+            clearAdminCookie();
+        }
+    } elseif ($method === 'POST' && in_array($action, ['admin_auth_sign_out_everywhere', 'admin_auth_backup_codes', 'admin_auth_password', 'admin_auth_phone_begin', 'admin_auth_phone_confirm'], true)) {
+        $user = $auth->sessionUser(adminToken());
+        if ($user === null) {
+            jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'Sign in again.'], 401);
+        }
+        $body = requestBody();
+        $answer = match ($action) {
+            'admin_auth_sign_out_everywhere' => $auth->signOutEverywhere($user),
+            'admin_auth_backup_codes' => $auth->newBackupCodes($user, $body),
+            'admin_auth_password' => $auth->changePassword($user, $body, adminToken()),
+            'admin_auth_phone_begin' => $auth->authenticatorBegin($user, $body),
+            'admin_auth_phone_confirm' => $auth->authenticatorConfirm($user, $body),
+        };
+        if ($action === 'admin_auth_sign_out_everywhere') {
+            clearAdminCookie();
+        }
+    }
+    if ($answer === null) {
+        jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);
+    }
+    jsonResponse($answer[0], $answer[1]);
+}
+
+// The admin pages reach the sync server through here, so the admin secret stays on the servers: the signed-in owner,
+// a fixed list of the sync server's admin actions, the answer passed back as it came (JSON, or a support photo).
+if ($action === 'admin_platform' && ($method === 'GET' || $method === 'POST')) {
+    requireAdmin($licenseConfig);
+    $do = (string) ($_GET['do'] ?? '');
+    $allowed = ['list_all_devices', 'admin_list_support_tickets', 'admin_support_thread', 'admin_support_attachment', 'admin_support_react',
+        'admin_support_reply', 'admin_close_support_ticket', 'admin_revoke_device', 'admin_revoke_shop', 'admin_license_report',
+        'admin_license_check', 'admin_license_settings'];
+    if (!in_array($do, $allowed, true)) {
+        jsonResponse(['success' => false, 'message' => 'That is not something the admin pages ask the sync server.'], 404);
+    }
+    $query = ['action' => $do];
+    foreach ($_GET as $key => $value) {
+        if ($key === 'action' || $key === 'do') {
+            continue;
+        }
+        if (!is_string($key) || !is_string($value) || preg_match('/^[a-z_]{1,40}$/', $key) !== 1 || strlen($value) > 200) {
+            jsonResponse(['success' => false, 'message' => 'Bad request.'], 422);
+        }
+        $query[$key] = $value;
+    }
+    $payload = $method === 'POST' ? (string) file_get_contents('php://input') : '';
+    if (strlen($payload) > 30 * 1024 * 1024) {
+        jsonResponse(['success' => false, 'message' => 'Too large.'], 413);
+    }
+    $base = (string) $licenseConfig['platform_base_url'];
+    $ch = curl_init($base . (str_contains($base, '?') ? '&' : '?') . http_build_query($query));
+    $headers = ['X-Admin-Secret: ' . (string) $licenseConfig['admin_secret'], 'Accept: application/json, image/*'];
+    if ($method === 'POST') {
+        $headers[] = 'Content-Type: application/json';
+    }
+    $answerType = '';
+    curl_setopt_array($ch, [
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 60,
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HEADERFUNCTION => function ($handle, string $line) use (&$answerType): int {
+            if (stripos($line, 'Content-Type:') === 0) {
+                $answerType = strtolower(trim(substr($line, 13)));
+            }
+            return strlen($line);
+        },
+    ]);
+    if ($method === 'POST') {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+    }
+    $answer = curl_exec($ch);
+    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    if (!is_string($answer) || $status === 0) {
+        jsonResponse(['success' => false, 'message' => 'The sync server did not answer. Try again.'], 502);
+    }
+    $type = preg_match('#^image/(jpeg|png|webp|gif)\b#', $answerType, $m) === 1 ? 'image/' . $m[1] : 'application/json';
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    http_response_code($status >= 200 && $status < 600 ? $status : 502);
+    header('Content-Type: ' . $type);
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, max-age=0');
+    header('X-LiteSpeed-Cache-Control: no-cache');
+    echo $answer;
     exit;
 }
 
@@ -1319,6 +1510,17 @@ if ($action === 'checkout_status' && ($method === 'POST' || $method === 'GET')) 
 }
 
 if ($action === 'paystack_webhook' && $method === 'POST') {
+    // A shop payment (nxs-...): the same signature check, then the shop records it.
+    $rawWebhook = (string) file_get_contents('php://input');
+    $webhookEvent = json_decode($rawWebhook, true);
+    if (is_array($webhookEvent) && preg_match('/^nxs-[0-9a-f]{20}$/', (string) ($webhookEvent['data']['reference'] ?? '')) === 1) {
+        $paystackForShop = new Paystack($licenseConfig);
+        if (!$paystackForShop->validSignature($rawWebhook, headerValue('X-Paystack-Signature'))) {
+            jsonResponse(['success' => false, 'message' => 'Bad signature.'], 401);
+        }
+        (new Store($pdo, $licenseConfig, $paystackForShop, new Daraja($licenseConfig)))->webhookEvent($webhookEvent);
+        jsonResponse(['success' => true]);
+    }
     // The raw body, exactly as sent: the signature is over these bytes, not over
     // whatever json_decode makes of them.
     [$payload, $status] = purchasesService($pdo, $licenseConfig)->webhook(
@@ -1402,6 +1604,162 @@ if ($action === 'transfer_license' && $method === 'POST') {
     requireAdmin($licenseConfig);
     [$payload, $status] = recoveryService($pdo, $licenseConfig)->transfer(requestBody(), callerIp());
     jsonResponse($payload, $status);
+}
+
+/**
+ * The nexapos.cc shop (Services/Store.php). The shop window and photos are public; a customer's own actions carry
+ * "Authorization: Bearer <token>" from store_sign_in; the owner's actions (store_admin_*) need the admin secret.
+ */
+if (str_starts_with($action, 'store_')) {
+    $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig), new Daraja($licenseConfig));
+    $body = $method === 'POST' ? requestBody() : [];
+
+    if (($action === 'store_image' || $action === 'store_admin_image') && $method === 'GET') {
+        $owner = $action === 'store_admin_image';
+        if ($owner) {
+            requireAdmin($licenseConfig);
+        }
+        $image = $store->image((int) ($_GET['id'] ?? 0), $owner);
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        if ($image === null) {
+            http_response_code(404);
+            header('Cache-Control: no-store');
+            header('Content-Type: text/plain');
+            echo 'Not found';
+            exit;
+        }
+        // a photo never changes under its id: the owner's photos are kept by browsers for a year; a customer's review photo
+        // for an hour (a review the owner hides takes its photos away soon); one seen through the admin key is never kept
+        // by anyone in between. Never run as anything but a picture.
+        header_remove('Access-Control-Allow-Methods');
+        header('Content-Type: ' . $image['mime']);
+        header($owner ? 'Cache-Control: private, no-store' : ($image['customer'] ? 'Cache-Control: public, max-age=3600' : 'Cache-Control: public, max-age=31536000, immutable'));
+        header('X-Content-Type-Options: nosniff');
+        header("Content-Security-Policy: default-src 'none'; sandbox");
+        header('Content-Length: ' . strlen($image['bytes']));
+        echo $image['bytes'];
+        exit;
+    }
+    // Safaricom's notice that an M-Pesa PIN prompt ended (Daraja); the key in the address says it is ours to read
+    if ($action === 'store_pay_notice' && $method === 'POST') {
+        [$payload, $status] = $store->payNotice((string) ($_GET['k'] ?? ''), (string) file_get_contents('php://input'));
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_products' && $method === 'GET') {
+        [$payload, $status] = $store->products();
+        jsonResponse($payload, $status, 30);
+    }
+    if ($action === 'store_product' && $method === 'GET') {
+        [$payload, $status] = $store->product((int) ($_GET['id'] ?? 0));
+        jsonResponse($payload, $status, 30);
+    }
+    if ($action === 'store_sign_in_code' && $method === 'POST') {
+        [$payload, $status] = $store->signInCode($body, callerIp());
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_in' && $method === 'POST') {
+        [$payload, $status] = $store->signIn($body);
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_in_password' && $method === 'POST') {
+        [$payload, $status] = $store->signInPassword($body, callerIp());
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_reset_password' && $method === 'POST') {
+        [$payload, $status] = $store->resetPassword($body);
+        jsonResponse($payload, $status);
+    }
+    if ($action === 'store_sign_out' && $method === 'POST') {
+        [$payload, $status] = $store->signOut(headerValue('Authorization'));
+        jsonResponse($payload, $status);
+    }
+
+    $customerActions = [
+        'store_me' => 'GET', 'store_update_me' => 'POST', 'store_place_order' => 'POST', 'store_my_orders' => 'GET',
+        'store_pay_order' => 'POST', 'store_check_order' => 'POST', 'store_cancel_order' => 'POST',
+        'store_save_review' => 'POST', 'store_delete_review' => 'POST', 'store_pay_mpesa' => 'POST',
+        'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST', 'store_order_qr' => 'POST',
+        'store_change_password' => 'POST', 'store_totp_begin' => 'POST', 'store_totp_enable' => 'POST', 'store_totp_disable' => 'POST',
+        'store_backup_codes' => 'POST', 'store_sign_out_others' => 'POST', 'store_my_coupons' => 'GET', 'store_check_coupon' => 'POST',
+    ];
+    if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
+        $customer = $store->customerFor(headerValue('Authorization'));
+        if ($customer === null) {
+            jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'Sign in again.'], 401);
+        }
+        [$payload, $status] = match ($action) {
+            'store_me' => $store->me($customer),
+            'store_update_me' => $store->updateMe($customer, $body),
+            'store_place_order' => $store->placeOrder($customer, $body, callerIp()),
+            'store_my_orders' => $store->myOrders($customer),
+            'store_pay_order' => $store->payOrder($customer, $body),
+            'store_check_order' => $store->checkOrder($customer, $body),
+            'store_cancel_order' => $store->cancelOrder($customer, $body),
+            'store_save_review' => $store->saveReview($customer, $body),
+            'store_delete_review' => $store->deleteMyReview($customer, $body),
+            'store_pay_mpesa' => $store->payWithMpesa($customer, $body),
+            'store_my_coupons' => $store->myCoupons($customer),
+            'store_check_coupon' => $store->checkCoupon($customer, $body),
+            'store_upload_review_image' => $store->uploadReviewImage($customer, $body),
+            'store_mpesa_prompt' => $store->promptOrder($customer, $body),
+            'store_order_qr' => $store->orderQr($customer, $body),
+            'store_change_password' => $store->changePassword($customer, $body, headerValue('Authorization')),
+            'store_totp_begin' => $store->totpBegin($customer),
+            'store_totp_enable' => $store->totpEnable($customer, $body, headerValue('Authorization')),
+            'store_totp_disable' => $store->totpDisable($customer, $body),
+            'store_backup_codes' => $store->newBackupCodes($customer, $body),
+            'store_sign_out_others' => $store->signOutOthers($customer, headerValue('Authorization')),
+        };
+        jsonResponse($payload, $status);
+    }
+
+    $adminActions = [
+        'store_admin_overview' => 'GET', 'store_admin_orders' => 'GET', 'store_admin_update_order' => 'POST',
+        'store_admin_products' => 'GET', 'store_admin_save_product' => 'POST', 'store_admin_delete_product' => 'POST',
+        'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
+        'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
+        'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
+        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST',
+        'store_admin_till_phones' => 'GET', 'store_admin_add_till_phone' => 'POST', 'store_admin_remove_till_phone' => 'POST',
+        'store_admin_daraja_qr_test' => 'POST', 'store_admin_delivery_fees' => 'GET', 'store_admin_save_delivery_fees' => 'POST',
+        'store_admin_coupons' => 'GET', 'store_admin_send_coupon' => 'POST', 'store_admin_delete_coupon' => 'POST',
+    ];
+    if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
+        requireAdmin($licenseConfig);
+        [$payload, $status] = match ($action) {
+            'store_admin_overview' => $store->adminOverview(),
+            'store_admin_orders' => $store->adminOrders($_GET),
+            'store_admin_update_order' => $store->adminUpdateOrder($body),
+            'store_admin_products' => $store->adminProducts(),
+            'store_admin_save_product' => $store->adminSaveProduct($body),
+            'store_admin_delete_product' => $store->adminDeleteProduct($body),
+            'store_admin_upload_image' => $store->adminUploadImage($body),
+            'store_admin_reviews' => $store->adminReviews(),
+            'store_admin_review' => $store->adminReview($body),
+            'store_admin_customers' => $store->adminCustomers(),
+            'store_admin_mpesa_settings' => $store->adminMpesaSettings(),
+            'store_admin_save_mpesa_settings' => $store->adminSaveMpesaSettings($body),
+            'store_admin_check_mpesa' => $store->adminCheckMpesa(),
+            'store_admin_use_mpesa' => $store->adminUseMpesa($body),
+            'store_admin_record_past_sale' => $store->adminRecordPastSale($body),
+            'store_admin_save_daraja' => $store->adminSaveDaraja($body),
+            'store_admin_daraja_test' => $store->adminDarajaTest($body),
+            'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),
+            'store_admin_link_order' => $store->adminLinkOrder($body),
+            'store_admin_till_phones' => $store->adminTillPhones($_GET),
+            'store_admin_add_till_phone' => $store->adminAddTillPhone($body),
+            'store_admin_remove_till_phone' => $store->adminRemoveTillPhone($body),
+            'store_admin_daraja_qr_test' => $store->adminDarajaQrTest(),
+            'store_admin_delivery_fees' => $store->adminDeliveryFees(),
+            'store_admin_save_delivery_fees' => $store->adminSaveDeliveryFees($body),
+            'store_admin_coupons' => $store->adminCoupons(),
+            'store_admin_send_coupon' => $store->adminSendCoupon($body),
+            'store_admin_delete_coupon' => $store->adminDeleteCoupon($body),
+        };
+        jsonResponse($payload, $status);
+    }
 }
 
 jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);

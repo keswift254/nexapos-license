@@ -44,7 +44,7 @@ final class EmailCheck
     }
 
     /** @return array{0: array, 1: int} */
-    public function send(array $body, string $ip, bool $forWebsite = false): array
+    public function send(array $body, string $ip, bool $forWebsite = false, bool $shopSignIn = false): array
     {
         [$deviceId, $email, $problem] = $this->who($body);
         if ($problem !== null) {
@@ -52,7 +52,8 @@ final class EmailCheck
         }
         Database::ensureEmailCodeTable();
 
-        if ($this->confirmedRecently($email, $deviceId)) {
+        // signing in to the shop always takes a fresh code: an earlier one on this browser never lets anyone in again
+        if (!$shopSignIn && $this->confirmedRecently($email, $deviceId)) {
             return [[
                 'success' => true,
                 'confirmed' => true,
@@ -75,9 +76,12 @@ final class EmailCheck
         )->execute([$email, $deviceId, $this->hashCode($email, $code), $ip !== '' ? $ip : null]);
         $id = (int) $this->pdo->lastInsertId();
 
-        $whatNext = $forWebsite
-            ? 'Type it on nexapos.cc to confirm this is your email, then you get the NexaPOS download.'
-            : 'Type it into NexaPOS to confirm this is your email, then you can pay.';
+        // $shopSignIn: signing in to the nexapos.cc shop and account (Store), its own words
+        $whatNext = $shopSignIn
+            ? 'Type it on nexapos.cc to sign in to your NexaPOS account.'
+            : ($forWebsite
+                ? 'Type it on nexapos.cc to confirm this is your email, then you get the NexaPOS download.'
+                : 'Type it into NexaPOS to confirm this is your email, then you can pay.');
         try {
             (new Mailer($this->config))->send(
                 $email,
@@ -85,7 +89,7 @@ final class EmailCheck
                 "Your NexaPOS code is: $code\n\n$whatNext\n" .
                     'It works for ' . self::CODE_MINUTES . " minutes.\n\n" .
                     "If you did not ask for this, ignore this email - nothing happens unless the code is entered.",
-                self::codeEmailHtml($code, $forWebsite)
+                self::codeEmailHtml($code, $forWebsite, $shopSignIn)
             );
         } catch (\Throwable $e) {
             error_log('[nexapos_license] Could not send a checkout email code: ' . $e->getMessage());
@@ -190,12 +194,14 @@ final class EmailCheck
         return hash_hmac('sha256', $email . '|' . $code, 'checkout-email:' . (string) ($this->config['admin_secret'] ?? ''));
     }
 
-    private static function codeEmailHtml(string $code, bool $forWebsite = false): string
+    private static function codeEmailHtml(string $code, bool $forWebsite = false, bool $shopSignIn = false): string
     {
         $spaced = htmlspecialchars(implode(' ', str_split($code)), ENT_QUOTES);
-        $whatNext = $forWebsite
-            ? 'Type this code on nexapos.cc, then you get the NexaPOS download.'
-            : 'Type this code into NexaPOS, then you can pay for your license.';
+        $whatNext = $shopSignIn
+            ? 'Type this code on nexapos.cc to sign in to your NexaPOS account.'
+            : ($forWebsite
+                ? 'Type this code on nexapos.cc, then you get the NexaPOS download.'
+                : 'Type this code into NexaPOS, then you can pay for your license.');
         $minutes = self::CODE_MINUTES;
         return <<<HTML
         <div style="font-family: -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; background: #f7f7fb; padding: 32px 16px;">

@@ -70,3 +70,28 @@ body.generator #generateBtn { box-shadow: 0 12px 28px -12px var(--glow); }
 @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
   .card, .tile { background: var(--card-bg); }
 }
+
+/* (2026-12-20) the admin sign-in (admin-auth.js): the box, the account bar and the Security window */
+.nx-auth { max-width: 440px; }
+.nx-auth .nx-title { margin: 0 0 6px; font-size: 1.15rem; }
+.nx-auth button { margin-top: 12px; }
+.nx-note { font-size: 0.86rem; opacity: 0.8; margin: 6px 0; }
+.nx-key { font-family: ui-monospace, Consolas, monospace; font-size: 1.05rem; letter-spacing: 0.06em; padding: 10px 12px; border-radius: 10px; background: var(--field-glass); border: 1px solid var(--glass-border); word-break: break-all; user-select: all; }
+.nx-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; font-family: ui-monospace, Consolas, monospace; padding: 10px 12px; border-radius: 10px; background: var(--field-glass); border: 1px solid var(--glass-border); margin: 6px 0; }
+.nx-msg:empty { display: none; }
+.nx-msg { display: block; margin-top: 8px; }
+.nx-bar { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; font-size: 0.85rem; padding: 6px 12px; }
+.nx-bar .nx-who { opacity: 0.75; margin-right: auto; }
+.nx-bar button { padding: 4px 10px; font-size: 0.82rem; margin: 0; }
+.nx-dialog { width: min(560px, 94vw); max-height: 90vh; padding: 0; border: 1px solid var(--glass-border); border-radius: 16px; background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); color: inherit; }
+.nx-dialog::backdrop { background: rgba(10, 12, 24, 0.45); }
+.nx-dialog-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--glass-border); }
+.nx-dialog-head h2 { margin: 0; font-size: 1.1rem; }
+.nx-dialog-body { padding: 4px 18px 18px; overflow: auto; max-height: calc(90vh - 64px); }
+.nx-section { border-bottom: 1px solid var(--glass-border); padding: 12px 0; }
+.nx-section:last-child { border-bottom: 0; }
+.nx-section h3 { margin: 0 0 4px; font-size: 1rem; }
+.nx-section button { margin-top: 10px; }
+/* the key generator shows nothing but the sign-in until signed in */
+body.generator.nx-signed-out .card:not(.nx-auth-card) { display: none; }
+body.generator.nx-signed-in .nx-auth-card { display: none; }

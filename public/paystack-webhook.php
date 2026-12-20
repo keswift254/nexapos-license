@@ -43,6 +43,9 @@ $isShop = ($metadata['source'] ?? null) === 'NexaPOS';
 $isLicense = !$isShop && (
     ($metadata['product'] ?? null) === 'NexaPOS license'
     || preg_match('/^nxl-[0-9a-f]{20}$/', $reference) === 1
+    // the nexapos.cc shop's payments (Store) are the licence server's too
+    || ($metadata['product'] ?? null) === 'NexaPOS shop'
+    || preg_match('/^nxs-[0-9a-f]{20}$/', $reference) === 1
 );
 $target = $isLicense
     ? 'https://license.nexapos.cc/index.php?action=paystack_webhook'
