@@ -194,7 +194,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v12_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v13_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -430,6 +430,12 @@ final class Store
         $column->execute(['store_images', 'review_id']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_images ADD COLUMN customer_id INT NULL AFTER product_id, ADD COLUMN review_id INT NULL AFTER customer_id, ADD INDEX (review_id, position)');
+        }
+        // (2026-12-21) photos of an item in a sale the owner recorded by hand (a sale made outside the online shop): seen only by
+        // the owner and that order's buyer
+        $column->execute(['store_images', 'order_item_id']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_images ADD COLUMN order_item_id INT NULL AFTER review_id, ADD INDEX (order_item_id, position)');
         }
         // (2026-12-19) every customer has a username; reviews show it partly hidden (never the email)
         $column->execute(['store_customers', 'username']);
@@ -947,11 +953,38 @@ final class Store
     {
         $stmt = $this->pdo->prepare(
             'SELECT i.mime, i.bytes, i.customer_id FROM store_images i LEFT JOIN store_reviews r ON r.id = i.review_id
-             WHERE i.id = ?' . ($owner ? '' : " AND (i.customer_id IS NULL OR r.status = 'visible')")
+             WHERE i.id = ?' . ($owner ? '' : " AND i.order_item_id IS NULL AND (i.customer_id IS NULL OR r.status = 'visible')")
         );
         $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row ? ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes'], 'customer' => $row['customer_id'] !== null] : null;
+    }
+
+    /** A photo of an item in one of the customer's own orders (a sale the owner recorded with photos); null for any other. */
+    public function orderImage(array $customer, int $id): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT i.mime, i.bytes FROM store_images i JOIN store_order_items t ON t.id = i.order_item_id JOIN store_orders o ON o.id = t.order_id
+             WHERE i.id = ? AND o.customer_id = ?'
+        );
+        $stmt->execute([$id, $customer['id']]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ? ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes'], 'customer' => true] : null;
+    }
+
+    /** @return array<int, list<int>> order item id => its photo ids in order */
+    private function itemPhotos(array $itemIds): array
+    {
+        if ($itemIds === []) {
+            return [];
+        }
+        $stmt = $this->pdo->prepare('SELECT id, order_item_id FROM store_images WHERE order_item_id IN (' . implode(',', array_fill(0, count($itemIds), '?')) . ') ORDER BY position, id');
+        $stmt->execute(array_values($itemIds));
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $out[(int) $r['order_item_id']][] = (int) $r['id'];
+        }
+        return $out;
     }
 
     // ---- signing in ---------------------------------------------------------------------------------------------------
@@ -1647,8 +1680,10 @@ final class Store
     /** An order as its customer sees it. */
     private function orderView(array $order, bool $forOwner = false): array
     {
-        $items = $this->pdo->prepare('SELECT product_id, name, unit_price_cents, quantity, line_total_cents FROM store_order_items WHERE order_id = ? ORDER BY id');
+        $items = $this->pdo->prepare('SELECT id, product_id, name, unit_price_cents, quantity, line_total_cents FROM store_order_items WHERE order_id = ? ORDER BY id');
         $items->execute([$order['id']]);
+        $itemRows = $items->fetchAll(PDO::FETCH_ASSOC);
+        $photos = $this->itemPhotos(array_map(static fn (array $i): int => (int) $i['id'], $itemRows));
         $events = $this->pdo->prepare('SELECT status, label, note, by_owner, created_at FROM store_order_events WHERE order_id = ? ORDER BY id');
         $events->execute([$order['id']]);
         $status = (string) $order['status'];
@@ -1681,7 +1716,8 @@ final class Store
             'items' => array_map(static fn (array $i): array => [
                 'product_id' => $i['product_id'] === null ? null : (int) $i['product_id'], 'name' => (string) $i['name'],
                 'unit_price_cents' => (int) $i['unit_price_cents'], 'quantity' => (int) $i['quantity'], 'line_total_cents' => (int) $i['line_total_cents'],
-            ], $items->fetchAll(PDO::FETCH_ASSOC)),
+                'photos' => $photos[(int) $i['id']] ?? [],
+            ], $itemRows),
             'history' => array_map(static fn (array $e): array => [
                 'status' => (string) $e['status'], 'status_words' => $e['label'] !== null ? (string) $e['label'] : (self::STATUS_WORDS[$e['status']] ?? (string) $e['status']),
                 'note' => (string) $e['note'], 'by_owner' => (int) $e['by_owner'] === 1, 'at' => (string) $e['created_at'],
@@ -2061,10 +2097,28 @@ final class Store
         return is_array($list) ? $list : self::DEFAULT_DELIVERY_FEES;
     }
 
-    /** What the shop shows: the regions, their fees and the "somewhere else" choice. */
+    /**
+     * What the shop shows: the owner's places and fees, every Kenyan town by county (owner 2026-12-21; Nairobi first, then
+     * A to Z), the counties whose fee covers all their towns, and the "somewhere else" choice.
+     */
     private function deliveryInfo(): array
     {
-        return ['regions' => $this->deliveryFees(), 'other' => self::OTHER_REGION, 'kinds' => self::DELIVERY_KINDS];
+        $counties = array_keys(KenyaTowns::BY_COUNTY);
+        usort($counties, static fn (string $a, string $b): int => ($a === 'Nairobi' ? -1 : ($b === 'Nairobi' ? 1 : strcmp($a, $b))));
+        return ['regions' => $this->deliveryFees(), 'other' => self::OTHER_REGION, 'kinds' => self::DELIVERY_KINDS,
+            'towns' => array_map(static fn (string $c): array => ['county' => $c, 'towns' => KenyaTowns::BY_COUNTY[$c]], $counties),
+            'county_wide' => KenyaTowns::countyWideList()];
+    }
+
+    /** The owner's place with this name (any letter case), or null. */
+    private function feeRow(string $name): ?array
+    {
+        foreach ($this->deliveryFees() as $row) {
+            if (strcasecmp((string) $row['region'], $name) === 0) {
+                return $row;
+            }
+        }
+        return null;
     }
 
     /**
@@ -2081,21 +2135,30 @@ final class Store
         if (strcasecmp($wanted, self::OTHER_REGION) === 0) {
             return [self::OTHER_REGION, null, null];
         }
-        foreach ($this->deliveryFees() as $row) {
-            if (strcasecmp((string) $row['region'], $wanted) !== 0) {
-                continue;
+        // the owner's own place first; else a Kenyan town: its own fee, else its county's (only where a county fee covers
+        // all its towns), else the owner confirms the fee
+        $row = $this->feeRow($wanted);
+        $name = $row !== null ? (string) $row['region'] : null;
+        if ($row === null) {
+            $name = KenyaTowns::townName($wanted);
+            if ($name === null) {
+                return ['', null, 'Choose your delivery town again: the list has changed. Reload the page if you do not see it.'];
             }
-            $fee = 0;
-            foreach (array_unique($kinds) as $kind) {
-                $f = $row[$kind] ?? null;
-                if (!is_int($f)) {
-                    return [(string) $row['region'], null, null];
-                }
-                $fee = max($fee, $f);
+            $county = (string) KenyaTowns::countyOf($name);
+            $row = KenyaTowns::countyWide($county) ? $this->feeRow($county) : null;
+            if ($row === null) {
+                return [$name, null, null];
             }
-            return [(string) $row['region'], $fee, null];
         }
-        return ['', null, 'Choose your delivery region again: the list has changed. Reload the page if you do not see it.'];
+        $fee = 0;
+        foreach (array_unique($kinds) as $kind) {
+            $f = $row[$kind] ?? null;
+            if (!is_int($f)) {
+                return [$name, null, null];
+            }
+            $fee = max($fee, $f);
+        }
+        return [$name, $fee, null];
     }
 
     /** @return array{0: array, 1: int} */
@@ -2939,7 +3002,7 @@ final class Store
             $reviewId = (int) $find->fetchColumn();
             if ($images !== []) {
                 // only the customer's own photos, not used on another review or a product
-                $own = $this->pdo->prepare('SELECT COUNT(*) FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($images), '?')) . ') AND customer_id = ? AND product_id IS NULL AND (review_id IS NULL OR review_id = ?)');
+                $own = $this->pdo->prepare('SELECT COUNT(*) FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($images), '?')) . ') AND customer_id = ? AND product_id IS NULL AND order_item_id IS NULL AND (review_id IS NULL OR review_id = ?)');
                 $own->execute(array_merge($images, [$customer['id'], $reviewId]));
                 if ((int) $own->fetchColumn() !== count($images)) {
                     $this->pdo->rollBack();
@@ -2968,6 +3031,8 @@ final class Store
      * (2026-12-20) Also an order that is still on the way ("shipped"; the owner marks it delivered later as usual), and the
      * email is optional: with none the sale is on no account until the owner moves it to the buyer's (store_admin_link_order).
      */
+    public const PAST_SALE_PHOTOS = 4;
+
     public function adminRecordPastSale(array $body): array
     {
         foreach (['email', 'name', 'phone', 'town', 'note'] as $field) {
@@ -3001,6 +3066,7 @@ final class Store
         }
         $lines = [];
         $total = 0;
+        $allPhotos = [];
         $find = $this->pdo->prepare('SELECT id, name FROM store_products WHERE id = ? AND deleted_at IS NULL');
         foreach ($items as $item) {
             $id = is_array($item) ? ($item['product_id'] ?? null) : null;
@@ -3018,8 +3084,27 @@ final class Store
                 return self::fail('A product was not found. Add it to the shop first (it can be hidden).');
             }
             $details = self::line($item['details'] ?? '', 100);
-            $lines[] = ['product_id' => $id, 'name' => (string) $p['name'] . ($details !== '' ? ' (' . $details . ')' : ''), 'unit' => $price, 'qty' => $qty, 'total' => $price * $qty];
+            // (2026-12-21) photos of what was sold (the owner's uploads), shown on the order to the owner and the buyer only
+            $photos = $item['photos'] ?? [];
+            if (!is_array($photos) || !self::isList($photos) || count($photos) > self::PAST_SALE_PHOTOS) {
+                return self::fail('At most ' . self::PAST_SALE_PHOTOS . ' photos for each item.');
+            }
+            foreach ($photos as $photo) {
+                if (!is_int($photo) || $photo < 1 || isset($allPhotos[$photo])) {
+                    return self::fail('A photo could not be found. Add it again.');
+                }
+                $allPhotos[$photo] = true;
+            }
+            $lines[] = ['product_id' => $id, 'name' => (string) $p['name'] . ($details !== '' ? ' (' . $details . ')' : ''), 'unit' => $price, 'qty' => $qty, 'total' => $price * $qty, 'photos' => $photos];
             $total += $price * $qty;
+        }
+        if ($allPhotos !== []) {
+            $ids = array_keys($allPhotos);
+            $free = $this->pdo->prepare('SELECT COUNT(*) FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($ids), '?')) . ') AND product_id IS NULL AND customer_id IS NULL AND review_id IS NULL AND order_item_id IS NULL');
+            $free->execute($ids);
+            if ((int) $free->fetchColumn() !== count($ids)) {
+                return self::fail('A photo could not be found. Add it again.');
+            }
         }
         $at = $day . ' 12:00:00';
         $this->pdo->beginTransaction();
@@ -3042,8 +3127,17 @@ final class Store
             )->execute([$number, $customerId, $status, $total, $name !== '' ? $name : ($email !== '' ? $email : 'Buyer'), $phone, $town, $at, $at]);
             $orderId = (int) $this->pdo->lastInsertId();
             $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents, auto_review_done) VALUES (?, ?, ?, ?, ?, ?, 1)');
+            $attach = $this->pdo->prepare('UPDATE store_images SET order_item_id = ?, position = ? WHERE id = ? AND product_id IS NULL AND customer_id IS NULL AND review_id IS NULL AND order_item_id IS NULL');
             foreach ($lines as $l) {
                 $insert->execute([$orderId, $l['product_id'], $l['name'], $l['unit'], $l['qty'], $l['total']]);
+                $itemId = (int) $this->pdo->lastInsertId();
+                foreach ($l['photos'] as $position => $photo) {
+                    $attach->execute([$itemId, $position, $photo]);
+                    if ($attach->rowCount() !== 1) {
+                        $this->pdo->rollBack();
+                        return self::fail('A photo could not be found. Add it again.');
+                    }
+                }
             }
             $note = ($delivered ? 'Bought before the online shop; recorded by NexaPOS.' : 'Ordered outside the online shop and on the way; recorded by NexaPOS.')
                 . (self::line($body['note'] ?? '', 300) !== '' ? ' ' . self::line($body['note'], 300) : '');
@@ -3994,7 +4088,7 @@ final class Store
             }
             // the photos: these, in this order; any other photo of the product is removed
             if ($imageIds !== []) {
-                $own = $this->pdo->prepare('SELECT id FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($imageIds), '?')) . ') AND customer_id IS NULL AND review_id IS NULL AND (product_id IS NULL OR product_id = ?)');
+                $own = $this->pdo->prepare('SELECT id FROM store_images WHERE id IN (' . implode(',', array_fill(0, count($imageIds), '?')) . ') AND customer_id IS NULL AND review_id IS NULL AND order_item_id IS NULL AND (product_id IS NULL OR product_id = ?)');
                 $own->execute(array_merge($imageIds, [$id]));
                 if (count($own->fetchAll(PDO::FETCH_COLUMN)) !== count($imageIds)) {
                     $this->pdo->rollBack();
@@ -4092,8 +4186,8 @@ final class Store
         $this->pdo->prepare('INSERT INTO store_images (product_id, customer_id, position, mime, width, height, bytes, created_at) VALUES (NULL, ?, 0, ?, ?, ?, ?, UTC_TIMESTAMP())')
             ->execute([$customerId, $mime, $width, $height, $bytes]);
         $id = (int) $this->pdo->lastInsertId();
-        // photos added but never saved with a product or a review are cleared after a day
-        $this->pdo->exec('DELETE FROM store_images WHERE product_id IS NULL AND review_id IS NULL AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
+        // photos added but never saved with a product, a review or a recorded sale are cleared after a day
+        $this->pdo->exec('DELETE FROM store_images WHERE product_id IS NULL AND review_id IS NULL AND order_item_id IS NULL AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
         return [['success' => true, 'id' => $id, 'width' => $width, 'height' => $height], 200];
     }
 

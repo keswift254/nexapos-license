@@ -479,6 +479,26 @@ r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\"}"); 
 check "the receipt shows the delivery" "$(jget "$(mail_last "$(jget "$(cget store_me)" customer.email)")" text)" "Last-mile delivery (Nairobi): KSh 350"
 r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "after paying the fee stays" "$r" "before the customer pays"
 for n in $D2 $D3 $D4; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\"}" >/dev/null; done
+echo "--- (2026-12-21) every Kenyan town in the delivery choice"
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"   # earlier test orders do not count towards the hourly limit
+r=$(get store_products); check "the shop lists the Kenyan towns by county" "$(jget "$r" delivery.towns.0.county)" "Nairobi"; check "...Naivasha among them" "$r" '"Naivasha"'
+check "...Makueni's fee covers its towns" "$(jget "$r" delivery.county_wide)" '"Makueni"'; check_not "...Nakuru's does not (it is the town)" "$(jget "$r" delivery.county_wide)" '"Nakuru"'
+apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000},{"region":"Makueni","phone":100000,"laptop":75000},{"region":"Nakuru","phone":35000,"laptop":75000},{"region":"Gilgil","phone":60000,"laptop":null}]}' >/dev/null
+TW=()
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Westlands\"}}"); TW+=("$(jget "$r" order.number)")
+check "an area of Nairobi pays the Nairobi fee" "$(jget "$r" order.delivery_fee_cents)" "35000"; check "...the town is kept on the order" "$(jget "$r" order.delivery_region)" "Westlands"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"wote\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town in Makueni county pays the Makueni fee" "$(jget "$r" order.delivery_fee_cents)" "100000"; check "...written as on the list" "$(jget "$r" order.delivery_region)" "Wote"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Naivasha\"}}"); TW+=("$(jget "$r" order.number)")
+check "Naivasha does not take Nakuru town's fee: the owner confirms it" "$(jget "$r" order.delivery_fee_pending)" "true"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Gilgil\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town with its own fee pays it" "$(jget "$r" order.delivery_fee_cents)" "60000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DLP,\"quantity\":1}],$ND,\"region\":\"Gilgil\"}}"); TW+=("$(jget "$r" order.number)")
+check "...its empty laptop fee is confirmed first (not taken from Nakuru)" "$(jget "$r" order.delivery_fee_pending)" "true"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Garissa\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town with no fee anywhere: the owner confirms it" "$(jget "$r" order.delivery_fee_pending)" "true"; check "...for Garissa" "$(jget "$r" order.delivery_region)" "Garissa"
+for n in "${TW[@]}"; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\",\"notify\":false}" >/dev/null; done
+apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}' >/dev/null
 
 echo "=== (2026-12-20) RAM choices ==="
 # (the customer has placed many test orders by now: the 10-orders-an-hour limit would refuse the next ones)
@@ -1007,6 +1027,47 @@ check "...recorded as the rest" "$(sql "SELECT CONCAT(amount_cents, '/', method)
 M=$(jget "$(mail_last parts@example.com)" text); check "...the customer gets the receipt" "$M" "Payment 2: KSh 41,000 by Confirmed by NexaPOS"; check "...fully paid" "$M" "Fully paid"
 r=$(cget store_my_orders); check "an order paid in one go still shows as before" "$(jget "$(cpost store_check_order "{\"number\":\"$NC\"}")" order.parts)" "null"
 TOKEN=$OLD_TOKEN
+
+echo "=== (2026-12-21) photos on a sale made outside the online shop ==="
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
+SAVED_TOKEN=$TOKEN
+r=$(apost store_admin_save_product '{"name":"Photo sale phone","price_cents":3000000,"stock":3,"category":"Phones"}'); PSP=$(jget "$r" id)
+up() { jget "$(apost store_admin_upload_image "{\"data\":\"$PNG\"}")" id; }
+F1=$(up); F2=$(up); F3=$(up); F4=$(up); F5=$(up)
+PDAY=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 3 * 86400);')
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1,$F2,$F3,$F4,$F5]}]}"); check "more than 4 photos for an item: refused" "$r" "At most 4 photos"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[\"$F1\"]}]}"); check "a photo id as text: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1]},{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1]}]}"); check "the same photo on two items: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$IMG1]}]}"); check "a product's photo cannot be taken: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[999999]}]}"); check "an unknown photo: refused" "$r" "could not be found"
+check "...nothing was saved by the refusals" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE order_item_id IS NOT NULL")" "0"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"details\":\"128GB\",\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F2,$F1]},{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":2500000}]}")
+NPH=$(jget "$r" order.number); check "a past sale with photos is saved" "$(jget "$r" success)" "true"
+check "...the owner sees the item's photos in order" "$(jget "$r" order.items.0.photos)" "[$F2,$F1]"
+check "...an item without photos has none" "$(jget "$r" order.items.1.photos)" "[]"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$F1"); check "the sale's photo is not public" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code} %{content_type}" "$LI?action=store_admin_image&id=$F1" -H "X-Admin-Secret: $SECRET"); check "...the owner sees it" "$code" "200 image/"
+r=$(apost store_admin_save_product "{\"id\":$PSP,\"name\":\"Photo sale phone\",\"price_cents\":3000000,\"images\":[$F1]}"); check "...it cannot be moved onto a product" "$r" "could not be found"
+sql "UPDATE $DB.store_images SET created_at = DATE_SUB(created_at, INTERVAL 2 DAY) WHERE id IN ($F1,$F2,$F3)"
+apost store_admin_upload_image "{\"data\":\"$PNG\"}" >/dev/null
+check "...it stays when unsaved photos are cleared" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id IN ($F1,$F2)")" "2"
+check "...an unsaved photo is cleared" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id = $F3")" "0"
+B6="browser6-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"photo.buyer@example.com\",\"browser_id\":\"$B6\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"photo.buyer@example.com\",\"browser_id\":\"$B6\",\"code\":\"$(ecode photo.buyer@example.com)\"}")" token)
+r=$(cget store_my_orders); check "the buyer sees the photos on the order" "$(jget "$r" orders.0.items.0.photos)" "[$F2,$F1]"
+code=$(curl -s -o /dev/null -w "%{http_code} %{content_type}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...and can open them" "$code" "200 image/"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...never kept by anyone in between" "$h" "private, no-store"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$IMG1" -H "Authorization: Bearer $TOKEN"); check "...a product photo is not an order photo" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2"); check "signed out: no photo" "$code" "401"
+B7="browser7-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"other.photo@example.com\",\"browser_id\":\"$B7\"}" >/dev/null
+T7=$(jget "$(post store_sign_in "{\"email\":\"other.photo@example.com\",\"browser_id\":\"$B7\",\"code\":\"$(ecode other.photo@example.com)\"}")" token)
+check "another customer signs in" "${#T7}" "64"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $T7"); check "another customer: no photo" "$code" "404"
+r=$(apost store_admin_link_order "{\"number\":\"$NPH\",\"email\":\"oldbuyer@example.com\"}"); check "moved to another account" "$(jget "$r" success)" "true"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...the first buyer no longer sees the photos" "$code" "404"
+TOKEN=$SAVED_TOKEN
 
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"

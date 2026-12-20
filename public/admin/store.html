@@ -113,6 +113,12 @@
   .coupon-state { white-space: nowrap; }
   .opt-rows .cond-row { grid-template-columns: 140px 160px; }
   .opt-rows .past-row { grid-template-columns: 1.4fr 1fr 70px 110px auto; }
+  .opt-rows .past-row .past-photos { grid-column: 1 / -1; margin-bottom: 8px; }
+  .past-photos .photos { margin-top: 4px; }
+  .photo > a { display: block; }
+  .order-photos { margin: 2px 0 8px; }
+  .order-photos .photo, .order-photos .photo img { width: 72px; }
+  .order-photos .photo img { height: 72px; }
   @media (max-width: 600px) { .opt-rows .past-row { grid-template-columns: 1fr 1fr; } }
   .opt-rows .colour-row { grid-template-columns: 1fr 140px 170px auto; }
   /* (owner 2026-12-21) a dot in the colour typed, and the photo chosen for it, to match colours with photos */
@@ -215,7 +221,9 @@
 
     <section class="card" id="deliveryPanel" hidden>
       <h2>Last-mile delivery fees</h2>
-      <p class="muted small">The customer chooses their place in the cart and the fee is added to the order. An order pays one fee: the highest of its items (a phone and a laptop to Nairobi pay the laptop fee once). Leave a fee empty when you want to tell the customer the fee yourself: the order then comes to you as an order request and you write the fee when you confirm it. Customers can also choose "Somewhere else" (always confirmed by you). Each product says which fees it pays (Phone or small item / Laptop) in its editor.</p>
+      <p class="muted small">The customer chooses their town in the cart (every Kenyan town, by county) and the fee is added to the order. An order pays one fee: the highest of its items (a phone and a laptop to Nairobi pay the laptop fee once). Leave a fee empty when you want to tell the customer the fee yourself: the order then comes to you as an order request and you write the fee when you confirm it. Customers can also choose "Somewhere else" (always confirmed by you). Each product says which fees it pays (Phone or small item / Laptop) in its editor.</p>
+      <p class="muted small"><strong>Which fee a town pays:</strong> its own row here if you add one (e.g. Naivasha); otherwise its county's row, but only for a county you write by its county name that is not also a town (e.g. Makueni covers Wote, Emali, Kibwezi...; Uasin Gishu would cover Eldoret, Turbo...) and for Nairobi and Mombasa, which cover all their areas (Westlands, Nyali...). A row named after a town (Nakuru, Kisumu, Bungoma, Eldoret) is that town only. Any other town comes to you as an order request.</p>
+      <datalist id="kenyaPlaces"></datalist>
       <div id="deliveryRows"></div>
       <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
       <div class="msg" id="deliveryMsg"></div>
@@ -338,7 +346,7 @@
 <dialog id="pastDialog" aria-labelledby="pastTitle">
   <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made outside the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
-    <p class="muted small" style="margin-top:0">For buyers you sold to by hand: already delivered, or still on the way (mark it delivered later as usual). The stock is not changed. With an email, the buyer signs in on nexapos.cc to follow the order and review it once delivered ("Verified purchase" with the delivery date). No email yet? Leave it empty and attach the order to their account later, after they sign up.</p>
+    <p class="muted small" style="margin-top:0">For buyers you sold to by hand: already delivered, or still on the way (mark it delivered later as usual). The stock is not changed. You can add up to 4 photos of each item: only you and the buyer see them, on the order. With an email, the buyer signs in on nexapos.cc to follow the order and review it once delivered ("Verified purchase" with the delivery date). No email yet? Leave it empty and attach the order to their account later, after they sign up.</p>
     <label for="pastStatus">Where the order is now</label>
     <select id="pastStatus"><option value="delivered">Delivered</option><option value="shipped">On the way</option></select>
     <label for="pastAccount">Buyer who already has an account (or leave this and type the email below)</label>
@@ -421,6 +429,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.4"></script>
+<script src="store.js?v=20261221.6"></script>
 </body>
 </html>
