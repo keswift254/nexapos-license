@@ -526,6 +526,7 @@ function openProduct(id) {
   document.getElementById('productConfirmFirst').checked = !!(p && p.confirm_first);
   document.getElementById('productDeliveryKind').value = p ? p.delivery_kind || 'phone' : 'phone';
   drawOptions(p ? p.options || {} : {});
+  loadPairPrices(p ? p.options || {} : {}, p ? p.price_cents : 0);
   document.getElementById('productDeleteBtn').hidden = !p;
   say('productMsg', '', '');
   drawPhotos();
@@ -630,6 +631,10 @@ function photoAction(event) {
 }
 
 async function saveProduct() {
+  // with a price for each storage + condition pair, the price at the top is the cheapest pair (each pair = its difference from it)
+  const pairs = readPairPrices();
+  if (typeof pairs === 'string') { say('productMsg', 'err', pairs); return; }
+  if (pairs) document.getElementById('productPrice').value = String(Math.min(...pairs.map((x) => x.price_cents)) / 100);
   const priceText = document.getElementById('productPrice').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
   if (!/^\d+(\.\d{1,2})?$/.test(priceText)) { say('productMsg', 'err', 'Write the price in shillings, for example 4500 or 4500.50.'); return; }
   const saleText = document.getElementById('productSalePrice').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
@@ -654,6 +659,10 @@ async function saveProduct() {
   };
   const options = readOptions();
   if (typeof options === 'string') { say('productMsg', 'err', options); return; }
+  if (pairs) {
+    options.prices = pairs.map((x) => ({ storage: x.storage, condition: x.condition, extra_cents: x.price_cents - body.price_cents }));
+    for (const group of ['storage', 'condition']) for (const c of options[group] || []) c.extra_cents = 0;
+  }
   body.options = options;
   if (editing.id) body.id = editing.id;
   const button = document.getElementById('productSaveBtn');
@@ -672,6 +681,58 @@ const OPTION_BOXES = { storage: 'optStorage', ram: 'optRam', colour: 'optColour'
 const OPTION_TYPED = [['storage', 'optStorage', 'Storage'], ['ram', 'optRam', 'RAM'], ['colour', 'optColour', 'Colour']];
 // ---- choices (storage, RAM, colour, condition) ----------------------------------------------------------------------------------
 function centsText(cents) { return cents ? String(cents / 100) : ''; }
+/** "80% new", "Good", "Used": how a condition shows (owner 2026-12-21: "80% new", not "80% condition"). */
+function conditionText(label) { return /^\d+%$/.test(label) ? label + ' new' : label; }
+
+// ---- a price for each storage + condition pair (owner 2026-12-21) -----------------------------------------------------
+let pairValues = {};   // "128GB\u001F80%" => the price typed, kept while sizes and conditions change
+function pairKey(storage, condition) { return storage + '\u001F' + condition; }
+function pairStorages() {
+  const seen = new Set();
+  return [...document.querySelectorAll('#optStorage .opt-label')].map((i) => i.value.trim()).filter((s) => s !== '' && !seen.has(s) && seen.add(s));
+}
+function pairConditions() { return [...document.querySelectorAll('#optCondition .cond-on')].filter((c) => c.checked).map((c) => c.dataset.label); }
+
+function drawPairPrices() {
+  const on = document.getElementById('pairPricesOn').checked;
+  document.getElementById('pairPricesBox').hidden = !on;
+  document.getElementById('productDialog').classList.toggle('pairs-on', on);
+  const box = clear(document.getElementById('pairPrices'));
+  if (!on) return;
+  const storages = pairStorages();
+  const conditions = pairConditions();
+  if (!storages.length || !conditions.length) {
+    box.appendChild(el('p', { class: 'muted small', text: 'Add the storage sizes and tick the conditions above: a box for each pair shows here.' }));
+    return;
+  }
+  const head = el('tr', {}, [el('th', { text: '' })].concat(conditions.map((c) => el('th', { text: conditionText(c) }))));
+  const rows = storages.map((s) => el('tr', {}, [el('th', { text: s })].concat(conditions.map((c) => el('td', {}, [
+    el('input', { class: 'pair-price', inputmode: 'decimal', maxlength: '12', placeholder: 'Not sold', value: pairValues[pairKey(s, c)] || '',
+      'data-storage': s, 'data-condition': c, 'aria-label': 'Price of ' + s + ' ' + conditionText(c) + ' in KSh' }),
+  ])))));
+  box.appendChild(el('table', {}, [el('thead', {}, [head]), el('tbody', {}, rows)]));
+}
+
+/** Typing in the editor: keep the pair prices typed, and redraw the table when sizes or conditions change. */
+function productEdited(event) {
+  const t = event.target;
+  if (t.classList && t.classList.contains('pair-price')) { pairValues[pairKey(t.dataset.storage, t.dataset.condition)] = t.value; return; }
+  if (t.id === 'pairPricesOn' || (t.classList && t.classList.contains('cond-on')) || (t.closest && t.closest('#optStorage') && t.classList.contains('opt-label'))) drawPairPrices();
+}
+
+/** The pairs typed: [{storage, condition, price_cents}], or the problem in words; null when the table is off. */
+function readPairPrices() {
+  if (!document.getElementById('pairPricesOn').checked) return null;
+  const out = [];
+  for (const input of document.querySelectorAll('#pairPrices .pair-price')) {
+    const t = input.value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+    if (t === '') continue;
+    if (!/^\d+(\.\d{1,2})?$/.test(t) || Number(t) <= 0) return input.dataset.storage + ' ' + conditionText(input.dataset.condition) + ': write the price in shillings, for example 30000, or leave it empty if you do not sell it.';
+    out.push({ storage: input.dataset.storage, condition: input.dataset.condition, price_cents: Math.round(Number(t) * 100) });
+  }
+  if (!out.length) return 'Write at least one price in the storage and condition table, or untick it.';
+  return out;
+}
 
 function optionRow(group, label, extra, imageId) {
   const photo = group === 'colour' ? el('select', { class: 'opt-photo', 'aria-label': 'Photo shown for this colour' }) : null;
@@ -714,10 +775,18 @@ function drawOptions(options) {
     const check = el('input', { type: 'checkbox', class: 'cond-on', 'data-label': label });
     check.checked = !!have[label];
     conditions.appendChild(el('div', { class: 'opt-row cond-row' }, [
-      el('label', { class: 'check', style: 'margin:0' }, [check, ' ' + label]),
-      el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: have[label] ? centsText(have[label].extra_cents) : '', 'aria-label': 'Price difference for ' + (label === 'Used' ? 'used' : label + ' condition') }),
+      el('label', { class: 'check', style: 'margin:0' }, [check, ' ' + conditionText(label)]),
+      el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: have[label] ? centsText(have[label].extra_cents) : '', 'aria-label': 'Price difference for ' + (label === 'Used' ? 'used' : conditionText(label)) }),
     ]));
   }
+}
+
+/** The pair prices of a product as typed prices (its usual price plus each pair's difference). */
+function loadPairPrices(options, priceCents) {
+  pairValues = {};
+  for (const pair of options.prices || []) pairValues[pairKey(pair.storage, pair.condition)] = String((priceCents + pair.extra_cents) / 100);
+  document.getElementById('pairPricesOn').checked = !!(options.prices && options.prices.length);
+  drawPairPrices();
 }
 
 /** The choices as the server wants them, or the problem in words. */
@@ -1131,6 +1200,8 @@ async function checkMpesa() {
   on('productDialog', 'dragover', function (event) { event.preventDefault(); });
   on('productDialog', 'drop', function (event) { dropPhotos(event); });
   on('productSaveBtn', 'click', function (event) { saveProduct(); });
+  on('productDialog', 'input', function (event) { productEdited(event); });
+  on('productDialog', 'change', function (event) { productEdited(event); });
   on('productDeleteBtn', 'click', function (event) { deleteProduct(); });
   on('orderMpesaBtn', 'click', function (event) { useMpesaCode(); });
   on('mpesaSaveBtn', 'click', function (event) { saveMpesa(); });
@@ -1170,7 +1241,7 @@ async function checkMpesa() {
     const copy = event.target.closest('[data-copy-product]');
     if (copy) { copyProduct(Number(copy.dataset.copyProduct), copy); return; }
     const removeOption = event.target.closest('[data-remove-option]');
-    if (removeOption) { removeOption.closest('.opt-row').remove(); return; }
+    if (removeOption) { removeOption.closest('.opt-row').remove(); drawPairPrices(); return; }
     const removeDelivery = event.target.closest('[data-remove-delivery]');
     if (removeDelivery) { removeDelivery.closest('.dl-row').remove(); return; }
     const review = event.target.closest('[data-review]');

@@ -395,12 +395,12 @@ r=$(cpost store_place_order "{\"payment\":\"paystack\",\"items\":[{\"product_id\
 ITEMS="[{\"product_id\":$PH,\"quantity\":2,\"options\":{\"storage\":\"512GB\",\"colour\":\"Graphite\",\"condition\":\"90%\"}},{\"product_id\":$PH,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Mint\",\"condition\":\"99%\"}},{\"product_id\":$PH,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Graphite\",\"condition\":\"90%\"}}]"
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":$ITEMS,$DEL}"); NO=$(jget "$r" order.number); check "an order with choices is placed" "$(jget "$r" success)" "true"
 check "...the same choices make one line" "$(jget "$r" order.items.0.quantity)" "3"
-check "...named with the choices" "$(jget "$r" order.items.0.name)" "Galaxy Z Flip5 (512GB, Graphite, 90% condition)"
+check "...named with the choices" "$(jget "$r" order.items.0.name)" "Galaxy Z Flip5 (512GB, Graphite, 90% new)"
 check "...priced with the differences" "$(jget "$r" order.items.0.unit_price_cents)" "4478000"
-check "...other choices are another line" "$(jget "$r" order.items.1.name)" "Galaxy Z Flip5 (256GB, Mint, 99% condition)"
+check "...other choices are another line" "$(jget "$r" order.items.1.name)" "Galaxy Z Flip5 (256GB, Mint, 99% new)"
 check "...the total adds up" "$(jget "$r" order.total_cents)" "17612000"
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PH,\"quantity\":2,\"options\":{\"storage\":\"256GB\",\"colour\":\"Mint\",\"condition\":\"99%\"}},{\"product_id\":$PH,\"quantity\":4,\"options\":{\"storage\":\"512GB\",\"colour\":\"Mint\",\"condition\":\"99%\"}}],$DEL}"); check "the stock counts every choice of the product together" "$r" "Only 5 Galaxy Z Flip5 left"
-check "the owner is told the choices" "$(jget "$(mail_last owner@nexapos.test)" text)" "Galaxy Z Flip5 (512GB, Graphite, 90% condition)"
+check "the owner is told the choices" "$(jget "$(mail_last owner@nexapos.test)" text)" "Galaxy Z Flip5 (512GB, Graphite, 90% new)"
 
 echo "=== (2026-12-20) Used condition, shipping time, how many bought and left ==="
 r=$(apost store_admin_save_product '{"name":"Old Phone","price_cents":900000,"stock":4,"shipping_time":"'"$(printf 'x%.0s' $(seq 1 81))"'"}'); check "a shipping time over 80 characters: refused" "$r" "at most 80 characters"
@@ -491,6 +491,39 @@ check "the RAM is named after the storage, with the word RAM" "$(jget "$r" order
 check "...not twice when the choice already says RAM" "$(jget "$r" order.items.1.name)" "Laptop (256GB, 16GB RAM)"
 check "...priced with its difference" "$(jget "$r" order.items.1.unit_price_cents)" "3500000"
 apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+
+echo "=== (2026-12-21) a price for each storage + condition pair; "80% new" ==="
+PT_OPTS='"storage":[{"label":"128GB","extra_cents":0},{"label":"256GB","extra_cents":0}],"condition":[{"label":"80%","extra_cents":0},{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":0}]'
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{\"condition\":[{\"label\":\"80%\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price table without storage sizes: refused" "$r" "need at least one storage size and one condition"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"512GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price for a storage size it does not have: refused" "$r" "does not have"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0},{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":5}]}}"); check "a pair priced twice: refused" "$r" "128GB 80% new has two prices"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":\"x\"}]}}"); check "a price that is not a number: refused" "$r" "could not be read"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":-3000000}]}}"); check "a pair costing nothing: refused" "$r" "cheapest choice would cost nothing"
+# 128GB: 80% 30,000 / 95% 36,000 / Good not sold; 256GB: 80% 38,000 / 95% 45,000 / Good 41,000; the storage+condition extras sent are ignored
+PT_OPTS2='"storage":[{"label":"128GB","extra_cents":0},{"label":"256GB","extra_cents":900000}],"colour":[{"label":"Blue","extra_cents":0},{"label":"Gold","extra_cents":50000}],"condition":[{"label":"80%","extra_cents":0},{"label":"95%","extra_cents":100},{"label":"Good","extra_cents":0}]'
+PRICES='[{"storage":"128GB","condition":"80%","extra_cents":0},{"storage":"128GB","condition":"95%","extra_cents":600000},{"storage":"256GB","condition":"80%","extra_cents":800000},{"storage":"256GB","condition":"95%","extra_cents":1500000},{"storage":"256GB","condition":"Good","extra_cents":1100000}]'
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS2,\"prices\":$PRICES}}"); PP=$(jget "$r" id); check "a product with a price for each pair is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$PP")
+check "the shop is given the pairs" "$(jget "$r" product.options.prices.3.extra_cents)" "1500000"
+check "...and the storage choice itself adds nothing" "$(jget "$r" product.options.storage.1.extra_cents)" "0"
+check "...nor the condition choice" "$(jget "$r" product.options.condition.1.extra_cents)" "0"
+check "...the colour keeps its own difference" "$(jget "$r" product.options.colour.1.extra_cents)" "50000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"colour\":\"Blue\",\"condition\":\"Good\"}}],$DEL}"); check "a pair that is not sold: refused" "$r" "is no longer sold in 128GB Good condition"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"colour\":\"Blue\",\"condition\":\"95%\"}},{\"product_id\":$PP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Gold\",\"condition\":\"80%\"}},{\"product_id\":$PP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Blue\",\"condition\":\"Good\"}}],$DEL}")
+check "128GB 95% costs its own price" "$(jget "$r" order.items.0.unit_price_cents)" "3600000"
+check "...and is worded 95% new" "$(jget "$r" order.items.0.name)" "Pair Phone (128GB, Blue, 95% new)"
+check "256GB 80% in Gold: the pair's price plus the colour's" "$(jget "$r" order.items.1.unit_price_cents)" "3850000"
+check "...worded 80% new" "$(jget "$r" order.items.1.name)" "Pair Phone (256GB, Gold, 80% new)"
+check "a worded condition keeps 'condition'" "$(jget "$r" order.items.2.name)" "Pair Phone (256GB, Blue, Good condition)"
+check "...at its own price" "$(jget "$r" order.items.2.unit_price_cents)" "4100000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+r=$(apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"sale_price_cents\":2500000}"); check "a discount on a product with pairs is saved" "$(jget "$r" success)" "true"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Blue\",\"condition\":\"95%\"}}],$DEL}")
+check "...and takes the same shillings off each pair" "$(jget "$r" order.items.0.unit_price_cents)" "4000000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+r=$(apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"sale_price_cents\":null,\"options\":{$PT_OPTS2}}"); check "the price table can be turned off" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$PP"); check "...the pairs are gone" "$(jget "$r" product.options.prices)" ""
+apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"status\":\"hidden\"}" >/dev/null
 
 echo "=== (2026-12-20) discounts ==="
 TOMORROW_D=$("$PHP" -r 'echo (new DateTime("tomorrow", new DateTimeZone("Africa/Nairobi")))->format("Y-m-d");')

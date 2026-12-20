@@ -82,7 +82,7 @@ test('every control that had an inline handler is still wired to the same action
       "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change stageChanged()', 'orderSaveBtn click saveOrder()',
       'addProductBtn click openProduct(null)', "productDialogClose click document.getElementById('productDialog').close()",
       "productPhotoBtn click document.getElementById('productPhotoFile').click()", 'productPhotoFile change addPhotos()',
-      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDeleteBtn click deleteProduct()',
+      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDialog input productEdited(event)', 'productDialog change productEdited(event)', 'productDeleteBtn click deleteProduct()',
       'orderMpesaBtn click useMpesaCode()', 'mpesaSaveBtn click saveMpesa()', 'mpesaCheckBtn click checkMpesa()',
       'orderTemplate change applyTemplate()', 'productDialog paste pastePhotos(event)', 'productDialog dragover event.preventDefault()',
       'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()', 'darajaSaveBtn click saveDaraja()', 'pastAccount change pastAccountChosen()', 'linkBtn click linkOrder()', 'tillShowBtn click showTillPhones()', "tillShopNo keydown if (event.key === 'Enter') showTillPhones()", 'tillAddBtn click addTillPhone()', 'tillCopyBtn click copyTillLink()', 'tillKeyDoneBtn click hideTillLink()', 'tillPhones click tillPhonesClick(event)', 'mpesaShop change mpesaShopChosen()', 'darajaQrTestBtn click testDarajaQr()', 'darajaTestBtn click testDaraja()', 'darajaCheckBtn click checkDarajaTest()',

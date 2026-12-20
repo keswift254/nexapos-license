@@ -98,6 +98,12 @@
   .pre { white-space: pre-wrap; }
   .opt-rows .opt-row { display: grid; grid-template-columns: 1fr 160px auto; gap: 8px; align-items: center; margin-bottom: 6px; }
   .opt-rows .opt-row input { margin: 0; }
+  .pairs-on #optStorage .opt-extra, .pairs-on #optCondition .opt-extra { visibility: hidden; }
+  .pair-grid { overflow-x: auto; }
+  .pair-grid table { border-collapse: collapse; }
+  .pair-grid th { font-size: 13px; font-weight: 600; text-align: left; padding: 4px 6px; white-space: nowrap; }
+  .pair-grid td { padding: 3px 6px; }
+  .pair-grid input { margin: 0; width: 110px; }
   .dl-row { display: grid; grid-template-columns: 1fr 170px 170px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 760px; }
   .dl-row input { margin: 0; }
   .dl-head { margin-bottom: 2px; }
@@ -350,6 +356,11 @@
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
     <label>Condition (tick the ones you sell)</label>
     <div id="optCondition" class="opt-rows"></div>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each storage and condition (for example 128GB 80% new, 128GB 95% new and 256GB 95% new each have their own price)</label>
+    <div id="pairPricesBox" hidden>
+      <p class="muted small" style="margin:4px 0 6px">Write the full price of each storage size in each condition. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; RAM and colour differences are still added, and a discount takes the same shillings off each.</p>
+      <div id="pairPrices" class="pair-grid"></div>
+    </div>
     <label for="productDeliveryKind">Last-mile delivery fee it pays (set the fees in the Delivery tab)</label>
     <select id="productDeliveryKind"><option value="phone">Phone or small item</option><option value="laptop">Laptop</option></select>
     <label class="check"><input type="checkbox" id="productConfirmFirst"> Confirm with me first (for items you order in): customers send an order request instead of paying at once</label>
@@ -370,6 +381,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.1"></script>
+<script src="store.js?v=20261221.2"></script>
 </body>
 </html>

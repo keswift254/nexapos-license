@@ -587,6 +587,42 @@ final class Store
     public const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
     private const MAX_CHOICES = 12;
 
+    /** "80% new", "Good condition", "Used": how a condition is worded to customers (owner 2026-12-21: "80% new"). */
+    public static function conditionWords(string $label): string
+    {
+        return preg_match('/^\d+%$/', $label) ? $label . ' new' : ($label === 'Used' ? $label : $label . ' condition');
+    }
+
+    /**
+     * (owner 2026-12-21) A price for each storage + condition pair: options.prices = [{"storage":"128GB","condition":"80%",
+     * "extra_cents":N}, ...], each on top of the product's price (the storage and condition groups then add nothing themselves).
+     * A pair not in the list is not sold. The extra of a pair, or null when it is not sold.
+     */
+    private static function pairExtra(array $options, ?string $storage, ?string $condition): ?int
+    {
+        foreach ($options['prices'] ?? [] as $pair) {
+            if ($pair['storage'] === $storage && $pair['condition'] === $condition) {
+                return $pair['extra_cents'];
+            }
+        }
+        return null;
+    }
+
+    /** The smallest (or largest) the choices add to the price: each group's cheapest, plus the cheapest storage + condition pair. */
+    private static function optionsExtraRange(array $options): array
+    {
+        $low = 0;
+        $high = 0;
+        foreach ($options as $choices) {
+            if ($choices !== []) {
+                $extras = array_column($choices, 'extra_cents');
+                $low += min($extras);
+                $high += max($extras);
+            }
+        }
+        return [$low, $high];
+    }
+
     /** The options saved on a product (never fails: bad JSON reads as none). */
     private static function storedOptions(?string $json): array
     {
@@ -601,6 +637,9 @@ final class Store
                     + (isset($c['image_id']) && is_int($c['image_id']) ? ['image_id' => $c['image_id']] : []), $data[$group]));
             }
         }
+        if (is_array($data['prices'] ?? null) && $data['prices'] !== [] && isset($out['storage'], $out['condition'])) {
+            $out['prices'] = array_values(array_map(static fn (array $p): array => ['storage' => (string) $p['storage'], 'condition' => (string) $p['condition'], 'extra_cents' => (int) $p['extra_cents']], $data['prices']));
+        }
         return $out;
     }
 
@@ -614,8 +653,8 @@ final class Store
             return [null, 'The options could not be read.'];
         }
         $out = [];
-        $cheapest = $price;
-        $dearest = $price;
+        $pairs = $value['prices'] ?? null;
+        unset($value['prices']);
         foreach ($value as $group => $choices) {
             if (!isset(self::OPTION_GROUPS[$group])) {
                 return [null, 'Unknown option group.'];
@@ -654,11 +693,45 @@ final class Store
                 $seen[mb_strtolower($label)] = true;
                 $list[] = ['label' => $label, 'extra_cents' => $extra] + ($image !== null ? ['image_id' => $image] : []);
             }
-            $extras = array_column($list, 'extra_cents');
-            $cheapest += min($extras);
-            $dearest += max($extras);
             $out[$group] = $list;
         }
+        // (owner 2026-12-21) a price for each storage + condition pair
+        if ($pairs !== null && $pairs !== []) {
+            if (!isset($out['storage'], $out['condition'])) {
+                return [null, 'Prices for each storage and condition need at least one storage size and one condition.'];
+            }
+            if (!is_array($pairs) || !self::isList($pairs) || count($pairs) > self::MAX_CHOICES * self::MAX_CHOICES) {
+                return [null, 'The prices for each storage and condition could not be read.'];
+            }
+            $storages = array_column($out['storage'], 'label');
+            $conditions = array_column($out['condition'], 'label');
+            $list = [];
+            foreach ($pairs as $pair) {
+                $s = is_array($pair) ? ($pair['storage'] ?? null) : null;
+                $c = is_array($pair) ? ($pair['condition'] ?? null) : null;
+                $extra = is_array($pair) ? ($pair['extra_cents'] ?? null) : null;
+                if (!is_string($s) || !is_string($c) || !in_array($s, $storages, true) || !in_array($c, $conditions, true)) {
+                    return [null, 'A price is for a storage size or condition the product does not have. Check the price table.'];
+                }
+                if (isset($list[$s . "\x1F" . $c])) {
+                    return [null, $s . ' ' . self::conditionWords($c) . ' has two prices.'];
+                }
+                if (!is_int($extra) || abs($extra) > self::MAX_PRICE_CENTS) {
+                    return [null, 'The price of ' . $s . ' ' . self::conditionWords($c) . ' could not be read.'];
+                }
+                $list[$s . "\x1F" . $c] = ['storage' => $s, 'condition' => $c, 'extra_cents' => $extra];
+            }
+            // the pair's price is the whole difference: the storage and condition choices add nothing on their own
+            foreach (['storage', 'condition'] as $group) {
+                foreach ($out[$group] as $i => $choice) {
+                    $out[$group][$i]['extra_cents'] = 0;
+                }
+            }
+            $out['prices'] = array_values($list);
+        }
+        [$low, $high] = self::optionsExtraRange($out);
+        $cheapest = $price + $low;
+        $dearest = $price + $high;
         if ($cheapest < 1) {
             return [null, 'With these price differences the cheapest choice would cost nothing or less. Raise the price or the differences.'];
         }
@@ -681,6 +754,9 @@ final class Store
         $extra = 0;
         $words = [];
         foreach ($productOptions as $group => $choices) {
+            if ($group === 'prices') {
+                continue;   // (checked below, once the storage and condition are known)
+            }
             $label = $chosen[$group] ?? null;
             $match = null;
             foreach ($choices as $c) {
@@ -693,10 +769,17 @@ final class Store
             }
             $extra += $match['extra_cents'];
             $words[] = match (true) {
-                $group === 'condition' && $match['label'] !== 'Used' => $match['label'] . ' condition',   // "95% condition", "Good condition", "Used"
+                $group === 'condition' => self::conditionWords($match['label']),   // "95% new", "Good condition", "Used"
                 $group === 'ram' && stripos($match['label'], 'ram') === false => $match['label'] . ' RAM',   // "8GB RAM"
                 default => $match['label'],
             };
+        }
+        if (isset($productOptions['prices'])) {
+            $pair = self::pairExtra($productOptions, $chosen['storage'] ?? null, $chosen['condition'] ?? null);
+            if ($pair === null) {
+                return [null, $productName . ' is no longer sold in ' . ($chosen['storage'] ?? '') . ' ' . self::conditionWords((string) ($chosen['condition'] ?? '')) . ': remove it from your cart and choose again.'];
+            }
+            $extra += $pair;
         }
         return [$extra, implode(', ', $words), implode("\x1F", $words)];
     }
@@ -3370,10 +3453,7 @@ final class Store
         if ($saleSent && $sale !== null && !array_key_exists('options', $body) && is_int($id)) {
             $stored = $this->pdo->prepare('SELECT options FROM store_products WHERE id = ? AND deleted_at IS NULL');
             $stored->execute([$id]);
-            $cheapest = $sale;
-            foreach (self::storedOptions(($o = $stored->fetchColumn()) === false ? null : $o) as $choices) {
-                $cheapest += min(array_column($choices, 'extra_cents'));
-            }
+            $cheapest = $sale + self::optionsExtraRange(self::storedOptions(($o = $stored->fetchColumn()) === false ? null : $o))[0];
             if ($cheapest < 1) {
                 return self::fail('With this discount the cheapest choice would cost nothing or less. Raise the discounted price.');
             }
