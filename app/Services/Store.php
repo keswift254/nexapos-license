@@ -194,7 +194,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v13_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v14_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -436,6 +436,11 @@ final class Store
         $column->execute(['store_images', 'order_item_id']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_images ADD COLUMN order_item_id INT NULL AFTER review_id, ADD INDEX (order_item_id, position)');
+        }
+        // (2026-12-21) a small copy of each photo for the shop's cards and thumbnails, made the first time it is asked for
+        $column->execute(['store_images', 'thumb']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_images ADD COLUMN thumb MEDIUMBLOB NULL');
         }
         // (2026-12-19) every customer has a username; reviews show it partly hidden (never the email)
         $column->execute(['store_customers', 'username']);
@@ -949,15 +954,63 @@ final class Store
      * A customer's photo that was never posted, or is on a hidden review, is not served (the shop cannot be used to host
      * pictures, and a hidden review's photo is hidden too). $owner = the admin page, which sees every photo.
      */
-    public function image(int $id, bool $owner = false): ?array
+    public function image(int $id, bool $owner = false, bool $small = false): ?array
     {
+        // $small (2026-12-21): the small copy for the shop's cards and thumbnails (the full photo is only read to make it)
         $stmt = $this->pdo->prepare(
-            'SELECT i.mime, i.bytes, i.customer_id FROM store_images i LEFT JOIN store_reviews r ON r.id = i.review_id
+            'SELECT i.mime, i.customer_id, ' . ($small ? 'i.thumb, IF(i.thumb IS NULL, i.bytes, NULL) AS bytes' : 'NULL AS thumb, i.bytes')
+            . ' FROM store_images i LEFT JOIN store_reviews r ON r.id = i.review_id
              WHERE i.id = ?' . ($owner ? '' : " AND i.order_item_id IS NULL AND (i.customer_id IS NULL OR r.status = 'visible')")
         );
         $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $row ? ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes'], 'customer' => $row['customer_id'] !== null] : null;
+        if (!$row) {
+            return null;
+        }
+        $customer = $row['customer_id'] !== null;
+        if ($small && $row['thumb'] !== null) {
+            return ['mime' => 'image/jpeg', 'bytes' => (string) $row['thumb'], 'customer' => $customer];
+        }
+        if ($small) {
+            $thumb = self::smallCopy((string) $row['bytes']);
+            if ($thumb !== null) {
+                $this->pdo->prepare('UPDATE store_images SET thumb = ? WHERE id = ?')->execute([$thumb, $id]);
+                return ['mime' => 'image/jpeg', 'bytes' => $thumb, 'customer' => $customer];
+            }
+        }
+        return ['mime' => (string) $row['mime'], 'bytes' => (string) $row['bytes'], 'customer' => $customer];
+    }
+
+    public const THUMB_SHORT_SIDE = 400;
+
+    /**
+     * The photo with its short side THUMB_SHORT_SIDE px (JPEG): the shop's square cards fill with it even on sharp phone
+     * screens, at about half the bytes; null when the server cannot draw pictures or the photo is already that small (the
+     * full photo is served then).
+     */
+    private static function smallCopy(string $bytes): ?string
+    {
+        if (!function_exists('imagecreatefromstring') || !function_exists('imagejpeg')) {
+            return null;
+        }
+        $info = @getimagesizefromstring($bytes);
+        if ($info === false || min($info[0], $info[1]) <= self::THUMB_SHORT_SIDE) {
+            return null;
+        }
+        $image = @imagecreatefromstring($bytes);
+        if ($image === false) {
+            return null;
+        }
+        $scale = self::THUMB_SHORT_SIDE / min($info[0], $info[1]);
+        $w = max(1, (int) round($info[0] * $scale));
+        $h = max(1, (int) round($info[1] * $scale));
+        $canvas = imagecreatetruecolor($w, $h);
+        imagefill($canvas, 0, 0, imagecolorallocate($canvas, 255, 255, 255));
+        imagecopyresampled($canvas, $image, 0, 0, 0, 0, $w, $h, (int) $info[0], (int) $info[1]);
+        ob_start();
+        imagejpeg($canvas, null, 80);
+        $out = (string) ob_get_clean();
+        return $out !== '' && strlen($out) < strlen($bytes) ? $out : null;
     }
 
     /** A photo of an item in one of the customer's own orders (a sale the owner recorded with photos); null for any other. */
