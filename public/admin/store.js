@@ -507,8 +507,9 @@ async function copyProduct(id, button) {
 }
 
 function openProduct(id) {
+  draftReady = false;
   const p = id ? products.find((x) => x.id === id) : null;
-  editing = { id: p ? p.id : null, images: p ? p.images.slice() : [] };
+  editing = { id: p ? p.id : null, images: p ? p.images.slice() : [], updatedAt: p ? p.updated_at : '' };
   document.getElementById('productTitle').textContent = p ? 'Edit ' + p.name : 'Add a product';
   document.getElementById('productName').value = p ? p.name : '';
   document.getElementById('productDescription').value = p ? p.description : '';
@@ -527,10 +528,12 @@ function openProduct(id) {
   document.getElementById('productDeliveryKind').value = p ? p.delivery_kind || 'phone' : 'phone';
   drawOptions(p ? p.options || {} : {});
   loadPairPrices(p ? p.options || {} : {}, p ? p.price_cents : 0);
+  document.getElementById('draftNote').hidden = !restoreDraft(p);
   document.getElementById('productDeleteBtn').hidden = !p;
   say('productMsg', '', '');
   drawPhotos();
-  document.getElementById('productDialog').showModal();
+  if (!document.getElementById('productDialog').open) document.getElementById('productDialog').showModal();
+  draftReady = true;
 }
 
 function drawPhotos() {
@@ -548,6 +551,7 @@ function drawPhotos() {
   if (editing.images.length === 0) box.appendChild(el('span', { class: 'muted small', text: 'No photos yet.' }));
   document.getElementById('productPhotoBtn').disabled = editing.images.length >= MAX_PHOTOS;
   refreshPhotoSelects();
+  saveDraft();
 }
 
 /** A photo shrunk in the browser (longest side 1600 px, JPEG on white) as a data URL. */
@@ -671,6 +675,8 @@ async function saveProduct() {
   const data = await api('store_admin_save_product', body);
   button.disabled = false;
   if (!data.success) { say('productMsg', 'err', data.message || 'It could not be saved.'); return; }
+  draftReady = false;
+  forgetDraft(editing.id);   // saved: nothing left to keep
   document.getElementById('productDialog').close();
   say('productsMsg', 'ok', 'Saved "' + body.name.trim() + '".');
   loadProducts();
@@ -716,8 +722,11 @@ function drawPairPrices() {
 /** Typing in the editor: keep the pair prices typed, and redraw the table when sizes or conditions change. */
 function productEdited(event) {
   const t = event.target;
-  if (t.classList && t.classList.contains('pair-price')) { pairValues[pairKey(t.dataset.storage, t.dataset.condition)] = t.value; return; }
-  if (t.id === 'pairPricesOn' || (t.classList && t.classList.contains('cond-on')) || (t.closest && t.closest('#optStorage') && t.classList.contains('opt-label'))) drawPairPrices();
+  if (t.classList && t.classList.contains('pair-price')) pairValues[pairKey(t.dataset.storage, t.dataset.condition)] = t.value;
+  else if (t.id === 'pairPricesOn' || (t.classList && t.classList.contains('cond-on')) || (t.closest && t.closest('#optStorage') && t.classList.contains('opt-label'))) drawPairPrices();
+  const colourRow = t.closest && t.closest('.colour-row');
+  if (colourRow) paintColour(colourRow);
+  saveDraft();
 }
 
 /** The pairs typed: [{storage, condition, price_cents}], or the problem in words; null when the table is off. */
@@ -737,12 +746,110 @@ function readPairPrices() {
 function optionRow(group, label, extra, imageId) {
   const photo = group === 'colour' ? el('select', { class: 'opt-photo', 'aria-label': 'Photo shown for this colour' }) : null;
   if (photo) fillPhotoSelect(photo, imageId || null);
-  return el('div', { class: 'opt-row' + (photo ? ' colour-row' : ''), 'data-group': group }, [
-    el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : group === 'ram' ? 'e.g. 8GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : group === 'ram' ? 'RAM size' : 'Colour' }),
+  const name = el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : group === 'ram' ? 'e.g. 8GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : group === 'ram' ? 'RAM size' : 'Colour' });
+  const row = el('div', { class: 'opt-row' + (photo ? ' colour-row' : ''), 'data-group': group }, [
+    photo ? el('div', { class: 'opt-name' }, [el('span', { class: 'opt-dot unknown', 'aria-hidden': 'true' }), name]) : name,
     el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: centsText(extra), 'aria-label': 'Price difference in KSh' }),
-    photo,
+    photo ? el('div', { class: 'opt-photo-wrap' }, [photo, el('img', { class: 'opt-thumb', alt: '', hidden: true })]) : null,
     el('button', { type: 'button', class: 'ghost', 'data-remove-option': '1', text: 'Remove' }),
   ]);
+  if (photo) paintColour(row);
+  return row;
+}
+
+// ---- colour dots (owner 2026-12-21): the colour typed, shown as a dot, next to the photo chosen for it ----------------------
+// (the same words the shop's colour dots know; other names are tried as CSS colours: "Blue", "Midnight green" -> green)
+const COLOUR_WORDS = { mint: '#98e0c2', cream: '#efe6d2', graphite: '#4a4b52', midnight: '#1f2937', starlight: '#f2ead9', titanium: '#8a8a8f',
+  champagne: '#e9d8b4', bronze: '#a97142', burgundy: '#7f1d2d', rosegold: '#e8b7a6', spacegrey: '#5b5d63', spacegray: '#5b5d63', phantomblack: '#1c1c1e', pinkgold: '#e8c4b8' };
+function swatchColour(label) {
+  const words = String(label || '').toLowerCase().replace(/[^a-z ]/g, ' ').split(/\s+/).filter(Boolean);
+  const joined = words.join('');
+  if (COLOUR_WORDS[joined]) return COLOUR_WORDS[joined];
+  for (const w of words) if (COLOUR_WORDS[w]) return COLOUR_WORDS[w];
+  for (const t of [joined].concat(words.slice().reverse())) if (window.CSS && CSS.supports && CSS.supports('color', t)) return t;
+  return null;
+}
+function paintColour(row) {
+  const dot = row.querySelector('.opt-dot');
+  const label = row.querySelector('.opt-label').value.trim();
+  const colour = swatchColour(label);
+  dot.className = 'opt-dot' + (colour ? '' : ' unknown');
+  dot.style.background = colour || '';
+  dot.title = colour ? label : (label ? 'No dot for "' + label + '": customers see the name only' : '');
+  const select = row.querySelector('.opt-photo');
+  const thumb = row.querySelector('.opt-thumb');
+  if (select && thumb) {
+    if (select.value) thumb.src = imageUrl(Number(select.value));
+    thumb.hidden = !select.value;
+  }
+}
+
+// ---- unsaved product drafts (owner 2026-12-21): what is typed is kept on this computer until it is saved -------------------
+const DRAFT_PREFIX = 'nexapos_admin_product_draft_';
+const DRAFT_FIELDS = ['productName', 'productDescription', 'productCategory', 'productShippingTime', 'productPrice', 'productSalePrice', 'productSaleEnds', 'productStock', 'productStatus', 'productDeliveryKind'];
+let draftReady = false;   // false while a product is being opened (filling the form is not typing)
+function draftKey(id) { return DRAFT_PREFIX + (id || 'new'); }
+function readDraft(id) {
+  try { const d = JSON.parse(localStorage.getItem(draftKey(id)) || 'null'); return d && typeof d === 'object' && d.fields ? d : null; } catch (e) { return null; }
+}
+function forgetDraft(id) { try { localStorage.removeItem(draftKey(id)); } catch (e) { /* storage off */ } }
+
+function saveDraft() {
+  if (!draftReady || !editing || !document.getElementById('productDialog').open) return;
+  const fields = {};
+  for (const id of DRAFT_FIELDS) fields[id] = document.getElementById(id).value;
+  fields.productConfirmFirst = document.getElementById('productConfirmFirst').checked;
+  const typed = {};
+  for (const [group, id] of OPTION_TYPED) {
+    typed[group] = [...document.getElementById(id).children].map((row) => ({
+      label: row.querySelector('.opt-label').value, extra: row.querySelector('.opt-extra').value,
+      photo: row.querySelector('.opt-photo') ? row.querySelector('.opt-photo').value : '',
+    }));
+  }
+  const conditions = [...document.querySelectorAll('#optCondition .cond-row')].map((row) => ({
+    label: row.querySelector('.cond-on').dataset.label, on: row.querySelector('.cond-on').checked, extra: row.querySelector('.opt-extra').value,
+  }));
+  const draft = { saved_at: Date.now(), updated_at: editing.updatedAt || '', fields, typed, conditions,
+    pairs_on: document.getElementById('pairPricesOn').checked, pairs: Object.assign({}, pairValues), images: editing.images.slice() };
+  try { localStorage.setItem(draftKey(editing.id), JSON.stringify(draft)); } catch (e) { /* storage full or off: no draft */ }
+}
+
+/** Puts back what was typed and not saved (for a product: only if nobody saved it since). True when a draft was put back. */
+function restoreDraft(p) {
+  const d = readDraft(p ? p.id : null);
+  if (!d) return false;
+  const age = Date.now() - Number(d.saved_at || 0);
+  if (!(age >= 0 && age < 14 * 86400e3) || (p && d.updated_at !== p.updated_at)) { forgetDraft(p ? p.id : null); return false; }
+  for (const id of DRAFT_FIELDS) if (typeof d.fields[id] === 'string') document.getElementById(id).value = d.fields[id];
+  document.getElementById('productConfirmFirst').checked = !!d.fields.productConfirmFirst;
+  // photos added but not saved are deleted by the server after a day: an older draft keeps the product's own photos
+  const photosKept = age < 20 * 3600e3;
+  if (photosKept && Array.isArray(d.images)) editing.images = d.images.filter((x) => Number.isInteger(x)).slice(0, MAX_PHOTOS);
+  for (const [group, id] of OPTION_TYPED) {
+    const box = clear(document.getElementById(id));
+    for (const c of (d.typed && d.typed[group]) || []) {
+      const row = optionRow(group, String(c.label || ''), 0, Number(c.photo) || null);
+      row.querySelector('.opt-extra').value = String(c.extra || '');
+      box.appendChild(row);
+    }
+  }
+  for (const c of d.conditions || []) {
+    const check = [...document.querySelectorAll('#optCondition .cond-on')].find((x) => x.dataset.label === c.label);
+    if (!check) continue;
+    check.checked = !!c.on;
+    check.closest('.cond-row').querySelector('.opt-extra').value = String(c.extra || '');
+  }
+  pairValues = d.pairs && typeof d.pairs === 'object' ? Object.assign({}, d.pairs) : {};
+  document.getElementById('pairPricesOn').checked = !!d.pairs_on;
+  drawPairPrices();
+  document.getElementById('draftText').textContent = 'Not saved yet: this is what you typed ' + when(new Date(d.saved_at).toISOString().slice(0, 19).replace('T', ' ')) + '. Save it to put it in the shop.'
+    + (!photosKept && Array.isArray(d.images) && d.images.length ? ' Photos you added then must be added again.' : '');
+  return true;
+}
+
+function discardDraft() {
+  forgetDraft(editing ? editing.id : null);
+  openProduct(editing ? editing.id : null);
 }
 
 /** "No photo", "Photo 1", "Photo 2"... (the product's photos as they are now); the chosen photo is kept if it is still there. */
@@ -754,7 +861,7 @@ function fillPhotoSelect(select, imageId) {
 }
 
 function refreshPhotoSelects() {
-  for (const select of document.querySelectorAll('#optColour .opt-photo')) fillPhotoSelect(select, Number(select.value) || null);
+  for (const select of document.querySelectorAll('#optColour .opt-photo')) { fillPhotoSelect(select, Number(select.value) || null); paintColour(select.closest('.opt-row')); }
 }
 
 function addOptionRow(group) {
@@ -830,6 +937,8 @@ async function deleteProduct() {
   if (!confirm('Delete "' + name + '" from the shop? Its photos are deleted too. Orders that have it keep its name and price.')) return;
   const data = await api('store_admin_delete_product', { id: editing.id });
   if (!data.success) { say('productMsg', 'err', data.message || 'It could not be deleted.'); return; }
+  draftReady = false;
+  forgetDraft(editing.id);
   document.getElementById('productDialog').close();
   say('productsMsg', 'ok', 'Deleted "' + name + '".');
   loadProducts();
@@ -1202,6 +1311,7 @@ async function checkMpesa() {
   on('productSaveBtn', 'click', function (event) { saveProduct(); });
   on('productDialog', 'input', function (event) { productEdited(event); });
   on('productDialog', 'change', function (event) { productEdited(event); });
+  on('draftDiscardBtn', 'click', function (event) { discardDraft(); });
   on('productDeleteBtn', 'click', function (event) { deleteProduct(); });
   on('orderMpesaBtn', 'click', function (event) { useMpesaCode(); });
   on('mpesaSaveBtn', 'click', function (event) { saveMpesa(); });
@@ -1241,7 +1351,7 @@ async function checkMpesa() {
     const copy = event.target.closest('[data-copy-product]');
     if (copy) { copyProduct(Number(copy.dataset.copyProduct), copy); return; }
     const removeOption = event.target.closest('[data-remove-option]');
-    if (removeOption) { removeOption.closest('.opt-row').remove(); drawPairPrices(); return; }
+    if (removeOption) { removeOption.closest('.opt-row').remove(); drawPairPrices(); saveDraft(); return; }
     const removeDelivery = event.target.closest('[data-remove-delivery]');
     if (removeDelivery) { removeDelivery.closest('.dl-row').remove(); return; }
     const review = event.target.closest('[data-review]');

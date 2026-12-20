@@ -82,7 +82,7 @@ test('every control that had an inline handler is still wired to the same action
       "orderDialogClose click document.getElementById('orderDialog').close()", 'orderStatus change stageChanged()', 'orderSaveBtn click saveOrder()',
       'addProductBtn click openProduct(null)', "productDialogClose click document.getElementById('productDialog').close()",
       "productPhotoBtn click document.getElementById('productPhotoFile').click()", 'productPhotoFile change addPhotos()',
-      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDialog input productEdited(event)', 'productDialog change productEdited(event)', 'productDeleteBtn click deleteProduct()',
+      'productPhotos click photoAction(event)', 'productSaveBtn click saveProduct()', 'productDialog input productEdited(event)', 'productDialog change productEdited(event)', 'draftDiscardBtn click discardDraft()', 'productDeleteBtn click deleteProduct()',
       'orderMpesaBtn click useMpesaCode()', 'mpesaSaveBtn click saveMpesa()', 'mpesaCheckBtn click checkMpesa()',
       'orderTemplate change applyTemplate()', 'productDialog paste pastePhotos(event)', 'productDialog dragover event.preventDefault()',
       'productDialog drop dropPhotos(event)', 'recordPastBtn click openPastSale()', 'darajaSaveBtn click saveDaraja()', 'pastAccount change pastAccountChosen()', 'linkBtn click linkOrder()', 'tillShowBtn click showTillPhones()', "tillShopNo keydown if (event.key === 'Enter') showTillPhones()", 'tillAddBtn click addTillPhone()', 'tillCopyBtn click copyTillLink()', 'tillKeyDoneBtn click hideTillLink()', 'tillPhones click tillPhonesClick(event)', 'mpesaShop change mpesaShopChosen()', 'darajaQrTestBtn click testDarajaQr()', 'darajaTestBtn click testDaraja()', 'darajaCheckBtn click checkDarajaTest()',
@@ -181,7 +181,11 @@ test('no admin page sends or keeps the admin secret; every page signs in with ad
   for (const page of pages) {
     const script = read(`public/admin/${page}.js`);
     assert.doesNotMatch(script, /X-Admin-Secret/, `${page}.js still sends the admin secret`);
-    assert.doesNotMatch(script, /localStorage\.setItem/, `${page}.js still saves something in localStorage`);
+    // (2026-12-21) the only thing an admin page may keep in localStorage is the shop page's unsaved product draft (no secret)
+    for (const [, key] of script.matchAll(/localStorage\.setItem\(([^,]*),/g)) {
+      assert.ok(page === 'store' && key === 'draftKey(editing.id)', `${page}.js still saves something in localStorage: ${key}`);
+    }
+    assert.doesNotMatch(script, /sessionStorage\.setItem|document\.cookie\s*=/, `${page}.js still keeps something in the browser`);
     assert.doesNotMatch(script, /getElementById\('(adminSecret|platformUrl|licenseUrl|serverUrl|keepSignedIn|loadBtn)'\)/, `${page}.js still reads an old sign-in field`);
     assert.match(script, /NexaAdmin\.start\(\{ mount: document\.getElementById\('nxAuth'\)/, `${page}.js does not start the sign-in`);
     const html = read(`public/admin/${page}.html`);

@@ -111,7 +111,14 @@
   .opt-rows .cond-row { grid-template-columns: 140px 160px; }
   .opt-rows .past-row { grid-template-columns: 1.4fr 1fr 70px 110px auto; }
   @media (max-width: 600px) { .opt-rows .past-row { grid-template-columns: 1fr 1fr; } }
-  .opt-rows .colour-row { grid-template-columns: 1fr 140px 120px auto; }
+  .opt-rows .colour-row { grid-template-columns: 1fr 140px 170px auto; }
+  /* (owner 2026-12-21) a dot in the colour typed, and the photo chosen for it, to match colours with photos */
+  .opt-name { display: flex; align-items: center; gap: 8px; }
+  .opt-dot { width: 20px; height: 20px; border-radius: 50%; flex: none; border: 1px solid rgba(0, 0, 0, 0.25); box-sizing: border-box; }
+  .opt-dot.unknown { border: 1.5px dashed var(--muted); background: transparent; }
+  .opt-photo-wrap { display: flex; align-items: center; gap: 6px; }
+  .opt-photo-wrap select { margin: 0; min-width: 0; }
+  .opt-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 6px; flex: none; }
   .review-photos { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
   .review-photos img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; display: block; }
   .photo-no { display: block; font-size: 12px; color: var(--muted); text-align: center; margin: 2px 0; }
@@ -326,6 +333,7 @@
 <dialog id="productDialog" aria-labelledby="productTitle">
   <div class="dlg-head"><h2 id="productTitle" style="margin:0">Product</h2><button id="productDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
+    <div id="draftNote" class="warn-box" hidden><span id="draftText"></span> <button id="draftDiscardBtn" type="button" class="ghost small-btn">Discard it and start again</button></div>
     <label for="productName">Name</label>
     <input id="productName" maxlength="150">
     <label for="productCategory">Category (for example Phones, Accessories; leave empty for none)</label>
@@ -381,6 +389,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.2"></script>
+<script src="store.js?v=20261221.3"></script>
 </body>
 </html>
