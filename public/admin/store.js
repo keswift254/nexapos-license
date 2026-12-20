@@ -81,8 +81,8 @@ function say(id, kind, text) {
 function imageUrl(id) { return API + '?action=store_image&id=' + encodeURIComponent(id); }
 
 /** A customer's review photo, loaded with the admin key (the public link shows it only while its review is shown). */
-function privatePhoto(id) {
-  const img = el('img', { alt: 'Review photo' });
+function privatePhoto(id, alt) {
+  const img = el('img', { alt: alt || 'Review photo' });
   const link = el('a', { target: '_blank', rel: 'noopener' }, [img]);
   NexaAdmin.fetch(API + '?action=store_admin_image&id=' + encodeURIComponent(id))
     .then((res) => (res.ok ? res.blob() : null))
@@ -217,7 +217,10 @@ function drawOrder(o) {
   box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: 'Placed ' + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : 'Order request') + (o.paid_at ? ' · paid ' + when(o.paid_at) : '') })]));
   if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account.' }));
   if (o.delivery_fee_pending && ['requested', 'awaiting_payment'].includes(o.status)) box.appendChild(el('div', { class: 'warn-box', text: 'Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below before you confirm: it is added to what the customer pays.' }));
-  for (const i of o.items) box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
+  for (const i of o.items) {
+    box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
+    if (i.photos && i.photos.length) box.appendChild(el('div', { class: 'photos order-photos' }, i.photos.map((id, n) => el('div', { class: 'photo' }, [privatePhoto(id, 'Photo ' + (n + 1) + ' of ' + i.name)]))));
+  }
   // (2026-12-21) last-mile delivery: the fee, or that it is still to be written (orders from before have none)
   if (o.delivery_region || o.delivery_fee_cents !== null) box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Last-mile delivery' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' (' + o.delivery_region + ')' : '') }),
     el('strong', { text: o.delivery_fee_pending ? 'to set' : money(o.delivery_fee_cents) })]));
@@ -1192,13 +1195,58 @@ function addPastItem() {
   const fillPrice = () => { const p = pastProducts.find((x) => String(x.id) === product.value); price.value = p ? String(p.price_cents / 100) : ''; };
   product.addEventListener('change', fillPrice);
   fillPrice();
-  document.getElementById('pastItems').appendChild(el('div', { class: 'opt-row past-row' }, [
+  // (owner 2026-12-21) photos of what was sold: shown on the order to the owner and the buyer only
+  const file = el('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', multiple: true, hidden: true });
+  const photos = el('div', { class: 'photos past-photos-list' });
+  const addBtn = el('button', { type: 'button', class: 'ghost small-btn', text: '+ Photos of this item' });
+  const row = el('div', { class: 'opt-row past-row' }, [
     product,
     el('input', { class: 'past-details', maxlength: '100', placeholder: 'Details, e.g. 256GB Mint', 'aria-label': 'Details (optional)' }),
     el('input', { class: 'past-qty', inputmode: 'numeric', value: '1', 'aria-label': 'How many' }),
     price,
     el('button', { type: 'button', class: 'ghost', 'data-remove-option': '1', text: 'Remove' }),
-  ]));
+    el('div', { class: 'past-photos' }, [addBtn, file, photos]),
+  ]);
+  row.pastPhotos = [];
+  addBtn.addEventListener('click', () => file.click());
+  file.addEventListener('change', () => { const files = Array.from(file.files || []); file.value = ''; addPastPhotos(row, files); });
+  photos.addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-past-photo-remove]');
+    if (!remove) return;
+    row.pastPhotos.splice(Number(remove.dataset.pastPhotoRemove), 1);
+    drawPastPhotos(row);
+  });
+  drawPastPhotos(row);
+  document.getElementById('pastItems').appendChild(row);
+}
+
+const PAST_PHOTOS = 4;
+
+function drawPastPhotos(row) {
+  const box = clear(row.querySelector('.past-photos-list'));
+  row.pastPhotos.forEach((id, i) => {
+    box.appendChild(el('div', { class: 'photo' }, [
+      privatePhoto(id, 'Photo ' + (i + 1)),
+      el('div', { class: 'row' }, [el('button', { type: 'button', class: 'danger', 'data-past-photo-remove': i, title: 'Remove', text: '✕' })]),
+    ]));
+  });
+  row.querySelector('.past-photos button').disabled = row.pastPhotos.length >= PAST_PHOTOS;
+}
+
+async function addPastPhotos(row, files) {
+  for (const file of files) {
+    if (row.pastPhotos.length >= PAST_PHOTOS) { say('pastMsg', 'err', 'At most ' + PAST_PHOTOS + ' photos for each item.'); break; }
+    say('pastMsg', '', 'Uploading ' + file.name + '...');
+    try {
+      const data = await api('store_admin_upload_image', { data: await shrinkPhoto(file) });
+      if (!data.success) { say('pastMsg', 'err', data.message || 'The photo could not be uploaded.'); continue; }
+      row.pastPhotos.push(data.id);
+      drawPastPhotos(row);
+      say('pastMsg', 'ok', 'Photo added. Save the sale to keep it.');
+    } catch (e) {
+      say('pastMsg', 'err', e.message);
+    }
+  }
 }
 
 /** "Delivered" or "On the way": the date's label and the email the buyer gets follow the choice. */
@@ -1217,7 +1265,7 @@ async function savePastSale() {
     const priceText = row.querySelector('.past-price').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
     if (!/^\d+$/.test(qty) || Number(qty) < 1) { say('pastMsg', 'err', 'How many: a whole number from 1.'); return; }
     if (!/^\d+(\.\d{1,2})?$/.test(priceText)) { say('pastMsg', 'err', 'Write the price paid in shillings, for example 4500.'); return; }
-    items.push({ product_id: Number(row.querySelector('.past-product').value), details: row.querySelector('.past-details').value, quantity: Number(qty), price_cents: Math.round(Number(priceText) * 100) });
+    items.push({ product_id: Number(row.querySelector('.past-product').value), details: row.querySelector('.past-details').value, quantity: Number(qty), price_cents: Math.round(Number(priceText) * 100), photos: row.pastPhotos || [] });
   }
   const body = {
     email: document.getElementById('pastEmail').value, name: document.getElementById('pastName').value, phone: document.getElementById('pastPhone').value,

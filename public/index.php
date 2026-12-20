@@ -1614,12 +1614,22 @@ if (str_starts_with($action, 'store_')) {
     $store = new Store($pdo, $licenseConfig, new Paystack($licenseConfig), new Daraja($licenseConfig));
     $body = $method === 'POST' ? requestBody() : [];
 
-    if (($action === 'store_image' || $action === 'store_admin_image') && $method === 'GET') {
+    if (($action === 'store_image' || $action === 'store_admin_image' || $action === 'store_order_image') && $method === 'GET') {
         $owner = $action === 'store_admin_image';
         if ($owner) {
             requireAdmin($licenseConfig);
         }
-        $image = $store->image((int) ($_GET['id'] ?? 0), $owner);
+        if ($action === 'store_order_image') {
+            // (2026-12-21) a photo of an item in the customer's own order (a sale recorded with photos): theirs only
+            $customer = $store->customerFor(headerValue('Authorization'));
+            if ($customer === null) {
+                jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'Sign in again.'], 401);
+            }
+            $owner = true;   // never kept by anyone in between
+            $image = $store->orderImage($customer, (int) ($_GET['id'] ?? 0));
+        } else {
+            $image = $store->image((int) ($_GET['id'] ?? 0), $owner);
+        }
         while (ob_get_level() > 0) {
             ob_end_clean();
         }

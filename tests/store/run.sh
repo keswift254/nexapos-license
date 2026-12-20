@@ -1028,6 +1028,47 @@ M=$(jget "$(mail_last parts@example.com)" text); check "...the customer gets the
 r=$(cget store_my_orders); check "an order paid in one go still shows as before" "$(jget "$(cpost store_check_order "{\"number\":\"$NC\"}")" order.parts)" "null"
 TOKEN=$OLD_TOKEN
 
+echo "=== (2026-12-21) photos on a sale made outside the online shop ==="
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
+SAVED_TOKEN=$TOKEN
+r=$(apost store_admin_save_product '{"name":"Photo sale phone","price_cents":3000000,"stock":3,"category":"Phones"}'); PSP=$(jget "$r" id)
+up() { jget "$(apost store_admin_upload_image "{\"data\":\"$PNG\"}")" id; }
+F1=$(up); F2=$(up); F3=$(up); F4=$(up); F5=$(up)
+PDAY=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 3 * 86400);')
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1,$F2,$F3,$F4,$F5]}]}"); check "more than 4 photos for an item: refused" "$r" "At most 4 photos"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[\"$F1\"]}]}"); check "a photo id as text: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1]},{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F1]}]}"); check "the same photo on two items: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[$IMG1]}]}"); check "a product's photo cannot be taken: refused" "$r" "could not be found"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":3000000,\"photos\":[999999]}]}"); check "an unknown photo: refused" "$r" "could not be found"
+check "...nothing was saved by the refusals" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE order_item_id IS NOT NULL")" "0"
+r=$(apost store_admin_record_past_sale "{\"email\":\"photo.buyer@example.com\",\"delivered_on\":\"$PDAY\",\"invite\":false,\"items\":[{\"product_id\":$PSP,\"details\":\"128GB\",\"quantity\":1,\"price_cents\":3000000,\"photos\":[$F2,$F1]},{\"product_id\":$PSP,\"quantity\":1,\"price_cents\":2500000}]}")
+NPH=$(jget "$r" order.number); check "a past sale with photos is saved" "$(jget "$r" success)" "true"
+check "...the owner sees the item's photos in order" "$(jget "$r" order.items.0.photos)" "[$F2,$F1]"
+check "...an item without photos has none" "$(jget "$r" order.items.1.photos)" "[]"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$F1"); check "the sale's photo is not public" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code} %{content_type}" "$LI?action=store_admin_image&id=$F1" -H "X-Admin-Secret: $SECRET"); check "...the owner sees it" "$code" "200 image/"
+r=$(apost store_admin_save_product "{\"id\":$PSP,\"name\":\"Photo sale phone\",\"price_cents\":3000000,\"images\":[$F1]}"); check "...it cannot be moved onto a product" "$r" "could not be found"
+sql "UPDATE $DB.store_images SET created_at = DATE_SUB(created_at, INTERVAL 2 DAY) WHERE id IN ($F1,$F2,$F3)"
+apost store_admin_upload_image "{\"data\":\"$PNG\"}" >/dev/null
+check "...it stays when unsaved photos are cleared" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id IN ($F1,$F2)")" "2"
+check "...an unsaved photo is cleared" "$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id = $F3")" "0"
+B6="browser6-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"photo.buyer@example.com\",\"browser_id\":\"$B6\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"photo.buyer@example.com\",\"browser_id\":\"$B6\",\"code\":\"$(ecode photo.buyer@example.com)\"}")" token)
+r=$(cget store_my_orders); check "the buyer sees the photos on the order" "$(jget "$r" orders.0.items.0.photos)" "[$F2,$F1]"
+code=$(curl -s -o /dev/null -w "%{http_code} %{content_type}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...and can open them" "$code" "200 image/"
+h=$(curl -s -D - -o /dev/null "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...never kept by anyone in between" "$h" "private, no-store"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$IMG1" -H "Authorization: Bearer $TOKEN"); check "...a product photo is not an order photo" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2"); check "signed out: no photo" "$code" "401"
+B7="browser7-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"other.photo@example.com\",\"browser_id\":\"$B7\"}" >/dev/null
+T7=$(jget "$(post store_sign_in "{\"email\":\"other.photo@example.com\",\"browser_id\":\"$B7\",\"code\":\"$(ecode other.photo@example.com)\"}")" token)
+check "another customer signs in" "${#T7}" "64"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $T7"); check "another customer: no photo" "$code" "404"
+r=$(apost store_admin_link_order "{\"number\":\"$NPH\",\"email\":\"oldbuyer@example.com\"}"); check "moved to another account" "$(jget "$r" success)" "true"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...the first buyer no longer sees the photos" "$code" "404"
+TOKEN=$SAVED_TOKEN
+
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
