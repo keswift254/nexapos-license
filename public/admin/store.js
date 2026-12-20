@@ -1198,7 +1198,7 @@ function addPastItem() {
   // (owner 2026-12-21) photos of what was sold: shown on the order to the owner and the buyer only
   const file = el('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', multiple: true, hidden: true });
   const photos = el('div', { class: 'photos past-photos-list' });
-  const addBtn = el('button', { type: 'button', class: 'ghost small-btn', text: '+ Photos of this item' });
+  const addBtn = el('button', { type: 'button', class: 'ghost small-btn', text: '+ Photos of this item', title: 'Or paste a photo (Ctrl+V) while typing in this item, or drag photos onto it' });
   const row = el('div', { class: 'opt-row past-row' }, [
     product,
     el('input', { class: 'past-details', maxlength: '100', placeholder: 'Details, e.g. 256GB Mint', 'aria-label': 'Details (optional)' }),
@@ -1233,6 +1233,33 @@ function drawPastPhotos(row) {
   row.querySelector('.past-photos button').disabled = row.pastPhotos.length >= PAST_PHOTOS;
 }
 
+/** (owner 2026-12-21) photos pasted (Ctrl+V) into the sale window go to the item being typed in, else the last item. */
+function pastePastPhotos(event) {
+  const files = Array.from((event.clipboardData && event.clipboardData.files) || []).filter((f) => /^image\//.test(f.type));
+  if (files.length === 0) {
+    if (event.clipboardData && /<img\b/i.test(event.clipboardData.getData('text/html') || '') && !event.clipboardData.getData('text/plain')) {
+      say('pastMsg', 'err', 'That picture could not be pasted from the web page. Save it to your computer first, then add it with "+ Photos of this item" (or drag it onto the item).');
+    }
+    return;
+  }
+  const rows = document.querySelectorAll('#pastItems .past-row');
+  const row = (document.activeElement && document.activeElement.closest && document.activeElement.closest('#pastItems .past-row')) || rows[rows.length - 1];
+  if (!row) { say('pastMsg', 'err', 'Add the item first, then paste its photos.'); return; }
+  event.preventDefault();
+  addPastPhotos(row, files);
+}
+
+/** Photos dragged from the computer onto an item (or anywhere in the window: the last item). */
+function dropPastPhotos(event) {
+  event.preventDefault();
+  const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []).filter((f) => /^image\//.test(f.type));
+  if (files.length === 0) { say('pastMsg', 'err', 'Drop photo files (JPEG, PNG or WebP).'); return; }
+  const rows = document.querySelectorAll('#pastItems .past-row');
+  const row = event.target.closest('#pastItems .past-row') || rows[rows.length - 1];
+  if (!row) { say('pastMsg', 'err', 'Add the item first, then drop its photos.'); return; }
+  addPastPhotos(row, files);
+}
+
 async function addPastPhotos(row, files) {
   for (const file of files) {
     if (row.pastPhotos.length >= PAST_PHOTOS) { say('pastMsg', 'err', 'At most ' + PAST_PHOTOS + ' photos for each item.'); break; }
@@ -1252,7 +1279,7 @@ async function addPastPhotos(row, files) {
 /** "Delivered" or "On the way": the date's label and the email the buyer gets follow the choice. */
 function pastStatusChanged() {
   const onTheWay = document.getElementById('pastStatus').value === 'shipped';
-  document.getElementById('pastDateLabel').textContent = onTheWay ? 'Sent on' : 'Delivered on';
+  document.getElementById('pastDateLabel').textContent = onTheWay ? 'Day you sent it' : 'Day it was delivered';
   document.getElementById('pastInviteText').textContent = onTheWay
     ? ' Email the buyer that it is on the way (only if you typed an email)'
     : ' Email the buyer an invitation to review (only if you typed an email)';
@@ -1536,6 +1563,9 @@ async function checkMpesa() {
   on('darajaTestBtn', 'click', function (event) { testDaraja(); });
   on('darajaCheckBtn', 'click', function (event) { checkDarajaTest(); });
   on('pastDialogClose', 'click', function (event) { document.getElementById('pastDialog').close(); });
+  on('pastDialog', 'paste', function (event) { pastePastPhotos(event); });
+  on('pastDialog', 'dragover', function (event) { event.preventDefault(); });
+  on('pastDialog', 'drop', function (event) { dropPastPhotos(event); });
   on('addPastItemBtn', 'click', function (event) { addPastItem(); });
   on('pastSaveBtn', 'click', function (event) { savePastSale(); });
   on('pastStatus', 'change', function (event) { pastStatusChanged(); });
