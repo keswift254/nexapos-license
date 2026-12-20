@@ -1762,7 +1762,7 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_till_phones' => $store->adminTillPhones($_GET),
             'store_admin_add_till_phone' => $store->adminAddTillPhone($body),
             'store_admin_remove_till_phone' => $store->adminRemoveTillPhone($body),
-            'store_admin_daraja_qr_test' => $store->adminDarajaQrTest(),
+            'store_admin_daraja_qr_test' => $store->adminDarajaQrTest($body),
             'store_admin_delivery_fees' => $store->adminDeliveryFees(),
             'store_admin_save_delivery_fees' => $store->adminSaveDeliveryFees($body),
             'store_admin_coupons' => $store->adminCoupons(),

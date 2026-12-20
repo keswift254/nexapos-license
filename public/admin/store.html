@@ -145,10 +145,38 @@
   body.signed-in .after-sign-in { display: block; }
   body.signed-in #setupCard { display: none; }
   #setupCard { max-width: 460px; }
+  .show-small { display: none; }
   @media (max-width: 700px) {
     body { padding: 12px; }
     .two { grid-template-columns: 1fr; }
     .hide-small { display: none; }
+    /* (owner 2026-12-21 "check store html in mobile version") a wide table scrolls inside its own box, never the page */
+    #ordersList, #productsList, #reviewsList, #customersList, #couponsList { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .show-small { display: block; margin-top: 4px; }
+    /* products: one card per product (photo, name across, price, stock, buttons) */
+    #productsList thead { display: none; }
+    #productsList table, #productsList tbody { display: block; width: 100%; }
+    #productsList tr { display: grid; grid-template-columns: 52px 1fr auto; gap: 6px 12px; padding: 12px 0; border-bottom: 1px solid var(--row-border); }
+    #productsList td { display: block; padding: 0; border: 0; min-width: 0; }
+    #productsList td.hide-small { display: none; }
+    #productsList td:nth-child(1) { grid-row: 1 / span 2; }
+    #productsList td:nth-child(2) { grid-column: 2 / 4; overflow-wrap: anywhere; }
+    #productsList td:nth-child(3) { grid-column: 2; }
+    #productsList td:nth-child(4) { grid-column: 3; text-align: right; white-space: nowrap; }
+    #productsList td:nth-child(4)::before { content: 'Stock: '; color: var(--muted); }
+    #productsList td:nth-child(6) { grid-column: 1 / 4; }
+    #productsList img.thumb, #productsList span.thumb { width: 52px; height: 52px; }
+    /* customers: one card each (name, email, phone; orders and paid; the coupon button) */
+    #customersList thead { display: none; }
+    #customersList table, #customersList tbody { display: block; width: 100%; }
+    #customersList tr { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; padding: 12px 0; border-bottom: 1px solid var(--row-border); }
+    #customersList td { display: block; padding: 0; border: 0; min-width: 0; }
+    #customersList td.hide-small { display: none; }
+    #customersList td:nth-child(1) { grid-column: 1 / 3; overflow-wrap: anywhere; }
+    #customersList td:nth-child(3)::before { content: 'Orders: '; color: var(--muted); }
+    #customersList td:nth-child(4) { text-align: right; }
+    #customersList td:nth-child(4)::before { content: 'Paid: '; color: var(--muted); }
+    #customersList td:nth-child(6) { grid-column: 1 / 3; }
     dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
   }
 </style>
@@ -256,13 +284,14 @@
       <label class="check"><input type="checkbox" id="darajaQrEnabled"> Show a QR code on confirmed orders: the customer scans it with the M-Pesa app and your till and the amount are filled in (paid like any till payment, confirmed by your till phone)</label>
       <p class="muted small" id="darajaQrState" style="margin:2px 0 0"></p>
       <div class="row" style="margin-top:8px"><button id="darajaSaveBtn" type="button">Save</button></div>
-      <h3 style="margin:16px 0 4px;font-size:16px">Try it with KSh 1</h3>
-      <p class="muted small" style="margin-top:0">Sends a KSh 1 prompt to your own phone, paid to your till, to check the settings work.</p>
-      <div class="row"><input id="darajaTestPhone" type="tel" maxlength="20" placeholder="07XX XXX XXX" style="max-width:220px" aria-label="Your M-Pesa phone number">
-        <button id="darajaTestBtn" type="button" class="ghost">Send the KSh 1 prompt</button>
+      <h3 style="margin:16px 0 4px;font-size:16px">Send a prompt (KSh 1 to try it, or any amount)</h3>
+      <p class="muted small" style="margin-top:0">Sends an M-Pesa PIN prompt to the phone you type, paid to your till: KSh 1 to check the settings work, or any whole amount up to KSh 250,000. The QR code below uses the same amount.</p>
+      <div class="row"><input id="darajaTestPhone" type="tel" maxlength="20" placeholder="07XX XXX XXX" style="max-width:220px" aria-label="M-Pesa phone number">
+        <span class="row" style="gap:6px;align-items:center;flex-wrap:nowrap"><span>KSh</span><input id="darajaTestAmount" inputmode="numeric" maxlength="9" value="1" style="max-width:120px" aria-label="Amount in KSh" title="Amount in KSh"></span>
+        <button id="darajaTestBtn" type="button" class="ghost">Send the prompt</button>
         <button id="darajaCheckBtn" type="button" class="ghost" hidden>Check the test</button></div>
-      <div class="row" style="margin-top:8px"><button id="darajaQrTestBtn" type="button" class="ghost">Show a KSh 1 test QR code</button></div>
-      <img id="darajaQrImg" alt="Test M-Pesa QR code for KSh 1" width="200" height="200" hidden style="margin-top:8px;background:#fff;border-radius:8px">
+      <div class="row" style="margin-top:8px"><button id="darajaQrTestBtn" type="button" class="ghost">Show a test QR code</button></div>
+      <img id="darajaQrImg" alt="Test M-Pesa QR code" width="200" height="200" hidden style="margin-top:8px;background:#fff;border-radius:8px">
       <div class="msg" id="darajaMsg"></div>
       <h2 style="margin-top:22px">M-Pesa payments from your till phone</h2>
       <p class="muted small">When a customer pays your till or paybill, the M-Pesa message reaches your till phone, which passes it on to your NexaPOS shop. Choose that shop here and website orders are marked paid by themselves - only when it is certain: a paybill payment whose account number is the order number, or the exact total of one waiting order paid from that order's phone. Otherwise the customer pastes the M-Pesa message they got on My account (only its code is used, checked against what your till phone received), or you type the code on the order. Each payment is used once: a till cannot use it on a sale afterwards.</p>
@@ -389,8 +418,8 @@
       <div><label for="productSalePrice">Discounted price (KSh; empty = no discount)</label><input id="productSalePrice" inputmode="decimal" placeholder="3999"></div>
       <div><label for="productSaleEnds">Last day of the discount (empty = until you remove it)</label><input id="productSaleEnds" type="date"></div>
     </div>
-    <label for="productShippingTime">Shipping time (shown on the product page; leave empty for none)</label>
-    <input id="productShippingTime" maxlength="80" placeholder="For example: 1-2 days in Nairobi, 3-5 days elsewhere">
+    <label for="productShippingTime">Shipping time (shown on the product page as you type it: days, weeks or months; leave empty for none)</label>
+    <input id="productShippingTime" maxlength="80" placeholder="For example: 1-2 days in Nairobi, 2-3 weeks, 1 month">
     <h2 style="margin-top:18px">Choices (for phones and similar)</h2>
     <p class="muted small" style="margin-top:0">Leave empty for products without choices. The customer must pick one of each group you fill in. "Price difference" is added to the price above (write a minus for less, e.g. -2000); leave it empty for the same price.</p>
     <label>Storage</label>
@@ -429,6 +458,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.7"></script>
+<script src="store.js?v=20261221.8"></script>
 </body>
 </html>
