@@ -215,7 +215,9 @@
 
     <section class="card" id="deliveryPanel" hidden>
       <h2>Last-mile delivery fees</h2>
-      <p class="muted small">The customer chooses their place in the cart and the fee is added to the order. An order pays one fee: the highest of its items (a phone and a laptop to Nairobi pay the laptop fee once). Leave a fee empty when you want to tell the customer the fee yourself: the order then comes to you as an order request and you write the fee when you confirm it. Customers can also choose "Somewhere else" (always confirmed by you). Each product says which fees it pays (Phone or small item / Laptop) in its editor.</p>
+      <p class="muted small">The customer chooses their town in the cart (every Kenyan town, by county) and the fee is added to the order. An order pays one fee: the highest of its items (a phone and a laptop to Nairobi pay the laptop fee once). Leave a fee empty when you want to tell the customer the fee yourself: the order then comes to you as an order request and you write the fee when you confirm it. Customers can also choose "Somewhere else" (always confirmed by you). Each product says which fees it pays (Phone or small item / Laptop) in its editor.</p>
+      <p class="muted small"><strong>Which fee a town pays:</strong> its own row here if you add one (e.g. Naivasha); otherwise its county's row, but only for a county you write by its county name that is not also a town (e.g. Makueni covers Wote, Emali, Kibwezi...; Uasin Gishu would cover Eldoret, Turbo...) and for Nairobi and Mombasa, which cover all their areas (Westlands, Nyali...). A row named after a town (Nakuru, Kisumu, Bungoma, Eldoret) is that town only. Any other town comes to you as an order request.</p>
+      <datalist id="kenyaPlaces"></datalist>
       <div id="deliveryRows"></div>
       <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
       <div class="msg" id="deliveryMsg"></div>
@@ -421,6 +423,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.4"></script>
+<script src="store.js?v=20261221.5"></script>
 </body>
 </html>

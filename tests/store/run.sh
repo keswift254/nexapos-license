@@ -479,6 +479,26 @@ r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\"}"); 
 check "the receipt shows the delivery" "$(jget "$(mail_last "$(jget "$(cget store_me)" customer.email)")" text)" "Last-mile delivery (Nairobi): KSh 350"
 r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "after paying the fee stays" "$r" "before the customer pays"
 for n in $D2 $D3 $D4; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\"}" >/dev/null; done
+echo "--- (2026-12-21) every Kenyan town in the delivery choice"
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"   # earlier test orders do not count towards the hourly limit
+r=$(get store_products); check "the shop lists the Kenyan towns by county" "$(jget "$r" delivery.towns.0.county)" "Nairobi"; check "...Naivasha among them" "$r" '"Naivasha"'
+check "...Makueni's fee covers its towns" "$(jget "$r" delivery.county_wide)" '"Makueni"'; check_not "...Nakuru's does not (it is the town)" "$(jget "$r" delivery.county_wide)" '"Nakuru"'
+apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000},{"region":"Makueni","phone":100000,"laptop":75000},{"region":"Nakuru","phone":35000,"laptop":75000},{"region":"Gilgil","phone":60000,"laptop":null}]}' >/dev/null
+TW=()
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Westlands\"}}"); TW+=("$(jget "$r" order.number)")
+check "an area of Nairobi pays the Nairobi fee" "$(jget "$r" order.delivery_fee_cents)" "35000"; check "...the town is kept on the order" "$(jget "$r" order.delivery_region)" "Westlands"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"wote\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town in Makueni county pays the Makueni fee" "$(jget "$r" order.delivery_fee_cents)" "100000"; check "...written as on the list" "$(jget "$r" order.delivery_region)" "Wote"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Naivasha\"}}"); TW+=("$(jget "$r" order.number)")
+check "Naivasha does not take Nakuru town's fee: the owner confirms it" "$(jget "$r" order.delivery_fee_pending)" "true"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Gilgil\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town with its own fee pays it" "$(jget "$r" order.delivery_fee_cents)" "60000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DLP,\"quantity\":1}],$ND,\"region\":\"Gilgil\"}}"); TW+=("$(jget "$r" order.number)")
+check "...its empty laptop fee is confirmed first (not taken from Nakuru)" "$(jget "$r" order.delivery_fee_pending)" "true"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Garissa\"}}"); TW+=("$(jget "$r" order.number)")
+check "a town with no fee anywhere: the owner confirms it" "$(jget "$r" order.delivery_fee_pending)" "true"; check "...for Garissa" "$(jget "$r" order.delivery_region)" "Garissa"
+for n in "${TW[@]}"; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\",\"notify\":false}" >/dev/null; done
+apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}' >/dev/null
 
 echo "=== (2026-12-20) RAM choices ==="
 # (the customer has placed many test orders by now: the 10-orders-an-hour limit would refuse the next ones)

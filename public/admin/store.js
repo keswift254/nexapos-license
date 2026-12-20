@@ -564,7 +564,7 @@ function feeText(cents) { return cents === null || cents === undefined ? '' : St
 
 function deliveryRow(r) {
   return el('div', { class: 'dl-row' }, [
-    el('input', { class: 'dl-region', maxlength: '60', placeholder: 'e.g. Nairobi', value: r ? r.region : '', 'aria-label': 'Place' }),
+    el('input', { class: 'dl-region', maxlength: '60', placeholder: 'e.g. Nairobi', list: 'kenyaPlaces', value: r ? r.region : '', 'aria-label': 'Place: a town or a county' }),
     el('input', { class: 'dl-fee', 'data-kind': 'phone', inputmode: 'decimal', maxlength: '12', placeholder: 'Confirm first', value: r ? feeText(r.phone) : '', 'aria-label': 'Fee for a phone or small item, in KSh' }),
     el('input', { class: 'dl-fee', 'data-kind': 'laptop', inputmode: 'decimal', maxlength: '12', placeholder: 'Confirm first', value: r ? feeText(r.laptop) : '', 'aria-label': 'Fee for a laptop, in KSh' }),
     el('button', { type: 'button', class: 'ghost', 'data-remove-delivery': '1', text: 'Remove' }),
@@ -572,6 +572,12 @@ function deliveryRow(r) {
 }
 
 function drawDelivery(data) {
+  // (owner 2026-12-21) the towns and counties customers choose from, suggested while typing a place
+  const places = clear(document.getElementById('kenyaPlaces'));
+  for (const g of data.towns || []) {
+    places.appendChild(el('option', { value: g.county, label: g.county + ' County' + ((data.county_wide || []).includes(g.county) ? ' (all its towns)' : '') }));
+    for (const t of g.towns) if (t !== g.county) places.appendChild(el('option', { value: t, label: t + ' (' + g.county + ' County)' }));
+  }
   const box = clear(document.getElementById('deliveryRows'));
   box.appendChild(el('div', { class: 'dl-row dl-head muted small' }, [el('span', { text: 'Place' }), el('span', { text: 'Phone or small item (KSh)' }), el('span', { text: 'Laptop (KSh)' }), el('span')]));
   for (const r of data.regions || []) box.appendChild(deliveryRow(r));

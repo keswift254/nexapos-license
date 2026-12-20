@@ -2061,10 +2061,28 @@ final class Store
         return is_array($list) ? $list : self::DEFAULT_DELIVERY_FEES;
     }
 
-    /** What the shop shows: the regions, their fees and the "somewhere else" choice. */
+    /**
+     * What the shop shows: the owner's places and fees, every Kenyan town by county (owner 2026-12-21; Nairobi first, then
+     * A to Z), the counties whose fee covers all their towns, and the "somewhere else" choice.
+     */
     private function deliveryInfo(): array
     {
-        return ['regions' => $this->deliveryFees(), 'other' => self::OTHER_REGION, 'kinds' => self::DELIVERY_KINDS];
+        $counties = array_keys(KenyaTowns::BY_COUNTY);
+        usort($counties, static fn (string $a, string $b): int => ($a === 'Nairobi' ? -1 : ($b === 'Nairobi' ? 1 : strcmp($a, $b))));
+        return ['regions' => $this->deliveryFees(), 'other' => self::OTHER_REGION, 'kinds' => self::DELIVERY_KINDS,
+            'towns' => array_map(static fn (string $c): array => ['county' => $c, 'towns' => KenyaTowns::BY_COUNTY[$c]], $counties),
+            'county_wide' => KenyaTowns::countyWideList()];
+    }
+
+    /** The owner's place with this name (any letter case), or null. */
+    private function feeRow(string $name): ?array
+    {
+        foreach ($this->deliveryFees() as $row) {
+            if (strcasecmp((string) $row['region'], $name) === 0) {
+                return $row;
+            }
+        }
+        return null;
     }
 
     /**
@@ -2081,21 +2099,30 @@ final class Store
         if (strcasecmp($wanted, self::OTHER_REGION) === 0) {
             return [self::OTHER_REGION, null, null];
         }
-        foreach ($this->deliveryFees() as $row) {
-            if (strcasecmp((string) $row['region'], $wanted) !== 0) {
-                continue;
+        // the owner's own place first; else a Kenyan town: its own fee, else its county's (only where a county fee covers
+        // all its towns), else the owner confirms the fee
+        $row = $this->feeRow($wanted);
+        $name = $row !== null ? (string) $row['region'] : null;
+        if ($row === null) {
+            $name = KenyaTowns::townName($wanted);
+            if ($name === null) {
+                return ['', null, 'Choose your delivery town again: the list has changed. Reload the page if you do not see it.'];
             }
-            $fee = 0;
-            foreach (array_unique($kinds) as $kind) {
-                $f = $row[$kind] ?? null;
-                if (!is_int($f)) {
-                    return [(string) $row['region'], null, null];
-                }
-                $fee = max($fee, $f);
+            $county = (string) KenyaTowns::countyOf($name);
+            $row = KenyaTowns::countyWide($county) ? $this->feeRow($county) : null;
+            if ($row === null) {
+                return [$name, null, null];
             }
-            return [(string) $row['region'], $fee, null];
         }
-        return ['', null, 'Choose your delivery region again: the list has changed. Reload the page if you do not see it.'];
+        $fee = 0;
+        foreach (array_unique($kinds) as $kind) {
+            $f = $row[$kind] ?? null;
+            if (!is_int($f)) {
+                return [$name, null, null];
+            }
+            $fee = max($fee, $f);
+        }
+        return [$name, $fee, null];
     }
 
     /** @return array{0: array, 1: int} */
