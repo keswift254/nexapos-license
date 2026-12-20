@@ -807,7 +807,7 @@ final class Store
             return false;
         }
         $this->mail((string) $customer['email'], 'A backup code was used on your NexaPOS shop account',
-            "A backup code was just used to sign in to your NexaPOS shop account (" . $this->backupCodesLeft((int) $customer['id']) . " left).\n\nIf this was not you, sign in, change your password and make new backup codes under My profile > Security and sign in.");
+            "A backup code was just used to sign in to your NexaPOS shop account (" . $this->backupCodesLeft((int) $customer['id']) . " left).\n\nIf this was not you, sign in, change your password and make new backup codes under Account > Security & sign in.");
         return true;
     }
 
@@ -883,7 +883,7 @@ final class Store
         $ok = password_verify($password, $hash !== '' ? $hash : '$2y$10$3ejskh5VmprRsI8T0WBmF.1GZCnr6JGPvpKoJbygGhsdxv5jD/yiG') && $hash !== '';
         if (!$ok) {
             $this->wrongTry($email, $ip);
-            return self::fail('The email or password is wrong. No password yet? Sign in with an emailed code, then set one under My profile.', 401);
+            return self::fail('The email or password is wrong. No password yet? Sign in with an emailed code, then set one under Account > Security & sign in.', 401);
         }
         if (($customer['totp_secret'] ?? null) !== null) {
             $problem = $this->secondStep($customer, $body);
