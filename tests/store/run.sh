@@ -38,7 +38,7 @@ cpost() { curl -s -X POST "$LI?action=$1" -H "Content-Type: application/json" -H
 stock_of() { sql "SELECT IFNULL(stock,'none') FROM $DB.store_products WHERE id=$1"; }
 
 cleanup() {
-  kill_port $FP_PORT; kill_port $LI_PORT; kill_port $OFF_PORT; kill_port $SY_PORT; kill_port $DA_PORT
+  kill_port $FP_PORT; kill_port $LI_PORT; kill_port $OFF_PORT; kill_port $SY_PORT; kill_port $DA_PORT; kill_port 8996
   rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_daraja_state_$DA_PORT.json 2>/dev/null
   rm -f "$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)"/fake_sync_state_$SY_PORT.json 2>/dev/null
   sql "DROP DATABASE IF EXISTS $DB;"
@@ -1068,6 +1068,33 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$
 r=$(apost store_admin_link_order "{\"number\":\"$NPH\",\"email\":\"oldbuyer@example.com\"}"); check "moved to another account" "$(jget "$r" success)" "true"
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_order_image&id=$F2" -H "Authorization: Bearer $TOKEN"); check "...the first buyer no longer sees the photos" "$code" "404"
 TOKEN=$SAVED_TOKEN
+
+echo "=== (2026-12-21) small copies of the shop's photos (s=t) ==="
+# the live server draws pictures (GD); a second licence server here does too, like production
+GD_PORT=8996; kill_port $GD_PORT
+env DB_NAME="$DB" LICENSE_ADMIN_SECRET="$SECRET" PAYSTACK_BASE_URL="$FP" BREVO_API_KEY=fake-brevo-key MAIL_FROM=noreply@nexapos.test BREVO_BASE_URL="$FP" NOTIFY_EMAIL=owner@nexapos.test \
+  "$PHP" -d extension=gd -S 127.0.0.1:$GD_PORT -t "$LIC/public" >/tmp/store_li_gd.log 2>&1 &
+sleep 2
+GD="http://127.0.0.1:$GD_PORT/index.php"
+BIG=$("$PHP" -d extension=gd -r '$i=imagecreatetruecolor(1600,1200); for($x=0;$x<1600;$x+=40){ imagefilledrectangle($i,$x,0,$x+39,1199,imagecolorallocate($i,($x*7)%256,($x*3)%256,($x*5)%256)); } ob_start(); imagejpeg($i,null,92); echo base64_encode(ob_get_clean());')
+echo "{\"data\":\"$BIG\"}" > /tmp/store_big.json
+r=$(curl -s -X POST "$GD?action=store_admin_upload_image" -H "Content-Type: application/json" -H "X-Admin-Secret: $SECRET" --data-binary @/tmp/store_big.json); BIGID=$(jget "$r" id); check "a big photo is taken" "$(jget "$r" width)" "1600"
+r=$(apost store_admin_save_product "{\"name\":\"Big photo phone\",\"price_cents\":100000,\"images\":[$BIGID]}"); check "...on a product" "$(jget "$r" success)" "true"
+FULL=$(curl -s -o /dev/null -w "%{size_download}" "$GD?action=store_image&id=$BIGID")
+r=$(curl -s -o /tmp/store_small.jpg -w "%{http_code} %{content_type} %{size_download}" "$GD?action=store_image&id=$BIGID&s=t"); check "the small copy is served as a JPEG" "$r" "200 image/jpeg"
+SMALL=$(echo "$r" | awk '{print $3}'); check "...much smaller than the photo ($SMALL of $FULL bytes)" "$([ "$SMALL" -gt 0 ] && [ $((SMALL * 2)) -lt "$FULL" ] && echo yes)" "yes"
+check "...400 px on its short side" "$("$PHP" -r '$i=getimagesize($argv[1]); echo $i[0]."x".$i[1];' /tmp/store_small.jpg)" "533x400"
+check "...kept for next time" "$(sql "SELECT thumb IS NOT NULL FROM $DB.store_images WHERE id = $BIGID")" "1"
+r=$(curl -s -o /dev/null -w "%{http_code} %{size_download}" "$GD?action=store_image&id=$BIGID&s=t"); check "...served again from what was kept" "$r" "200 $SMALL"
+h=$(curl -s -D - -o /dev/null "$GD?action=store_image&id=$BIGID&s=t"); check "...kept by browsers for a year" "$h" "max-age=31536000, immutable"
+r=$(curl -s -o /dev/null -w "%{http_code} %{size_download}" "$GD?action=store_image&id=$BIGID"); check "the full photo is unchanged" "$r" "200 $FULL"
+SMALLP=$(jget "$(apost store_admin_upload_image "{\"data\":\"$PNG\"}")" id)
+r=$(curl -s -o /dev/null -w "%{http_code} %{content_type}" "$GD?action=store_image&id=$SMALLP&s=t"); check "a photo already small: the photo itself" "$r" "200 image/png"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$F1&s=t"); check "a sale's private photo: still not public as a small copy" "$code" "404"
+code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$RP1&s=t"); check "a hidden review's photo: still not public as a small copy" "$code" "404"
+sql "UPDATE $DB.store_images SET thumb = NULL WHERE id = $BIGID"
+r=$(curl -s -o /dev/null -w "%{http_code} %{size_download}" "$LI?action=store_image&id=$BIGID&s=t"); check "a server that cannot draw pictures sends the full photo" "$r" "200 $FULL"
+kill_port $GD_PORT; rm -f /tmp/store_big.json /tmp/store_small.jpg
 
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"

@@ -1628,7 +1628,8 @@ if (str_starts_with($action, 'store_')) {
             $owner = true;   // never kept by anyone in between
             $image = $store->orderImage($customer, (int) ($_GET['id'] ?? 0));
         } else {
-            $image = $store->image((int) ($_GET['id'] ?? 0), $owner);
+            // s=t: the small copy for cards and thumbnails (2026-12-21)
+            $image = $store->image((int) ($_GET['id'] ?? 0), $owner, ($_GET['s'] ?? '') === 't');
         }
         while (ob_get_level() > 0) {
             ob_end_clean();
