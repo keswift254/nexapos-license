@@ -588,14 +588,16 @@ async function saveProduct() {
   refreshOverview();
 }
 
-// ---- choices (storage, colour, condition) ----------------------------------------------------------------------------------
+const OPTION_BOXES = { storage: 'optStorage', ram: 'optRam', colour: 'optColour' };   // the groups the owner types in (condition is ticked)
+const OPTION_TYPED = [['storage', 'optStorage', 'Storage'], ['ram', 'optRam', 'RAM'], ['colour', 'optColour', 'Colour']];
+// ---- choices (storage, RAM, colour, condition) ----------------------------------------------------------------------------------
 function centsText(cents) { return cents ? String(cents / 100) : ''; }
 
 function optionRow(group, label, extra, imageId) {
   const photo = group === 'colour' ? el('select', { class: 'opt-photo', 'aria-label': 'Photo shown for this colour' }) : null;
   if (photo) fillPhotoSelect(photo, imageId || null);
   return el('div', { class: 'opt-row' + (photo ? ' colour-row' : ''), 'data-group': group }, [
-    el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : 'Colour' }),
+    el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : group === 'ram' ? 'e.g. 8GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : group === 'ram' ? 'RAM size' : 'Colour' }),
     el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: centsText(extra), 'aria-label': 'Price difference in KSh' }),
     photo,
     el('button', { type: 'button', class: 'ghost', 'data-remove-option': '1', text: 'Remove' }),
@@ -615,13 +617,13 @@ function refreshPhotoSelects() {
 }
 
 function addOptionRow(group) {
-  const box = document.getElementById(group === 'storage' ? 'optStorage' : 'optColour');
+  const box = document.getElementById(OPTION_BOXES[group]);
   box.appendChild(optionRow(group, '', 0));
   box.lastChild.querySelector('input').focus();
 }
 
 function drawOptions(options) {
-  for (const [group, id] of [['storage', 'optStorage'], ['colour', 'optColour']]) {
+  for (const [group, id] of OPTION_TYPED) {
     const box = clear(document.getElementById(id));
     for (const c of options[group] || []) box.appendChild(optionRow(group, c.label, c.extra_cents, c.image_id));
   }
@@ -647,7 +649,7 @@ function readOptions() {
     return Math.round(Number(t) * 100);
   }
   const out = {};
-  for (const [group, id, words] of [['storage', 'optStorage', 'Storage'], ['colour', 'optColour', 'Colour']]) {
+  for (const [group, id, words] of OPTION_TYPED) {
     const list = [];
     for (const row of document.getElementById(id).children) {
       const label = row.querySelector('.opt-label').value.trim();
@@ -1065,6 +1067,7 @@ async function checkMpesa() {
   on('pastSaveBtn', 'click', function (event) { savePastSale(); });
   on('pastStatus', 'change', function (event) { pastStatusChanged(); });
   on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
+  on('addRamBtn', 'click', function (event) { addOptionRow('ram'); });
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
 
   // Buttons drawn from the server's data carry data- attributes; one listener reads them back (never run as code).

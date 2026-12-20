@@ -553,7 +553,7 @@ final class Store
     // ---- product options (2026-12-19): storage, colour, condition ------------------------------------------------------
     // Stored as {"storage":[{"label":"256GB","extra_cents":0},...],"colour":[...],"condition":[...]}; a group with no choices is
     // left out. The customer picks one choice of each group; the item's price is the product's price plus the choices' extras.
-    public const OPTION_GROUPS = ['storage' => 'Storage', 'colour' => 'Colour', 'condition' => 'Condition'];
+    public const OPTION_GROUPS = ['storage' => 'Storage', 'ram' => 'RAM', 'colour' => 'Colour', 'condition' => 'Condition'];   // (2026-12-20 owner: + RAM)
     public const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
     private const MAX_CHOICES = 12;
 
@@ -662,7 +662,11 @@ final class Store
                 return [null, 'Choose the ' . strtolower(self::OPTION_GROUPS[$group]) . ' of ' . $productName . ' again: remove it from your cart and add it once more.'];
             }
             $extra += $match['extra_cents'];
-            $words[] = $group === 'condition' && $match['label'] !== 'Used' ? $match['label'] . ' condition' : $match['label'];   // "95% condition", "Good condition", "Used"
+            $words[] = match (true) {
+                $group === 'condition' && $match['label'] !== 'Used' => $match['label'] . ' condition',   // "95% condition", "Good condition", "Used"
+                $group === 'ram' && stripos($match['label'], 'ram') === false => $match['label'] . ' RAM',   // "8GB RAM"
+                default => $match['label'],
+            };
         }
         return [$extra, implode(', ', $words), implode("\x1F", $words)];
     }

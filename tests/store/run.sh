@@ -422,6 +422,18 @@ check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cent
 apost store_admin_update_order "{\"number\":\"$UNO\",\"status\":\"cancelled\"}" >/dev/null
 check "a cancelled order no longer counts as bought" "$(jget "$(get store_product "id=$UP")" product.sold)" "0"
 
+echo "=== (2026-12-20) RAM choices ==="
+# (the customer has placed many test orders by now: the 10-orders-an-hour limit would refuse the next ones)
+sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"
+r=$(apost store_admin_save_product '{"name":"Laptop","price_cents":3000000,"stock":3,"options":{"storage":[{"label":"256GB","extra_cents":0}],"ram":[{"label":"8GB","extra_cents":0},{"label":"16GB RAM","extra_cents":500000}]}}'); LP=$(jget "$r" id); check "a product with RAM choices is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$LP"); check "the shop shows the RAM choices" "$(jget "$r" product.options.ram.1.label)" "16GB RAM"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$LP,\"quantity\":1,\"options\":{\"storage\":\"256GB\"}}],$DEL}"); check "ordering without the RAM: refused" "$r" "Choose the ram of Laptop"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$LP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"ram\":\"8GB\"}},{\"product_id\":$LP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"ram\":\"16GB RAM\"}}],$DEL}")
+check "the RAM is named after the storage, with the word RAM" "$(jget "$r" order.items.0.name)" "Laptop (256GB, 8GB RAM)"
+check "...not twice when the choice already says RAM" "$(jget "$r" order.items.1.name)" "Laptop (256GB, 16GB RAM)"
+check "...priced with its difference" "$(jget "$r" order.items.1.unit_price_cents)" "3500000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+
 echo "=== (2026-12-20) discounts ==="
 TOMORROW_D=$("$PHP" -r 'echo (new DateTime("tomorrow", new DateTimeZone("Africa/Nairobi")))->format("Y-m-d");')
 r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":2000000}'); check "a discount not below the usual price: refused" "$r" "below the usual price"
