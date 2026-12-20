@@ -769,6 +769,10 @@ r=$(curl -s -X POST "$LI?action=store_pay_notice&k=wrong" -d '{}'); check "a not
 NOTICE="{\"Body\":{\"stkCallback\":{\"MerchantRequestID\":\"m\",\"CheckoutRequestID\":\"$CO\",\"ResultCode\":0,\"ResultDesc\":\"ok\",\"CallbackMetadata\":{\"Item\":[{\"Name\":\"Amount\",\"Value\":2501},{\"Name\":\"MpesaReceiptNumber\",\"Value\":\"TLK1ABC2DE\"},{\"Name\":\"PhoneNumber\",\"Value\":254722000111}]}}}}"
 r=$(curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE"); check "a notice is accepted" "$r" '"ResultCode":0'
 check "...but its word alone does not pay the order (Safaricom says still waiting)" "$(sql "SELECT status FROM $DB.store_orders WHERE number = '$NM'")" "pending_payment"
+da_set "$CO" processing
+curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE" >/dev/null
+check "Safaricom's live 'still under processing' (4999) leaves the order waiting" "$(sql "SELECT status FROM $DB.store_orders WHERE number = '$NM'")" "pending_payment"
+check "...and the prompt is not called failed" "$(sql "SELECT status FROM $DB.store_daraja WHERE checkout_id = '$CO'")" "waiting"
 da_set "$CO" paid
 r=$(curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$NOTICE")
 check "once Safaricom confirms it, the order is paid" "$(sql "SELECT status FROM $DB.store_orders WHERE number = '$NM'")" "paid"

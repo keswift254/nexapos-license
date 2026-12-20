@@ -176,6 +176,13 @@ class Daraja
         $result = $data['ResultCode'] ?? null;
         if ($status === 200 && $result !== null && (string) ($data['ResponseCode'] ?? '0') === '0') {
             $result = (string) $result;
+            // Safaricom's live system answers a prompt that is still on its way or on the customer's phone with
+            // ResultCode 4999 "The transaction is still under processing" (its test system uses errorCode 500.001.1001,
+            // below). That is not the customer's answer: keep waiting. (Seen 2026-12-20: an order's prompt was called
+            // failed 16 seconds after it was sent.)
+            if ($result === '4999' || preg_match('/(still|being)\s+(under\s+)?process/i', (string) ($data['ResultDesc'] ?? '')) === 1) {
+                return ['state' => 'waiting', 'code' => '', 'message' => (string) ($data['ResultDesc'] ?? '')];
+            }
             return ['state' => $result === '0' ? 'paid' : 'failed', 'code' => $result, 'message' => (string) ($data['ResultDesc'] ?? '')];
         }
         // "The transaction is being processed": the customer has not answered the prompt yet
