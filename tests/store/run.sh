@@ -900,6 +900,114 @@ for i in 1 2 3 4 5 6 7 8; do post store_sign_in_password "{\"email\":\"$SE\",\"p
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"third-pass-123\"}"); check "after 8 wrong tries even the right password waits" "$r" "Too many wrong tries"
 r=$(TOKEN=""; curl -s -X POST "$LI?action=store_totp_begin" -H "Content-Type: application/json" -d '{}'); check "account security needs a sign-in" "$r" "Sign in"
 
+echo "=== (2026-12-21) coupons for one customer ==="
+B9="browser9-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"parts@example.com\",\"browser_id\":\"$B9\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"parts@example.com\",\"browser_id\":\"$B9\",\"code\":\"$(ecode parts@example.com)\"}")" token)
+check "a parts customer signs in" "${#TOKEN}" "64"
+r=$(apost store_admin_save_product '{"name":"Phone 45k","price_cents":4500000,"stock":9,"category":"Phones"}'); PP=$(jget "$r" id)
+PDL='"delivery":{"name":"Parts Buyer","phone":"0733444555","address":"Kenyatta Ave","town":"Nairobi","region":"Testville"}'
+r=$(curl -s -X POST "$LI?action=store_admin_send_coupon" -H "Content-Type: application/json" -d '{"email":"parts@example.com","amount_cents":50000}'); check "a coupon needs the admin secret" "$r" "admin secret"
+r=$(apost store_admin_send_coupon '{"email":"nobody@example.com","amount_cents":50000}'); check "a coupon for an email with no account: refused" "$r" "no shop account"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":50050}'); check "a coupon in part shillings: refused" "$r" "whole shillings"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":"500"}'); check "a coupon amount as text: refused" "$r" "whole shillings"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":50000,"expires_on":"2001-01-01"}'); check "a last day in the past: refused" "$r" "from today"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":50000,"code":"ab"}'); check "a code of 2 letters: refused" "$r" "4 to 20"
+r=$(apost store_admin_send_coupon '{"email":" Parts@Example.com ","amount_cents":500000,"note":"Thank you for coming back!"}')
+CP=$(jget "$r" code); check "the owner sends a coupon" "$(jget "$r" success)" "true"; check "...a code of 8 letters and numbers" "$(echo "$CP" | grep -cE '^[2-9A-Z]{8}$')" "1"
+check "...listed for the owner as unused" "$(jget "$r" coupons.0.state)" "unused"; check "...with the customer" "$(jget "$r" coupons.0.email)" "parts@example.com"
+M=$(mail_last parts@example.com); check "the customer is emailed the coupon" "$(jget "$M" subject)" "A NexaPOS coupon for you: KSh 5,000 off"
+check "...with the code" "$(jget "$M" text)" "Coupon code: $CP"; check "...and the owner's note" "$(jget "$M" text)" "Thank you for coming back!"
+r=$(cget store_my_coupons); check "it is on the customer's account" "$(jget "$r" coupons.0.code)" "$CP"; check "...for KSh 5,000" "$(jget "$r" coupons.0.amount_cents)" "500000"
+r=$(apost store_admin_send_coupon "{\"email\":\"payer@example.com\",\"amount_cents\":10000,\"code\":\"$CP\"}"); check "a code already given: refused" "$r" "already a coupon"
+r=$(apost store_admin_send_coupon '{"email":"payer@example.com","amount_cents":10000,"code":"vip-2026"}'); check "the owner may choose the code" "$(jget "$r" code)" "VIP2026"
+r=$(cpost store_check_coupon '{"code":"VIP2026"}'); check "another customer's coupon does not work" "$r" "not on your account"
+r=$(cpost store_check_coupon "{\"code\":\"$(echo $CP | tr 'A-Z' 'a-z')\"}"); check "the customer's own code works (any case)" "$(jget "$r" coupon.amount_cents)" "500000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"coupon\":\"VIP2026\",\"items\":[{\"product_id\":$PP,\"quantity\":1}],$PDL}"); check "an order with another customer's coupon: refused" "$r" "not on your account"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"coupon\":\"$CP\",\"items\":[{\"product_id\":$PP,\"quantity\":1}],$PDL}")
+NC=$(jget "$r" order.number); check "the coupon comes off the order" "$(jget "$r" order.total_cents)" "4000000"
+check "...shown on the order" "$(jget "$r" order.discount_cents)" "500000"; check "...with its code" "$(jget "$r" order.coupon_code)" "$CP"
+check "...the items are still KSh 45,000" "$(jget "$r" order.items_cents)" "4500000"
+check "...the owner's email shows it" "$(jget "$(mail_last owner@nexapos.test)" text)" "Coupon $CP: -KSh 5,000"
+check "...the coupon is used" "$(jget "$(aget store_admin_coupons)" coupons.1.state)" "used"
+r=$(cpost store_check_coupon "{\"code\":\"$CP\"}"); check "a used coupon: refused" "$r" "already used on order $NC"
+r=$(cget store_my_coupons); check_not "...gone from the account" "$r" "$CP"
+r=$(apost store_admin_delete_coupon "{\"code\":\"$CP\"}"); check "a used coupon cannot be taken back" "$r" "not used yet"
+r=$(cpost store_cancel_order "{\"number\":\"$NC\"}"); check "the customer cancels that order" "$(jget "$r" order.status)" "cancelled"
+r=$(cget store_my_coupons); check "...the coupon can be used again" "$(jget "$r" coupons.0.code)" "$CP"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":5000000}'); CBIG=$(jget "$r" code)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"coupon\":\"$CBIG\",\"items\":[{\"product_id\":$PP,\"quantity\":1}],$PDL}"); check "a coupon as big as the order: refused" "$r" "use it on an order of more than that"
+r=$(apost store_admin_delete_coupon "{\"code\":\"$CBIG\"}"); check "the owner takes back an unused coupon" "$(jget "$r" success)" "true"
+r=$(cpost store_check_coupon "{\"code\":\"$CBIG\"}"); check "...it no longer works" "$r" "not on your account"
+r=$(apost store_admin_send_coupon '{"email":"parts@example.com","amount_cents":10000}'); COLD=$(jget "$r" code)
+sql "UPDATE $DB.store_coupons SET expires_on = DATE_SUB(CURDATE(), INTERVAL 3 DAY) WHERE code = '$COLD'"
+r=$(cpost store_check_coupon "{\"code\":\"$COLD\"}"); check "a coupon past its last day: refused" "$r" "ended on"
+check "...shown to the owner as ended" "$(aget store_admin_coupons)" "\"code\":\"$COLD\",\"amount_cents\":10000,\"note\":\"\",\"expires_on\":"
+
+echo "=== (2026-12-21) paying in parts ==="
+part_info() { "$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o){ if($o["number"]===$argv[2]){ $v=$o; foreach(explode(".",$argv[3]) as $k){ $v=is_array($v)&&array_key_exists($k,$v)?$v[$k]:""; } echo is_bool($v)?($v?"true":"false"):(is_array($v)?json_encode($v):$v); } }' "$(cget store_my_orders)" "$1" "$2"; }
+apost store_admin_save_daraja '{"enabled":true}' >/dev/null
+PAID0=$(jget "$(aget store_admin_overview)" paid_total_cents)
+r=$(cpost store_place_order "{\"payment\":\"request\",\"coupon\":\"$CP\",\"items\":[{\"product_id\":$PP,\"quantity\":1}],$PDL}"); NP=$(jget "$r" order.number)
+check "an order request of KSh 40,000 (after the coupon)" "$(jget "$r" order.total_cents)" "4000000"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"parts\":[2000000,1000000]}"); check "parts that do not add up: refused" "$r" "add up to KSh 30,000 but the order is KSh 40,000"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"parts\":[4000000]}"); check "one part only: refused" "$r" "2 to 6 parts"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"parts\":[2000050,1999950]}"); check "a part in part shillings: refused" "$r" "whole shillings"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"requested\",\"parts\":[2000000,2000000]}"); check "parts on an unconfirmed request: refused" "$r" "to send the customer the parts"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"parts\":[1500000,2500000]}")
+check "the owner confirms it in 2 parts" "$(jget "$r" order.status)" "awaiting_payment"; check "...the parts are on the order" "$(jget "$r" order.parts.list)" '[{"amount_cents":1500000,"paid_cents":0},{"amount_cents":2500000,"paid_cents":0}]'
+M=$(jget "$(mail_last parts@example.com)" text); check "the customer is told the parts" "$M" "Pay in 2 parts: KSh 15,000 now, then KSh 25,000."
+check "...and what to pay now" "$M" "Pay now: KSh 15,000 (part 1 of 2). Left to pay in all: KSh 40,000."
+check "the account shows the part due now" "$(part_info $NP due_now_cents)" "1500000"; check "...and the balance" "$(part_info $NP balance_cents)" "4000000"
+check "...the M-Pesa prompt is offered" "$(part_info $NP can_prompt_mpesa)" "true"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NP\",\"phone\":\"0733444555\"}"); check "the prompt is sent" "$(jget "$r" success)" "true"
+check "...for the part due now (KSh 15,000)" "$(da_last body.Amount)" "15000"
+CP1=$(da_last checkout); da_set "$CP1" paid
+PN="{\"Body\":{\"stkCallback\":{\"MerchantRequestID\":\"m\",\"CheckoutRequestID\":\"$CP1\",\"ResultCode\":0,\"ResultDesc\":\"ok\",\"CallbackMetadata\":{\"Item\":[{\"Name\":\"Amount\",\"Value\":15000},{\"Name\":\"MpesaReceiptNumber\",\"Value\":\"TPT1PART01\"}]}}}}"
+curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$PN" >/dev/null
+check "after part 1 the order still waits for the rest" "$(status_of $NP)" "awaiting_payment"
+check "...KSh 15,000 is paid" "$(sql "SELECT paid_cents FROM $DB.store_orders WHERE number='$NP'")" "1500000"
+check "...not counted as fully paid" "$(sql "SELECT IFNULL(paid_at,'none') FROM $DB.store_orders WHERE number='$NP'")" "none"
+check "...the stock is held" "$(sql "SELECT stock_taken FROM $DB.store_orders WHERE number='$NP'")" "1"
+M=$(mail_last parts@example.com); check "the customer gets a receipt for the part" "$(jget "$M" subject)" "Receipt for your NexaPOS order $NP (part payment)"
+check "...listing the payment" "$(jget "$M" text)" "Payment 1: KSh 15,000 by M-Pesa (TPT1PART01)"; check "...and what is left" "$(jget "$M" text)" "Left to pay: KSh 25,000"
+check "...and the coupon" "$(jget "$M" text)" "Coupon $CP: -KSh 5,000"
+check "the account shows part 2 due" "$(part_info $NP due_now_cents)" "2500000"; check "...the receipt so far" "$(part_info $NP receipt.balance_cents)" "2500000"
+check "...it can no longer be cancelled" "$(part_info $NP can_cancel)" "false"
+r=$(cpost store_cancel_order "{\"number\":\"$NP\"}"); check "...cancelling is refused" "$r" "can no longer be cancelled"
+check "the owner's totals count the part paid" "$(jget "$(aget store_admin_overview)" paid_total_cents)" "$((PAID0 + 1500000))"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"awaiting_payment\",\"parts\":[]}"); check "the parts cannot be taken away once a part is paid" "$r" "Part of this order is paid already"
+r=$(apost store_admin_update_order "{\"number\":\"$NP\",\"status\":\"processing\",\"notify\":false}"); check "the owner prepares it before the rest is paid" "$(jget "$r" order.status)" "processing"
+check "...and is reminded of the balance" "$r" "KSh 25,000 is still to be paid on this order."
+check "...still not fully paid" "$(sql "SELECT IFNULL(paid_at,'none') FROM $DB.store_orders WHERE number='$NP'")" "none"
+check "...the customer can still pay the rest" "$(part_info $NP can_pay_mpesa)" "true"
+till_pays TPT2PART02 2500000 "PARTS BUYER" "254733***555"
+r=$(apost store_admin_check_mpesa '{}'); check "part 2 from the order's phone, the exact amount: matched" "$(jget "$r" matched)" "1"
+check "...fully paid" "$(sql "SELECT paid_cents FROM $DB.store_orders WHERE number='$NP'")" "4000000"
+check "...the order stays where the owner put it" "$(status_of $NP)" "processing"
+check "...now counted as paid" "$(sql "SELECT paid_at IS NOT NULL FROM $DB.store_orders WHERE number='$NP'")" "1"
+check "...the code is used on that order" "$(used_by TPT2PART02)" "Website order $NP"
+M=$(jget "$(mail_last parts@example.com)" text); check "the receipt lists both payments" "$M" "Payment 2: KSh 25,000 by M-Pesa (TPT2PART02)"; check "...fully paid" "$M" "Fully paid - thank you."
+check "the account shows nothing left" "$(part_info $NP balance_cents)" "0"; check "...no M-Pesa box any more" "$(part_info $NP can_pay_mpesa)" "false"
+check "the owner's totals count all of it" "$(jget "$(aget store_admin_overview)" paid_total_cents)" "$((PAID0 + 4000000))"
+echo "--- a smaller payment, a QR code and Paystack for the part due, then the owner marks the rest paid"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$PP,\"quantity\":1}],$PDL}"); NQ2=$(jget "$r" order.number)
+apost store_admin_update_order "{\"number\":\"$NQ2\",\"status\":\"awaiting_payment\",\"payment_details\":\"Till 5551234\",\"parts\":[1000000,1500000,2000000],\"notify\":false}" >/dev/null
+till_pays TPT3PART03 400000 "PARTS BUYER" "254733***555"
+r=$(cpost store_pay_mpesa "{\"number\":\"$NQ2\",\"message\":\"TPT3PART03 Confirmed. Ksh4,000.00 sent\"}"); check "a payment smaller than the part is taken towards it" "$(jget "$r" order.paid_cents)" "400000"
+check "...KSh 6,000 of part 1 is left" "$(jget "$r" order.due_now_cents)" "600000"; check "...still part 1" "$(jget "$r" order.parts.part_now)" "1"
+apost store_admin_save_daraja '{"enabled":true,"qr_enabled":true}' >/dev/null
+r=$(cpost store_order_qr "{\"number\":\"$NQ2\"}"); check "the QR code is for the part due now" "$(jget "$r" amount_cents)" "600000"
+apost store_admin_save_daraja '{"enabled":true,"qr_enabled":false}' >/dev/null
+r=$(cpost store_pay_order "{\"number\":\"$NQ2\"}")
+if [ "$(jget "$r" success)" = "true" ]; then check "Paystack asks for the part due now" "$(sql "SELECT amount_minor FROM $DB.store_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NQ2' ORDER BY p.id DESC LIMIT 1")" "600000"; else check "Paystack is offered for the part (or says why not)" "$r" "not available"; fi
+r=$(apost store_admin_update_order "{\"number\":\"$NQ2\",\"status\":\"awaiting_payment\",\"parts\":[1000000,3500000],\"notify\":false}"); check "the owner changes the parts still to pay" "$(jget "$r" order.parts.list)" '[{"amount_cents":1000000,"paid_cents":400000},{"amount_cents":3500000,"paid_cents":0}]'
+r=$(apost store_admin_update_order "{\"number\":\"$NQ2\",\"status\":\"paid\",\"note\":\"Rest paid in cash.\"}"); check "the owner marks the rest paid" "$(jget "$r" order.status)" "paid"
+check "...recorded as the rest" "$(sql "SELECT CONCAT(amount_cents, '/', method) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NQ2' ORDER BY p.id DESC LIMIT 1")" "4100000/Confirmed by NexaPOS"
+M=$(jget "$(mail_last parts@example.com)" text); check "...the customer gets the receipt" "$M" "Payment 2: KSh 41,000 by Confirmed by NexaPOS"; check "...fully paid" "$M" "Fully paid"
+r=$(cget store_my_orders); check "an order paid in one go still shows as before" "$(jget "$(cpost store_check_order "{\"number\":\"$NC\"}")" order.parts)" "null"
+TOKEN=$OLD_TOKEN
+
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

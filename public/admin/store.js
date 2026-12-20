@@ -153,9 +153,10 @@ async function refreshOverview() {
 function showTab(name) {
   tab = name;
   for (const button of document.querySelectorAll('#tabs button')) button.classList.toggle('on', button.dataset.tab === name);
-  for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery']) document.getElementById(panel + 'Panel').hidden = panel !== name;
+  for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery', 'coupons']) document.getElementById(panel + 'Panel').hidden = panel !== name;
   if (name === 'orders') loadOrders();
   else if (name === 'delivery') loadDelivery();
+  else if (name === 'coupons') loadCoupons();
   else if (name === 'products') loadProducts();
   else if (name === 'reviews') loadReviews();
   else if (name === 'mpesa') loadMpesa();
@@ -191,7 +192,7 @@ async function loadOrders() {
       el('td', {}, [el('strong', { text: o.number }), el('div', { class: 'muted small', text: when(o.created_at) })]),
       el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.has_account === false ? 'No account yet' : o.customer.email })]),
       el('td', { class: 'hide-small', text: items }),
-      el('td', { text: money(o.total_cents) }),
+      el('td', {}, [el('div', { text: money(o.total_cents) }), o.parts ? el('div', { class: 'muted small', text: o.balance_cents > 0 ? 'In parts · ' + money(o.paid_cents) + ' paid' : 'In parts · fully paid' }) : null]),
       el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by hand' : 'Request') })]),
     ]));
   }
@@ -220,11 +221,23 @@ function drawOrder(o) {
   // (2026-12-21) last-mile delivery: the fee, or that it is still to be written (orders from before have none)
   if (o.delivery_region || o.delivery_fee_cents !== null) box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Last-mile delivery' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' (' + o.delivery_region + ')' : '') }),
     el('strong', { text: o.delivery_fee_pending ? 'to set' : money(o.delivery_fee_cents) })]));
+  // (2026-12-21) a coupon's amount off
+  if (o.discount_cents > 0) box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Coupon ' + (o.coupon_code || '') }), el('strong', { text: '−' + money(o.discount_cents) })]));
   box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) + (o.delivery_fee_pending ? ' + delivery' : '') })]));
+  // (2026-12-21) paid in parts: each part, what is paid and what is left
+  if (o.parts) {
+    box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Paid in parts' }));
+    o.parts.list.forEach((p, i) => box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Part ' + (i + 1) + ': ' + money(p.amount_cents) }),
+      el('strong', { text: p.paid_cents >= p.amount_cents ? 'paid' : (p.paid_cents > 0 ? money(p.paid_cents) + ' paid' : 'to pay') })])));
+    box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Paid so far' }), el('strong', { text: money(o.paid_cents) })]));
+    box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Left to pay' }), el('strong', { text: money(o.balance_cents) })]));
+    for (const p of o.parts.payments) box.appendChild(el('div', { class: 'small muted' }, [money(p.amount_cents) + ' by ' + p.method + (p.reference ? ' (' + p.reference + ')' : '') + ' · ' + when(p.at)]));
+  }
   const d = o.delivery;
   box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Customer and delivery' }));
   box.appendChild(el('div', { class: 'pre', text: [o.has_account === false ? 'Not on an account yet (attach it below when the buyer has one)' : o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, o.delivery_region ? 'Delivery region: ' + o.delivery_region : '', d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
-  if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
+  if (o.receipt && o.receipt.payments) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' paid in ' + o.receipt.payments.length + (o.receipt.payments.length === 1 ? ' payment' : ' payments') + (o.receipt.balance_cents > 0 ? ' · ' + money(o.receipt.balance_cents) + ' left' : ' · fully paid') }));
+  else if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
   if (o.mpesa && o.mpesa.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
     const how = { auto: 'matched automatically', customer: "from the customer's message", owner: 'code typed by you', daraja: 'PIN prompt' };
@@ -255,10 +268,16 @@ function drawOrder(o) {
   document.getElementById('orderStatusLabel').value = o.status_label || '';
   labelHint();
   document.getElementById('orderTemplate').value = '';
-  document.getElementById('orderMpesaBox').hidden = !['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status);
+  document.getElementById('orderMpesaBox').hidden = !(['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status) || (o.parts && o.balance_cents > 0));
   // the delivery fee can be written (or changed) until the customer pays
   document.getElementById('deliveryFeeBox').hidden = !['requested', 'awaiting_payment'].includes(o.status);
   document.getElementById('orderDeliveryFee').value = o.delivery_fee_cents === null || o.delivery_fee_cents === undefined ? '' : String(o.delivery_fee_cents / 100);
+  // (2026-12-21) paying in parts: set when confirming, changed while something is left to pay
+  document.getElementById('partsBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.parts && o.balance_cents > 0 && o.status !== 'cancelled'));
+  document.getElementById('partsOn').checked = !!o.parts;
+  document.getElementById('partsOn').disabled = !!(o.parts && o.paid_cents > 0);
+  document.getElementById('partsEditor').hidden = !o.parts;
+  drawParts(o.parts ? o.parts.list.map((p) => p.amount_cents) : []);
   showPaymentBox();
   const linkBox = document.getElementById('linkBox');
   linkBox.hidden = o.payment !== 'manual';
@@ -373,10 +392,9 @@ async function saveOrder() {
   const body = { number: currentOrder.number, status, status_label: document.getElementById('orderStatusLabel').value, note: document.getElementById('orderNote').value, notify: document.getElementById('orderNotify').checked };
   if (!document.getElementById('paymentDetailsBox').hidden && details !== (currentOrder.payment_details || '')) body.payment_details = details;
   if (!document.getElementById('deliveryFeeBox').hidden) {
-    const feeText = document.getElementById('orderDeliveryFee').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
-    if (feeText !== '') {
-      if (!/^\d+(\.\d{1,2})?$/.test(feeText)) { say('orderMsg', 'err', 'Write the delivery fee in shillings, for example 500.'); return; }
-      const fee = Math.round(Number(feeText) * 100);
+    const fee = typedFee();
+    if (fee === false) { say('orderMsg', 'err', 'Write the delivery fee in shillings, for example 500.'); return; }
+    if (fee !== null) {
       if (fee !== currentOrder.delivery_fee_cents) body.delivery_fee_cents = fee;
     } else if (currentOrder.delivery_fee_pending && !['requested', 'cancelled'].includes(status)) {
       say('orderMsg', 'err', 'Write the last-mile delivery fee first: the customer pays it with the order.');
@@ -385,8 +403,14 @@ async function saveOrder() {
   }
   const eta = document.getElementById('orderEta').value;
   if (eta !== (currentOrder.eta_date || '')) body.eta = eta;
+  const parts = readParts();
+  if (typeof parts === 'string') { say('orderMsg', 'err', parts); return; }
+  if (parts !== null) body.parts = parts;
+  const split = !!currentOrder.parts || !!(parts && parts.length);
   const paidSteps = ['paid', 'processing', 'shipped', 'delivered'];
-  if (paidSteps.includes(status) && !paidSteps.includes(currentOrder.status)
+  if (split && status === 'paid' && currentOrder.status !== 'paid' && currentOrder.balance_cents > 0
+    && !confirm('Mark the rest of order ' + currentOrder.number + ' (' + money(currentOrder.balance_cents) + ') as paid?' + (body.notify ? '\n\nThe customer is emailed a receipt.' : '') + '\n\nOnly do this once you have checked the money arrived.')) return;
+  if (!split && paidSteps.includes(status) && !paidSteps.includes(currentOrder.status)
     && !confirm('Mark order ' + currentOrder.number + ' as paid (' + money(currentOrder.total_cents) + ')?' + (body.notify ? '\n\nThe customer is emailed a receipt.' : '') + '\n\nOnly do this once you have checked the money arrived.')) return;
   if (status === 'cancelled' && currentOrder.status !== 'cancelled' && !confirm('Cancel order ' + currentOrder.number + '? Its items go back on the stock.' + (['paid', 'processing', 'shipped', 'delivered'].includes(currentOrder.status) ? '\n\nIt was paid: refund the customer yourself (Paystack or M-Pesa).' : ''))) return;
   const button = document.getElementById('orderSaveBtn');
@@ -400,6 +424,139 @@ async function saveOrder() {
   say('orderMsg', data.warnings && data.warnings.length ? 'err' : 'ok', data.warnings && data.warnings.length ? 'Saved. ' + data.warnings.join(' ') : 'Saved' + (body.notify ? ' - the customer was emailed.' : '.'));
   loadOrders();
   refreshOverview();
+}
+
+/** The delivery fee typed in the order (cents), null when empty, false when it cannot be read. */
+function typedFee() {
+  const text = document.getElementById('orderDeliveryFee').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+  if (text === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return false;
+  return Math.round(Number(text) * 100);
+}
+
+// ---- paying in parts (owner 2026-12-21) ------------------------------------------------------------------------------------
+/** The total the parts must add up to: with the delivery fee being written now. */
+function partsTotal() {
+  const o = currentOrder;
+  if (!o) return 0;
+  const fee = document.getElementById('deliveryFeeBox').hidden ? null : typedFee();
+  return typeof fee === 'number' ? o.items_cents - (o.discount_cents || 0) + fee : o.total_cents;
+}
+
+/** The part inputs: every part but the last (the last is the rest of the total). */
+function drawParts(list) {
+  const rows = clear(document.getElementById('partsRows'));
+  const firsts = list.length >= 2 ? list.slice(0, -1) : [];
+  firsts.forEach((cents) => addPartRow(cents));
+  partsChanged();
+}
+
+function addPartRow(cents) {
+  const rows = document.getElementById('partsRows');
+  if (rows.children.length >= 5) { say('orderMsg', 'err', 'At most 6 parts.'); return; }
+  rows.appendChild(el('div', { class: 'part-row' }, [
+    el('span', { class: 'small part-name' }),
+    el('input', { class: 'part-in', inputmode: 'numeric', maxlength: '10', placeholder: 'KSh', value: cents ? String(cents / 100) : '', 'aria-label': 'Amount of this part in KSh' }),
+    el('button', { type: 'button', class: 'ghost', 'data-remove-part': '1', text: 'Remove' }),
+  ]));
+  partsChanged();
+}
+
+/** Turning parts on starts with two: about half now, the rest later. */
+function partsSwitched() {
+  const on = document.getElementById('partsOn').checked;
+  document.getElementById('partsEditor').hidden = !on;
+  if (on && document.getElementById('partsRows').children.length === 0) {
+    const half = Math.round(partsTotal() / 2 / 10000) * 10000;
+    addPartRow(half > 0 ? half : '');
+  }
+  partsChanged();
+}
+
+/** Names the parts and shows what the last one (the rest) comes to. */
+function partsChanged() {
+  const inputs = Array.from(document.querySelectorAll('#partsRows .part-in'));
+  document.querySelectorAll('#partsRows .part-name').forEach((span, i) => { span.textContent = 'Part ' + (i + 1); });
+  const sum = document.getElementById('partsSum');
+  if (!document.getElementById('partsOn').checked) { sum.textContent = ''; return; }
+  let typed = 0;
+  for (const input of inputs) typed += /^\d+$/.test(input.value.replace(/[,\s]/g, '')) ? Number(input.value.replace(/[,\s]/g, '')) * 100 : 0;
+  const rest = partsTotal() - typed;
+  sum.textContent = 'Part ' + (inputs.length + 1) + ' (the rest): ' + (rest >= 100 ? money(rest) : 'nothing left - make the parts smaller') + ' · total ' + money(partsTotal());
+  sum.className = 'small' + (rest >= 100 ? '' : ' err');
+}
+
+/** The parts to send: null = unchanged, [] = in one go again, a list of cents, or what is wrong (text). */
+function readParts() {
+  if (document.getElementById('partsBox').hidden) return null;
+  const on = document.getElementById('partsOn').checked;
+  if (!on) return currentOrder.parts ? [] : null;
+  const list = [];
+  for (const input of document.querySelectorAll('#partsRows .part-in')) {
+    const text = input.value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+    if (!/^\d+$/.test(text) || Number(text) < 1) return 'Write each part in whole shillings, for example 20000.';
+    list.push(Number(text) * 100);
+  }
+  if (list.length === 0) return 'Add the first part (the deposit), or untick paying in parts.';
+  const rest = partsTotal() - list.reduce((a, b) => a + b, 0);
+  if (rest < 100) return 'The parts are more than the total (' + money(partsTotal()) + '): make them smaller.';
+  list.push(rest);
+  const before = currentOrder.parts ? currentOrder.parts.list.map((p) => p.amount_cents) : null;
+  return before && before.length === list.length && before.every((v, i) => v === list[i]) ? null : list;
+}
+
+// ---- coupons (owner 2026-12-21) ----------------------------------------------------------------------------------------------
+async function loadCoupons(email) {
+  await fillAccounts(document.getElementById('couponAccount'), 'Choose the customer', '');
+  if (email) document.getElementById('couponAccount').value = email;
+  const data = await api('store_admin_coupons');
+  if (!data.success) { say('couponsMsg', 'err', data.message); return; }
+  drawCoupons(data.coupons);
+}
+
+function drawCoupons(coupons) {
+  const list = clear(document.getElementById('couponsList'));
+  if (coupons.length === 0) { list.appendChild(el('div', { class: 'empty', text: 'No coupons sent yet.' })); return; }
+  const body = el('tbody');
+  for (const c of coupons) {
+    const state = c.state === 'used' ? 'Used on ' + (c.order_number || 'an order') + (c.used_at ? ' · ' + when(c.used_at) : '')
+      : c.state === 'ended' ? 'Ended ' + c.expires_on : 'Not used yet' + (c.expires_on ? ' · until ' + c.expires_on : '');
+    body.appendChild(el('tr', {}, [
+      el('td', {}, [el('code', { text: c.code }), c.note ? el('div', { class: 'muted small', text: c.note }) : null]),
+      el('td', {}, [el('div', { text: c.name || c.email }), el('div', { class: 'muted small', text: c.email })]),
+      el('td', { text: money(c.amount_cents) }),
+      el('td', { class: 'small coupon-state', text: state }),
+      el('td', {}, [c.state === 'used' ? null : el('button', { type: 'button', class: 'ghost', 'data-take-coupon': c.code, text: 'Take back' })]),
+    ]));
+  }
+  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Code', 'Customer', 'Off', 'Status', ''].map((h) => el('th', { text: h })))]), body]));
+}
+
+async function sendCoupon() {
+  const email = document.getElementById('couponAccount').value;
+  const amountText = document.getElementById('couponAmount').value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+  if (!email) { say('couponsMsg', 'err', 'Choose the customer first.'); return; }
+  if (!/^\d+$/.test(amountText) || Number(amountText) < 1) { say('couponsMsg', 'err', 'Write the amount off in whole shillings, for example 500.'); return; }
+  const body = { email, amount_cents: Number(amountText) * 100, expires_on: document.getElementById('couponEnds').value,
+    code: document.getElementById('couponCode').value.trim(), note: document.getElementById('couponNote').value.trim() };
+  if (!confirm('Send a ' + money(body.amount_cents) + ' coupon to ' + email + '?\n\nThey are emailed the code; it works only on their account.')) return;
+  const button = document.getElementById('couponSendBtn');
+  button.disabled = true;
+  say('couponsMsg', '', 'Sending...');
+  const data = await api('store_admin_send_coupon', body);
+  button.disabled = false;
+  if (!data.success) { say('couponsMsg', 'err', data.message || 'It could not be sent.'); return; }
+  for (const id of ['couponAmount', 'couponEnds', 'couponCode', 'couponNote']) document.getElementById(id).value = '';
+  say('couponsMsg', 'ok', 'Coupon ' + data.code + ' sent to ' + email + '.');
+  drawCoupons(data.coupons);
+}
+
+async function takeCoupon(code) {
+  if (!confirm('Take back coupon ' + code + '? It stops working (the customer is not emailed).')) return;
+  const data = await api('store_admin_delete_coupon', { code });
+  if (!data.success) { say('couponsMsg', 'err', data.message); return; }
+  say('couponsMsg', 'ok', 'Coupon ' + code + ' taken back.');
+  drawCoupons(data.coupons);
 }
 
 // ---- last-mile delivery fees (owner 2026-12-21) --------------------------------------------------------------------------
@@ -991,9 +1148,10 @@ async function loadCustomers() {
       el('td', { text: String(c.orders) }),
       el('td', { text: money(c.paid_cents) }),
       el('td', { class: 'hide-small muted small', text: 'Joined ' + when(c.created_at) + (c.last_seen_at ? '\nLast seen ' + when(c.last_seen_at) : '') }),
+      el('td', {}, [el('button', { type: 'button', class: 'ghost', 'data-coupon-for': c.email, text: 'Give a coupon' })]),
     ]));
   }
-  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', ''].map((h) => el('th', { text: h })))]), body]));
+  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', '', ''].map((h) => el('th', { text: h })))]), body]));
 }
 
 // ---- sales made before the online shop ------------------------------------------------------------------------------------------
@@ -1332,6 +1490,11 @@ async function checkMpesa() {
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
   on('addDeliveryBtn', 'click', function (event) { addDeliveryRow(); });
   on('deliverySaveBtn', 'click', function (event) { saveDelivery(); });
+  on('partsOn', 'change', function (event) { partsSwitched(); });
+  on('addPartBtn', 'click', function (event) { addPartRow(''); });
+  on('partsRows', 'input', function (event) { partsChanged(); });
+  on('orderDeliveryFee', 'input', function (event) { partsChanged(); });
+  on('couponSendBtn', 'click', function (event) { sendCoupon(); });
 
   // Buttons drawn from the server's data carry data- attributes; one listener reads them back (never run as code).
   document.addEventListener('click', function (event) {
@@ -1354,6 +1517,14 @@ async function checkMpesa() {
     if (removeOption) { removeOption.closest('.opt-row').remove(); drawPairPrices(); saveDraft(); return; }
     const removeDelivery = event.target.closest('[data-remove-delivery]');
     if (removeDelivery) { removeDelivery.closest('.dl-row').remove(); return; }
+    const removePart = event.target.closest('[data-remove-part]');
+    if (removePart) { removePart.closest('.part-row').remove(); partsChanged(); return; }
+    const takeBack = event.target.closest('[data-take-coupon]');
+    if (takeBack) { takeCoupon(takeBack.dataset.takeCoupon); return; }
+    const couponFor = event.target.closest('[data-coupon-for]');
+    if (couponFor) { tab = 'coupons'; for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === 'coupons');
+      for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery', 'coupons']) document.getElementById(panel + 'Panel').hidden = panel !== 'coupons';
+      loadCoupons(couponFor.dataset.couponFor); return; }
     const review = event.target.closest('[data-review]');
     if (review) reviewAction(Number(review.dataset.review), review.dataset.do);
   });

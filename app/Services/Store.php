@@ -73,6 +73,109 @@ final class Store
     private const ORDERS_PER_CUSTOMER_PER_HOUR = 10;
     private const PAYMENT_REUSE_MINUTES = 30;
     private const NUMBER_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    private const MAX_PARTS = 6;   // (owner 2026-12-21) an order paid in at most 6 parts
+
+    // ---- paying in parts (owner 2026-12-21) ------------------------------------------------------------------------------
+    // The owner splits a confirmed order into parts (a deposit and the rest); the customer is asked for the part due now,
+    // by any way of paying. Every payment is recorded (store_order_payments) and added to paid_cents; the order is paid
+    // once nothing is left. The owner decides when to prepare and send it (a balance can stay open while it is on its way).
+
+    /** The owner's parts of an order (cents, adding up to its total), or null when it is paid in one go. */
+    private static function partsOf(array $order): ?array
+    {
+        $parts = ($order['parts'] ?? null) === null ? null : json_decode((string) $order['parts'], true);
+        return is_array($parts) && count($parts) >= 2 ? array_map('intval', array_values($parts)) : null;
+    }
+
+    private static function paidSoFar(array $order): int
+    {
+        return (int) ($order['paid_cents'] ?? 0);
+    }
+
+    private static function balanceOf(array $order): int
+    {
+        return max(0, (int) $order['total_cents'] - self::paidSoFar($order));
+    }
+
+    /** What the customer is asked to pay now: what is left of the current part (paid in one go: the total). */
+    private static function dueNow(array $order): int
+    {
+        $parts = self::partsOf($order);
+        if ($parts === null) {
+            return (int) $order['total_cents'];
+        }
+        $paid = self::paidSoFar($order);
+        $sum = 0;
+        foreach ($parts as $part) {
+            $sum += $part;
+            if ($sum > $paid) {
+                return min($sum - $paid, self::balanceOf($order));
+            }
+        }
+        return self::balanceOf($order);
+    }
+
+    /** The part being paid now, 1-based (the number of parts once all are paid). */
+    private static function partNumber(array $order): int
+    {
+        $parts = self::partsOf($order) ?? [(int) $order['total_cents']];
+        $paid = self::paidSoFar($order);
+        $sum = 0;
+        foreach ($parts as $i => $part) {
+            $sum += $part;
+            if ($sum > $paid) {
+                return $i + 1;
+            }
+        }
+        return count($parts);
+    }
+
+    /**
+     * Whether a customer's payment can be taken on [$order] now. Paid in parts: while something is left, from the moment the
+     * owner confirmed it (also while it is being prepared or on its way). Paid in one go: in one of [$statuses].
+     */
+    private static function payable(array $order, array $statuses): bool
+    {
+        if (self::partsOf($order) !== null) {
+            return self::balanceOf($order) > 0 && !in_array($order['status'], ['pending_payment', 'requested', 'cancelled'], true);
+        }
+        return in_array($order['status'], $statuses, true);
+    }
+
+    /**
+     * Money arrived for an order paid in parts: recorded (for the receipt) and added to what is paid. Paid in full, a confirmed
+     * order moves on to paid (one already further along stays where it is). Returns the order as it is afterwards.
+     */
+    private function receivePart(array $order, int $amount, string $method, string $reference, string $note, bool $byOwner): array
+    {
+        $this->pdo->prepare('INSERT INTO store_order_payments (order_id, amount_cents, method, reference, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
+            ->execute([$order['id'], $amount, mb_substr($method, 0, 40), mb_substr($reference, 0, 60)]);
+        $this->pdo->prepare('UPDATE store_orders SET paid_cents = paid_cents + ?, updated_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$amount, $order['id']]);
+        $order = $this->orderById((int) $order['id']);
+        $total = (int) $order['total_cents'];
+        $paid = self::paidSoFar($order);
+        $words = $note . ' Paid so far: ' . self::money($paid) . ' of ' . self::money($total) . '.';
+        $cancelled = $order['status'] === 'cancelled' ? ' The order was cancelled - refund the customer or open the order again.' : '';
+        if ($paid < $total) {
+            $this->event((int) $order['id'], (string) $order['status'], $words . ' Left to pay: ' . self::money($total - $paid) . '.' . $cancelled, $byOwner);
+            return $order;
+        }
+        $words .= $paid > $total ? ' That is ' . self::money($paid - $total) . ' more than the total.' : ' Fully paid.';
+        if ($order['status'] === 'awaiting_payment') {
+            $this->moveTo($order, 'paid', $words, $byOwner);
+        } else {
+            $this->pdo->prepare('UPDATE store_orders SET paid_at = COALESCE(paid_at, UTC_TIMESTAMP()) WHERE id = ?')->execute([$order['id']]);
+            $this->event((int) $order['id'], (string) $order['status'], $words . $cancelled, $byOwner);
+        }
+        return $this->orderById((int) $order['id']);
+    }
+
+    /** "Part 1 of 2: KSh 20,000 now, then KSh 25,000." - the parts in words (for notes and emails). */
+    private static function partsWords(array $parts): string
+    {
+        $words = array_map(static fn (int $p): string => self::money($p), $parts);
+        return 'Pay in ' . count($parts) . ' parts: ' . $words[0] . ' now, then ' . implode(', then ', array_slice($words, 1)) . '.';
+    }
 
     private static bool $tablesChecked = false;
 
@@ -91,7 +194,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v11_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v12_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -279,6 +382,31 @@ final class Store
                 INDEX (ip, created_at)
             )',
             // (2026-12-20) the Dynamic QR picture of an order (made once per amount; Safaricom is not asked again)
+            // (owner 2026-12-21) each payment on an order paid in parts (the receipt lists them)
+            'CREATE TABLE IF NOT EXISTS store_order_payments (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                order_id INT NOT NULL,
+                amount_cents INT NOT NULL,
+                method VARCHAR(40) NOT NULL,
+                reference VARCHAR(60) NOT NULL DEFAULT \'\',
+                created_at DATETIME NOT NULL,
+                INDEX (order_id)
+            )',
+            // (owner 2026-12-21) coupons the owner gives one customer: an amount off one order
+            'CREATE TABLE IF NOT EXISTS store_coupons (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(20) NOT NULL UNIQUE,
+                customer_id INT NOT NULL,
+                amount_cents INT NOT NULL,
+                note VARCHAR(300) NOT NULL DEFAULT \'\',
+                expires_on DATE NULL,
+                order_id INT NULL,
+                used_at DATETIME NULL,
+                created_at DATETIME NOT NULL,
+                deleted_at DATETIME NULL,
+                INDEX (customer_id),
+                INDEX (order_id)
+            )',
             'CREATE TABLE IF NOT EXISTS store_order_qr (
                 order_id INT PRIMARY KEY,
                 customer_id INT NOT NULL,
@@ -381,6 +509,16 @@ final class Store
         $column->execute(['store_orders', 'delivery_region']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_orders ADD COLUMN delivery_region VARCHAR(80) NULL AFTER delivery_town, ADD COLUMN delivery_fee_cents INT NULL AFTER delivery_region');
+        }
+        // (owner 2026-12-21) paying in parts: the owner's parts (JSON list of cents; NULL = in one go) and what is paid so far;
+        // a coupon used on the order and the amount it took off
+        $column->execute(['store_orders', 'parts']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN parts VARCHAR(400) NULL AFTER total_cents, ADD COLUMN paid_cents INT NOT NULL DEFAULT 0 AFTER parts');
+        }
+        $column->execute(['store_orders', 'discount_cents']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN coupon_code VARCHAR(20) NULL AFTER paid_cents, ADD COLUMN discount_cents INT NOT NULL DEFAULT 0 AFTER coupon_code');
         }
         self::$tablesChecked = true;
         @file_put_contents($note, gmdate('c'));
@@ -1387,6 +1525,18 @@ final class Store
             return self::fail('We confirm the delivery fee to ' . ($region === self::OTHER_REGION ? 'your place' : $region) . ' with you first: send an order request.');
         }
         $total += $fee ?? 0;
+        // (owner 2026-12-21) a coupon the owner gave this customer: its amount comes off the order
+        $coupon = null;
+        if (is_string($body['coupon'] ?? null) && trim($body['coupon']) !== '') {
+            [$coupon, $problem] = $this->couponFor($customer, $body['coupon']);
+            if ($problem !== null) {
+                return self::fail($problem);
+            }
+            if ((int) $coupon['amount_cents'] >= $total) {
+                return self::fail('Coupon ' . $coupon['code'] . ' takes ' . self::money((int) $coupon['amount_cents']) . ' off: use it on an order of more than that.');
+            }
+            $total -= (int) $coupon['amount_cents'];
+        }
         if ($total <= 0 || $total > 2_000_000_000) {
             return self::fail('This order cannot be placed. Chat with us.');
         }
@@ -1396,10 +1546,19 @@ final class Store
         try {
             $number = $this->newNumber();
             $this->pdo->prepare(
-                'INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_region, delivery_fee_cents, delivery_notes, ip_address, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())'
-            )->execute([$number, $customer['id'], $status, $method, $total, $name, $phone, $address, $town, $region, $fee, $notes, $ip !== '' ? $ip : null]);
+                'INSERT INTO store_orders (number, customer_id, status, payment_method, total_cents, coupon_code, discount_cents, delivery_name, delivery_phone, delivery_address, delivery_town, delivery_region, delivery_fee_cents, delivery_notes, ip_address, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())'
+            )->execute([$number, $customer['id'], $status, $method, $total, $coupon['code'] ?? null, (int) ($coupon['amount_cents'] ?? 0), $name, $phone, $address, $town, $region, $fee, $notes, $ip !== '' ? $ip : null]);
             $orderId = (int) $this->pdo->lastInsertId();
+            if ($coupon !== null) {
+                // once: two orders at the same moment cannot both use it
+                $use = $this->pdo->prepare('UPDATE store_coupons SET order_id = ?, used_at = UTC_TIMESTAMP() WHERE id = ? AND order_id IS NULL AND deleted_at IS NULL');
+                $use->execute([$orderId, $coupon['id']]);
+                if ($use->rowCount() !== 1) {
+                    $this->pdo->rollBack();
+                    return self::fail('Coupon ' . $coupon['code'] . ' was just used on another order.');
+                }
+            }
             $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents) VALUES (?, ?, ?, ?, ?, ?)');
             foreach ($lines as $l) {
                 $insert->execute([$orderId, $l['product_id'], $l['name'], $l['unit'], $l['qty'], $l['total']]);
@@ -1420,7 +1579,8 @@ final class Store
                 ->execute([$name, $phone, $address, $town, $customer['id']]);
         }
 
-        $summary = $this->itemsText($lines) . "\n" . self::deliveryLine(['delivery_region' => $region, 'delivery_fee_cents' => $fee]) . "\nTotal: " . self::money($total)
+        $summary = $this->itemsText($lines) . "\n" . self::deliveryLine(['delivery_region' => $region, 'delivery_fee_cents' => $fee])
+            . ($coupon !== null ? "\nCoupon " . $coupon['code'] . ': -' . self::money((int) $coupon['amount_cents']) : '') . "\nTotal: " . self::money($total)
             . ($fee === null ? ' + delivery' : '') . "\n\nDeliver to: $name, $phone\n$address, $town" . ($region !== self::OTHER_REGION ? " ($region)" : '') . ($notes !== '' ? "\nNotes: $notes" : '');
         if ($method === 'request') {
             $this->mail($this->ownerEmail(), "New order request $number: " . self::money($total),
@@ -1500,7 +1660,14 @@ final class Store
             'payment' => (string) $order['payment_method'],
             'total_cents' => (int) $order['total_cents'],
             // (2026-12-21) last-mile delivery: the items, the fee (null: not set yet, or an order from before) and the region
-            'items_cents' => (int) $order['total_cents'] - (int) ($order['delivery_fee_cents'] ?? 0),
+            'items_cents' => (int) $order['total_cents'] - (int) ($order['delivery_fee_cents'] ?? 0) + (int) ($order['discount_cents'] ?? 0),
+            // (2026-12-21) a coupon's amount off, and paying in parts
+            'coupon_code' => ($order['coupon_code'] ?? null) === null ? null : (string) $order['coupon_code'],
+            'discount_cents' => (int) ($order['discount_cents'] ?? 0),
+            'parts' => $this->partsView($order),
+            'paid_cents' => self::partsOf($order) !== null ? self::paidSoFar($order) : (in_array($status, self::PAID_STATUSES, true) ? (int) $order['total_cents'] : 0),
+            'balance_cents' => self::partsOf($order) !== null ? self::balanceOf($order) : (in_array($status, self::PAID_STATUSES, true) ? 0 : (int) $order['total_cents']),
+            'due_now_cents' => self::partsOf($order) !== null ? (self::balanceOf($order) > 0 ? self::dueNow($order) : 0) : (int) $order['total_cents'],
             'delivery_fee_cents' => ($order['delivery_fee_cents'] ?? null) === null ? null : (int) $order['delivery_fee_cents'],
             'delivery_region' => ($order['delivery_region'] ?? null) === null ? null : (string) $order['delivery_region'],
             'delivery_fee_pending' => ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null,
@@ -1521,11 +1688,11 @@ final class Store
             ], $events->fetchAll(PDO::FETCH_ASSOC)),
             'created_at' => (string) $order['created_at'],
             'paid_at' => $order['paid_at'] === null ? null : (string) $order['paid_at'],
-            'can_pay_online' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->paystackOffered(),
-            'can_cancel' => in_array($status, ['pending_payment', 'requested', 'awaiting_payment'], true),
-            'can_pay_mpesa' => $status === 'awaiting_payment' && $this->inboxShopId() > 0,
-            'can_prompt_mpesa' => in_array($status, ['pending_payment', 'awaiting_payment'], true) && $this->darajaReady(),
-            'can_qr_mpesa' => $status === 'awaiting_payment' && $this->qrReady(),
+            'can_pay_online' => self::payable($order, ['pending_payment', 'awaiting_payment']) && $this->paystackOffered(),
+            'can_cancel' => in_array($status, ['pending_payment', 'requested', 'awaiting_payment'], true) && self::paidSoFar($order) === 0,
+            'can_pay_mpesa' => self::payable($order, ['awaiting_payment']) && $this->inboxShopId() > 0,
+            'can_prompt_mpesa' => self::payable($order, ['pending_payment', 'awaiting_payment']) && $this->darajaReady(),
+            'can_qr_mpesa' => self::payable($order, ['awaiting_payment']) && $this->qrReady(),
             'mpesa_prompt' => $this->lastPrompt((int) $order['id']),
             'receipt' => $this->receiptInfo($order),
         ];
@@ -1547,6 +1714,27 @@ final class Store
             $view['prompts'] = $d->fetchAll(PDO::FETCH_ASSOC);
         }
         return $view;
+    }
+
+    /** The parts of an order paid in parts, each with what is paid of it; null when it is paid in one go. */
+    private function partsView(array $order): ?array
+    {
+        $parts = self::partsOf($order);
+        if ($parts === null) {
+            return null;
+        }
+        $left = self::paidSoFar($order);
+        $out = [];
+        foreach ($parts as $part) {
+            $paid = min($part, max(0, $left));
+            $left -= $paid;
+            $out[] = ['amount_cents' => $part, 'paid_cents' => $paid];
+        }
+        $p = $this->pdo->prepare('SELECT amount_cents, method, reference, created_at FROM store_order_payments WHERE order_id = ? ORDER BY id');
+        $p->execute([$order['id']]);
+        return ['list' => $out, 'payments' => array_map(static fn (array $r): array => [
+            'amount_cents' => (int) $r['amount_cents'], 'method' => (string) $r['method'], 'reference' => (string) $r['reference'], 'at' => (string) $r['created_at'],
+        ], $p->fetchAll(PDO::FETCH_ASSOC)), 'part_now' => self::partNumber($order)];
     }
 
     // ---- the customer's account ----------------------------------------------------------------------------------------
@@ -1588,7 +1776,7 @@ final class Store
         // a payment that went through meanwhile must not be lost by a cancel
         $this->checkPayments($order);
         $order = $this->orderByNumber((string) $order['number']);
-        if (!in_array($order['status'], ['pending_payment', 'requested', 'awaiting_payment'], true)) {
+        if (!in_array($order['status'], ['pending_payment', 'requested', 'awaiting_payment'], true) || self::paidSoFar($order) > 0) {
             return self::fail('This order can no longer be cancelled here. Chat with us about it.');
         }
         $this->moveTo($order, 'cancelled', 'Cancelled by the customer.', false);
@@ -1606,7 +1794,7 @@ final class Store
         }
         $this->checkPayments($order);
         $order = $this->orderByNumber((string) $order['number']);
-        if (!in_array($order['status'], ['pending_payment', 'awaiting_payment'], true)) {
+        if (!self::payable($order, ['pending_payment', 'awaiting_payment'])) {
             return [['success' => true, 'order' => $this->orderView($order)], 200];
         }
         if (!$this->paystackOffered()) {
@@ -1622,11 +1810,12 @@ final class Store
     /** @return array{0: array, 1: int} */
     private function startPayment(array $order, string $email): array
     {
+        $due = self::dueNow($order);   // (2026-12-21) paid in parts: the part due now
         $open = $this->pdo->prepare(
             "SELECT reference, authorization_url FROM store_payments WHERE order_id = ? AND status = 'pending' AND amount_minor = ? AND authorization_url IS NOT NULL
              AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . self::PAYMENT_REUSE_MINUTES . ' MINUTE) ORDER BY id DESC LIMIT 1'
         );
-        $open->execute([$order['id'], $order['total_cents']]);
+        $open->execute([$order['id'], $due]);
         $existing = $open->fetch(PDO::FETCH_ASSOC);
         if ($existing) {
             return [['authorization_url' => (string) $existing['authorization_url']], 200];
@@ -1638,12 +1827,12 @@ final class Store
         }
         $reference = 'nxs-' . bin2hex(random_bytes(10));
         $this->pdo->prepare('INSERT INTO store_payments (order_id, reference, amount_minor, currency, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())')
-            ->execute([$order['id'], $reference, $order['total_cents'], $order['currency']]);
+            ->execute([$order['id'], $reference, $due, $order['currency']]);
         $paymentId = (int) $this->pdo->lastInsertId();
         try {
             $answer = $this->paystack->initialize([
                 'email' => $email,
-                'amount' => (int) $order['total_cents'],
+                'amount' => $due,
                 'currency' => (string) $order['currency'],
                 'reference' => $reference,
                 'callback_url' => $this->siteBase() . '/account/?paid=' . rawurlencode((string) $order['number']),
@@ -1740,12 +1929,16 @@ final class Store
         if (!$order) {
             return;
         }
-        $this->pdo->prepare('UPDATE store_orders SET paid_at = COALESCE(paid_at, UTC_TIMESTAMP()) WHERE id = ?')->execute([$order['id']]);
         $note = 'Paid with Paystack (' . $payment['reference'] . ').';
-        if (in_array($order['status'], self::PAID_STATUSES, true)) {
+        if (self::partsOf($order) !== null) {
+            // (2026-12-21) one part of an order paid in parts
+            $this->receivePart($order, (int) $payment['amount_minor'], 'Paystack', (string) $payment['reference'], 'Paid with Paystack (' . $payment['reference'] . '): ' . self::money((int) $payment['amount_minor']) . '.', false);
+        } elseif (in_array($order['status'], self::PAID_STATUSES, true)) {
+            $this->pdo->prepare('UPDATE store_orders SET paid_at = COALESCE(paid_at, UTC_TIMESTAMP()) WHERE id = ?')->execute([$order['id']]);
             // already marked paid by the owner: keep the status, record the payment
             $this->event((int) $order['id'], (string) $order['status'], $note . ' The order was already marked paid - check for a double payment.', false);
         } else {
+            $this->pdo->prepare('UPDATE store_orders SET paid_at = COALESCE(paid_at, UTC_TIMESTAMP()) WHERE id = ?')->execute([$order['id']]);
             if ($order['status'] === 'cancelled') {
                 $note .= ' The order had been cancelled - it is open again because money arrived.';
             }
@@ -1804,8 +1997,22 @@ final class Store
                 }
                 $this->pdo->prepare('UPDATE store_orders SET stock_taken = ? WHERE id = ?')->execute([$shouldHold ? 1 : 0, $order['id']]);
             }
-            $this->pdo->prepare('UPDATE store_orders SET status = ?, status_label = ?, updated_at = UTC_TIMESTAMP(), paid_at = IF(? AND paid_at IS NULL, UTC_TIMESTAMP(), paid_at) WHERE id = ?')
+            // (2026-12-21) an order paid in parts counts as paid once nothing is left (not when it moves on with a balance)
+            $this->pdo->prepare('UPDATE store_orders SET status = ?, status_label = ?, updated_at = UTC_TIMESTAMP(), paid_at = IF(? AND paid_at IS NULL AND (parts IS NULL OR paid_cents >= total_cents), UTC_TIMESTAMP(), paid_at) WHERE id = ?')
                 ->execute([$status, $label, in_array($status, self::PAID_STATUSES, true) ? 1 : 0, $order['id']]);
+            // (2026-12-21) a coupon on an order cancelled before anything was paid can be used again; reopened, it is taken back
+            if (($order['coupon_code'] ?? null) !== null) {
+                if ($status === 'cancelled' && $order['status'] !== 'cancelled' && (int) $order['paid_cents'] === 0) {
+                    $this->pdo->prepare('UPDATE store_coupons SET order_id = NULL, used_at = NULL WHERE order_id = ?')->execute([$order['id']]);
+                    $note = trim($note . ' Coupon ' . $order['coupon_code'] . ' can be used again.');
+                } elseif ($status !== 'cancelled' && $order['status'] === 'cancelled') {
+                    $back = $this->pdo->prepare('UPDATE store_coupons SET order_id = ?, used_at = UTC_TIMESTAMP() WHERE code = ? AND (order_id IS NULL OR order_id = ?)');
+                    $back->execute([$order['id'], $order['coupon_code'], $order['id']]);
+                    if ($back->rowCount() !== 1) {
+                        $warnings[] = 'Coupon ' . $order['coupon_code'] . ' was used on another order meanwhile: this order still has its ' . self::money((int) $order['discount_cents']) . ' off.';
+                    }
+                }
+            }
             $this->event((int) $order['id'], $status, trim($note . ($warnings !== [] ? ' ' . implode(' ', $warnings) : '')), $byOwner, $label);
             $this->pdo->commit();
         } catch (\Throwable $e) {
@@ -2057,11 +2264,14 @@ final class Store
             return 0;
         }
         $this->saveSetting('mpesa_checked_at', (string) time());
-        $open = $this->pdo->query("SELECT o.*, c.phone AS customer_phone FROM store_orders o JOIN store_customers c ON c.id = o.customer_id WHERE o.status = 'awaiting_payment' ORDER BY o.id")->fetchAll(PDO::FETCH_ASSOC);
+        // (2026-12-21) an order paid in parts waits for money while a balance is left (also while prepared or on its way)
+        $open = $this->pdo->query("SELECT o.*, c.phone AS customer_phone FROM store_orders o JOIN store_customers c ON c.id = o.customer_id
+                                   WHERE o.status = 'awaiting_payment' OR (o.parts IS NOT NULL AND o.paid_cents < o.total_cents AND o.status IN ('processing', 'shipped', 'delivered'))
+                                   ORDER BY o.id")->fetchAll(PDO::FETCH_ASSOC);
         // M-Pesa codes paid through a Daraja prompt (last 7 days) whose till-phone message is not yet marked used: marked
         // used now for their order, so no till can sell something else against the same payment
         $prompted = [];
-        foreach ($this->pdo->query("SELECT m.code, m.order_id, m.created_at, o.number, o.total_cents FROM store_mpesa m JOIN store_orders o ON o.id = m.order_id
+        foreach ($this->pdo->query("SELECT m.code, m.order_id, m.created_at, m.amount_cents, o.number, o.total_cents FROM store_mpesa m JOIN store_orders o ON o.id = m.order_id
                                     WHERE m.how = 'daraja' AND m.inbox_claimed = 0 AND m.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 DAY)")->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $prompted[(string) $row['code']] = $row;
         }
@@ -2111,14 +2321,14 @@ final class Store
             }
             $this->recordPromptReceipt(['id' => (int) $row['order_id']], $row, $code);
             $this->event((int) $row['order_id'], $this->statusOf((int) $row['order_id']), 'M-Pesa receipt: ' . $code . ' (found on your till phone).', false);
-            $prompted[$code] = ['code' => $code, 'order_id' => $row['order_id'], 'created_at' => $row['created_at'], 'number' => $row['number'], 'total_cents' => $row['total_cents']];
+            $prompted[$code] = ['code' => $code, 'order_id' => $row['order_id'], 'created_at' => $row['created_at'], 'number' => $row['number'], 'total_cents' => $row['total_cents'], 'amount_cents' => (int) $row['amount_shillings'] * 100];
         }
         foreach ($payments as $payment) {
             $code = (string) ($payment['code'] ?? '');
             if (isset($prompted[$code])) {
                 $row = $prompted[$code];
                 [$claimStatus] = $this->platform('store_inbox_claim', [], [
-                    'shop_id' => $shopId, 'code' => $code, 'order_number' => (string) $row['number'], 'amount_cents' => (int) $row['total_cents'],
+                    'shop_id' => $shopId, 'code' => $code, 'order_number' => (string) $row['number'], 'amount_cents' => (int) ($row['amount_cents'] ?? 0) > 0 ? (int) $row['amount_cents'] : (int) $row['total_cents'],
                 ]);
                 if ($claimStatus === 200 || $claimStatus === 409) {
                     $this->pdo->prepare('UPDATE store_mpesa SET inbox_claimed = 1 WHERE code = ?')->execute([$code]);
@@ -2152,7 +2362,8 @@ final class Store
         $ref = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) ($payment['account_ref'] ?? '')) ?? '');
         if ($ref !== '') {
             foreach ($candidates as $o) {
-                if (str_replace('-', '', (string) $o['number']) === $ref && $amount >= (int) $o['total_cents']) {
+                // paid in parts: any amount with the order number is for that order (it is added to what is paid)
+                if (str_replace('-', '', (string) $o['number']) === $ref && (self::partsOf($o) !== null || $amount >= (int) $o['total_cents'])) {
                     return $o;
                 }
             }
@@ -2162,7 +2373,8 @@ final class Store
         if ($phone === null) {
             return null;
         }
-        $hits = array_values(array_filter($candidates, static fn (array $o): bool => (int) $o['total_cents'] === $amount
+        // paid in parts: exactly the part due now, or exactly all that is left
+        $hits = array_values(array_filter($candidates, static fn (array $o): bool => (self::partsOf($o) !== null ? in_array($amount, [self::dueNow($o), self::balanceOf($o)], true) : (int) $o['total_cents'] === $amount)
             && (self::samePhone($phone, (string) $o['delivery_phone']) || self::samePhone($phone, (string) ($o['customer_phone'] ?? '')))));
         return count($hits) === 1 ? $hits[0] : null;
     }
@@ -2181,8 +2393,10 @@ final class Store
         if ($knownOrder !== false) {
             return (int) $knownOrder === (int) $order['id'] ? null : 'This M-Pesa payment was already used for another purchase.';
         }
+        $split = self::partsOf($order) !== null;
         [$status, $data] = $this->platform('store_inbox_claim', [], [
-            'shop_id' => $this->inboxShopId(), 'code' => $code, 'order_number' => (string) $order['number'], 'amount_cents' => (int) $order['total_cents'],
+            'shop_id' => $this->inboxShopId(), 'code' => $code, 'order_number' => (string) $order['number'],
+            'amount_cents' => $split && is_int($payment['amount_cents'] ?? null) && $payment['amount_cents'] > 0 ? $payment['amount_cents'] : (int) $order['total_cents'],
         ]);
         if ($status === 409) {
             return 'This M-Pesa payment was already used for another purchase.';
@@ -2201,9 +2415,22 @@ final class Store
             return null; // recorded before (a retry, or two checks at once)
         }
         $order = $this->orderByNumber((string) $order['number']);
+        $how_words = ['auto' => ' Matched automatically.', 'customer' => " Confirmed from the customer's M-Pesa message.", 'owner' => ' Code entered by the owner.'][$how];
+        if ($split) {
+            // (2026-12-21) one part of an order paid in parts
+            $note = 'Paid with M-Pesa ' . $code . ': ' . self::money($amount) . (($payment['payer_name'] ?? '') !== '' ? ' from ' . $payment['payer_name'] : '') . '.' . $how_words;
+            $order = $this->receivePart($order, $amount, 'M-Pesa', $code, $note, $how === 'owner');
+            $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+            $c->execute([$order['customer_id']]);
+            $email = (string) $c->fetchColumn();
+            $this->mail($this->ownerEmail(), 'Shop payment received: ' . $order['number'] . ' ' . self::money($amount),
+                'Order ' . $order['number'] . " got an M-Pesa payment.\n" . $note . "\nPaid so far: " . self::money(self::paidSoFar($order)) . ' of ' . self::money((int) $order['total_cents']) . ".\nCustomer: $email");
+            $this->sendReceipt((int) $order['id'], $email);
+            return null;
+        }
         $note = 'Paid with M-Pesa ' . $code . ': ' . self::money($amount) . (($payment['payer_name'] ?? '') !== '' ? ' from ' . $payment['payer_name'] : '') . '.'
             . ($amount > (int) $order['total_cents'] ? ' That is ' . self::money($amount - (int) $order['total_cents']) . ' more than the total.' : '')
-            . ['auto' => ' Matched automatically.', 'customer' => " Confirmed from the customer's M-Pesa message.", 'owner' => ' Code entered by the owner.'][$how];
+            . $how_words;
         if (in_array($order['status'], self::PAID_STATUSES, true)) {
             $this->event((int) $order['id'], (string) $order['status'], $note . ' The order was already marked paid - check for a double payment.', false);
             return null;
@@ -2225,13 +2452,13 @@ final class Store
         if ($order === null) {
             return self::fail('Order not found.', 404);
         }
-        if (in_array($order['status'], self::PAID_STATUSES, true)) {
+        if (in_array($order['status'], self::PAID_STATUSES, true) && !self::payable($order, [])) {
             return [['success' => true, 'order' => $this->orderView($order)], 200];
         }
         if ($order['status'] === 'requested') {
             return self::fail('We have not confirmed this order yet. Please wait for the payment details before paying.');
         }
-        if ($order['status'] !== 'awaiting_payment') {
+        if (!self::payable($order, ['awaiting_payment'])) {
             return self::fail('This order is not waiting for an M-Pesa payment. Chat with us about it.');
         }
         if ($this->inboxShopId() <= 0) {
@@ -2266,7 +2493,8 @@ final class Store
         if (!is_int($amount)) {
             return self::fail('The amount of this payment could not be read. Chat with us and we will confirm it.');
         }
-        if ($amount < (int) $order['total_cents']) {
+        // (2026-12-21) paid in parts: any amount counts towards what is left
+        if (self::partsOf($order) === null && $amount < (int) $order['total_cents']) {
             return self::fail('This payment is ' . self::money($amount) . ' but the order is ' . self::money((int) $order['total_cents']) . '. Chat with us about the rest.');
         }
         $received = strtotime((string) ($payment['received_at'] ?? ''));
@@ -2444,6 +2672,20 @@ final class Store
     /** How a paid order was paid, for its receipt; null while it is not paid. */
     private function receiptInfo(array $order): ?array
     {
+        // (2026-12-21) paid in parts: a receipt from the first payment on, listing each payment and what is left
+        if (self::partsOf($order) !== null) {
+            $p = $this->pdo->prepare('SELECT amount_cents, method, reference, created_at FROM store_order_payments WHERE order_id = ? ORDER BY id');
+            $p->execute([$order['id']]);
+            $rows = $p->fetchAll(PDO::FETCH_ASSOC);
+            if ($rows === []) {
+                return null;
+            }
+            $last = $rows[count($rows) - 1];
+            return ['number' => 'R-' . $order['number'], 'paid_at' => (string) ($order['paid_at'] ?? $last['created_at']), 'method' => (string) $last['method'],
+                'reference' => (string) $last['reference'], 'amount_cents' => self::paidSoFar($order), 'balance_cents' => self::balanceOf($order),
+                'payments' => array_map(static fn (array $r): array => ['amount_cents' => (int) $r['amount_cents'], 'method' => (string) $r['method'],
+                    'reference' => (string) $r['reference'], 'at' => (string) $r['created_at']], $rows)];
+        }
         if ($order['paid_at'] === null || !in_array($order['status'], self::PAID_STATUSES, true)) {
             return null;
         }
@@ -2484,15 +2726,176 @@ final class Store
         foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $i) {
             $lines .= $i['quantity'] . ' x ' . $i['name'] . ' @ ' . self::money((int) $i['unit_price_cents']) . ' = ' . self::money((int) $i['line_total_cents']) . "\n";
         }
-        $text = "Thank you - your payment was received.\n\n"
-            . "RECEIPT " . $receipt['number'] . "\nNexaPOS - nexapos.cc\n"
-            . 'Date: ' . gmdate('j M Y, H:i', (int) strtotime($receipt['paid_at'] . ' UTC') + 3 * 3600) . " (Kenya time)\nOrder: " . $order['number'] . "\n\n"
-            . $lines . (self::deliveryLine($order) !== '' ? self::deliveryLine($order) . "\n" : '') . "\nTotal: " . self::money((int) $order['total_cents'])
-            . "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '')
+        $paidLines = "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '');
+        if (isset($receipt['payments'])) {
+            // (2026-12-21) paid in parts: each payment, what is paid and what is left
+            $paidLines = '';
+            foreach ($receipt['payments'] as $i => $pay) {
+                $paidLines .= "\nPayment " . ($i + 1) . ': ' . self::money($pay['amount_cents']) . ' by ' . $pay['method'] . ($pay['reference'] !== '' ? ' (' . $pay['reference'] . ')' : '')
+                    . ', ' . gmdate('j M Y', (int) strtotime($pay['at'] . ' UTC') + 3 * 3600);
+            }
+            $paidLines .= "\nPaid so far: " . self::money((int) $receipt['amount_cents']) . ($receipt['balance_cents'] > 0 ? "\nLeft to pay: " . self::money((int) $receipt['balance_cents']) : "\nFully paid - thank you.");
+        }
+        $text = ($receipt['balance_cents'] ?? 0) > 0 ? "Thank you - your payment was received. The rest is shown below.\n\n" : "Thank you - your payment was received.\n\n";
+        $text .= "RECEIPT " . $receipt['number'] . "\nNexaPOS - nexapos.cc\n"
+            . 'Date: ' . gmdate('j M Y, H:i', (isset($receipt['payments']) ? (int) strtotime($receipt['payments'][count($receipt['payments']) - 1]['at'] . ' UTC') : (int) strtotime($receipt['paid_at'] . ' UTC')) + 3 * 3600) . " (Kenya time)\nOrder: " . $order['number'] . "\n\n"
+            . $lines . (self::deliveryLine($order) !== '' ? self::deliveryLine($order) . "\n" : '')
+            . ((int) ($order['discount_cents'] ?? 0) > 0 ? 'Coupon ' . $order['coupon_code'] . ': -' . self::money((int) $order['discount_cents']) . "\n" : '')
+            . "\nTotal: " . self::money((int) $order['total_cents'])
+            . $paidLines
             . "\n\nDeliver to: " . $order['delivery_name'] . ', ' . $order['delivery_phone'] . "\n" . $order['delivery_address'] . ', ' . $order['delivery_town']
             . ($ownerNote !== '' ? "\n\n" . $ownerNote : '')
             . "\n\nWe will let you know when it is on the way. Print this receipt or follow your order on " . $this->siteBase() . '/account/';
-        $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'], $text);
+        $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'] . (isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? ' (part payment)' : ''), $text);
+    }
+
+    // ---- coupons (owner 2026-12-21) -----------------------------------------------------------------------------------------
+    // The owner gives ONE customer an amount off (by email and on their account). The customer types the code at checkout;
+    // it works only on that customer's account, once, until its last day. An order cancelled before anything was paid frees it.
+    private const MAX_COUPON_CENTS = 100_000_000;   // KSh 1,000,000
+
+    private static function couponKey(mixed $raw): string
+    {
+        return strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', is_string($raw) ? $raw : ''));
+    }
+
+    private static function kenyaToday(): string
+    {
+        return gmdate('Y-m-d', time() + 3 * 3600);
+    }
+
+    /** The customer's unused coupon with this code. @return array{0: ?array, 1: ?string} the coupon, or what is wrong */
+    private function couponFor(array $customer, mixed $raw): array
+    {
+        $code = self::couponKey($raw);
+        if ($code === '' || strlen($code) > 20) {
+            return [null, 'Type the coupon code as it was sent to you.'];
+        }
+        $find = $this->pdo->prepare('SELECT c.*, o.number AS order_number FROM store_coupons c LEFT JOIN store_orders o ON o.id = c.order_id WHERE c.code = ? AND c.customer_id = ? AND c.deleted_at IS NULL');
+        $find->execute([$code, $customer['id']]);
+        $coupon = $find->fetch(PDO::FETCH_ASSOC);
+        if (!$coupon) {
+            return [null, "Coupon $code is not on your account. Check the code, or sign in with the email it was sent to."];
+        }
+        if ($coupon['order_id'] !== null) {
+            return [null, "Coupon $code was already used" . ($coupon['order_number'] !== null ? ' on order ' . $coupon['order_number'] : '') . '.'];
+        }
+        if ($coupon['expires_on'] !== null && (string) $coupon['expires_on'] < self::kenyaToday()) {
+            return [null, "Coupon $code ended on " . self::day((string) $coupon['expires_on']) . '.'];
+        }
+        return [$coupon, null];
+    }
+
+    private static function couponView(array $c): array
+    {
+        return ['code' => (string) $c['code'], 'amount_cents' => (int) $c['amount_cents'], 'note' => (string) $c['note'],
+            'expires_on' => $c['expires_on'] === null ? null : (string) $c['expires_on']];
+    }
+
+    /** The customer's coupons they can still use. @return array{0: array, 1: int} */
+    public function myCoupons(array $customer): array
+    {
+        $rows = $this->pdo->prepare('SELECT * FROM store_coupons WHERE customer_id = ? AND order_id IS NULL AND deleted_at IS NULL AND (expires_on IS NULL OR expires_on >= ?) ORDER BY id DESC LIMIT 50');
+        $rows->execute([$customer['id'], self::kenyaToday()]);
+        return [['success' => true, 'coupons' => array_map(static fn (array $c): array => self::couponView($c), $rows->fetchAll(PDO::FETCH_ASSOC))], 200];
+    }
+
+    /** Checkout asks whether a code works before the order is placed. @return array{0: array, 1: int} */
+    public function checkCoupon(array $customer, array $body): array
+    {
+        [$coupon, $problem] = $this->couponFor($customer, $body['code'] ?? '');
+        if ($problem !== null) {
+            return self::fail($problem);
+        }
+        return [['success' => true, 'coupon' => self::couponView($coupon)], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminCoupons(): array
+    {
+        $rows = $this->pdo->query('SELECT c.*, s.email, s.name, o.number AS order_number FROM store_coupons c JOIN store_customers s ON s.id = c.customer_id
+                                   LEFT JOIN store_orders o ON o.id = c.order_id WHERE c.deleted_at IS NULL ORDER BY c.id DESC LIMIT 500')->fetchAll(PDO::FETCH_ASSOC);
+        $today = self::kenyaToday();
+        return [['success' => true, 'coupons' => array_map(static fn (array $c): array => self::couponView($c) + [
+            'email' => (string) $c['email'], 'name' => (string) $c['name'], 'created_at' => (string) $c['created_at'],
+            'state' => $c['order_id'] !== null ? 'used' : ($c['expires_on'] !== null && (string) $c['expires_on'] < $today ? 'ended' : 'unused'),
+            'order_number' => $c['order_number'] === null ? null : (string) $c['order_number'],
+            'used_at' => $c['used_at'] === null ? null : (string) $c['used_at'],
+        ], $rows)], 200];
+    }
+
+    /** The owner gives one customer a coupon: saved on their account and emailed to them. @return array{0: array, 1: int} */
+    public function adminSendCoupon(array $body): array
+    {
+        foreach (['email', 'note', 'code'] as $field) {
+            if (!self::validUtf8($body[$field] ?? null)) {
+                return self::fail('Some of the text could not be read. Type it again.');
+            }
+        }
+        $email = strtolower(self::line($body['email'] ?? '', 190));
+        $find = $this->pdo->prepare('SELECT * FROM store_customers WHERE email = ?');
+        $find->execute([$email]);
+        $customer = $find->fetch(PDO::FETCH_ASSOC);
+        if (!$customer) {
+            return self::fail('Choose a customer: there is no shop account with that email. They sign up on the shop first.');
+        }
+        $amount = $body['amount_cents'] ?? null;
+        if (!is_int($amount) || $amount < 100 || $amount % 100 !== 0 || $amount > self::MAX_COUPON_CENTS) {
+            return self::fail('Write the amount off in whole shillings, from KSh 1 to KSh 1,000,000.');
+        }
+        $ends = null;
+        if (($body['expires_on'] ?? '') !== '' && ($body['expires_on'] ?? null) !== null) {
+            $ends = (string) $body['expires_on'];
+            $day = \DateTimeImmutable::createFromFormat('!Y-m-d', $ends, new \DateTimeZone('UTC'));
+            if ($day === false || $day->format('Y-m-d') !== $ends || $ends < self::kenyaToday() || $day->getTimestamp() > time() + 2 * 366 * 86400) {
+                return self::fail('Choose the last day it can be used: from today to two years ahead (or leave it empty).');
+            }
+        }
+        $note = self::line($body['note'] ?? '', 300);
+        $code = self::couponKey($body['code'] ?? '');
+        if (($body['code'] ?? '') !== '' && (strlen($code) < 4 || strlen($code) > 20)) {
+            return self::fail('A coupon code has 4 to 20 letters and numbers (or leave it empty for one made for you).');
+        }
+        $insert = $this->pdo->prepare('INSERT IGNORE INTO store_coupons (code, customer_id, amount_cents, note, expires_on, created_at) VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP())');
+        for ($i = 0; ; $i++) {
+            $try = $code !== '' ? $code : '';
+            if ($try === '') {
+                for ($j = 0; $j < 8; $j++) {
+                    $try .= self::NUMBER_CHARS[random_int(0, strlen(self::NUMBER_CHARS) - 1)];
+                }
+            }
+            $insert->execute([$try, $customer['id'], $amount, $note, $ends]);
+            if ($insert->rowCount() === 1) {
+                $code = $try;
+                break;
+            }
+            if ($code !== '') {
+                return self::fail("There is already a coupon $code. Choose another code, or leave it empty.");
+            }
+            if ($i >= 5) {
+                throw new \RuntimeException('Could not make a unique coupon code.');
+            }
+        }
+        $this->mail((string) $customer['email'], 'A NexaPOS coupon for you: ' . self::money($amount) . ' off',
+            ((string) $customer['name'] !== '' ? 'Hello ' . $customer['name'] . ",\n\n" : '')
+            . 'Here is a coupon for ' . self::money($amount) . " off your next order on the NexaPOS shop.\n\nCoupon code: $code\n"
+            . ($ends !== null ? 'Use it by: ' . self::day($ends) . "\n" : '') . ($note !== '' ? "\n" . $note . "\n" : '')
+            . "\nIt works only when you are signed in as " . $customer['email'] . ', once, on an order of more than ' . self::money($amount) . '. '
+            . "Type the code at checkout - it is also on your account.\n\nShop: " . $this->siteBase() . '/shop/');
+        [$list] = $this->adminCoupons();
+        return [['success' => true, 'code' => $code, 'coupons' => $list['coupons']], 200];
+    }
+
+    /** The owner takes back a coupon not used yet. @return array{0: array, 1: int} */
+    public function adminDeleteCoupon(array $body): array
+    {
+        $take = $this->pdo->prepare('UPDATE store_coupons SET deleted_at = UTC_TIMESTAMP() WHERE code = ? AND order_id IS NULL AND deleted_at IS NULL');
+        $take->execute([self::couponKey($body['code'] ?? '')]);
+        if ($take->rowCount() !== 1) {
+            return self::fail('Only a coupon that is not used yet can be taken back.');
+        }
+        [$list] = $this->adminCoupons();
+        return [['success' => true, 'coupons' => $list['coupons']], 200];
     }
 
     // ---- reviews ------------------------------------------------------------------------------------------------------------
@@ -2737,7 +3140,7 @@ final class Store
      */
     private function sendPrompt(array $order, string $phone): array
     {
-        if (!in_array($order['status'], ['pending_payment', 'awaiting_payment'], true)) {
+        if (!self::payable($order, ['pending_payment', 'awaiting_payment'])) {
             return ['ok' => false, 'message' => 'This order is not waiting for a payment.'];
         }
         $recent = $this->pdo->prepare('SELECT COUNT(*) AS n, MAX(CASE WHEN status = \'waiting\' THEN created_at END) AS waiting_since FROM store_daraja WHERE order_id = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
@@ -2757,7 +3160,7 @@ final class Store
         if ((int) $byCustomer->fetchColumn() >= self::PROMPTS_PER_CUSTOMER_PER_HOUR || (int) $byPhone->fetchColumn() >= self::PROMPTS_PER_PHONE_PER_HOUR) {
             return ['ok' => false, 'message' => 'Too many M-Pesa prompts in a short time. Wait a while, or chat with us.'];
         }
-        $shillings = intdiv((int) $order['total_cents'] + 99, 100);
+        $shillings = intdiv(self::dueNow($order) + 99, 100);   // (2026-12-21) paid in parts: the part due now
         $answer = $this->daraja?->prompt($phone, $shillings, str_replace('-', '', (string) $order['number']), 'Order', $this->noticeUrl(), $this->darajaToken())
             ?? ['ok' => false, 'message' => '', 'http' => 0];
         if (!$answer['ok']) {
@@ -2857,6 +3260,17 @@ final class Store
         if ($receipt !== '') {
             $this->recordPromptReceipt($order, $row, $receipt);
         }
+        if (self::partsOf($order) !== null) {
+            // (2026-12-21) one part of an order paid in parts
+            $order = $this->receivePart($order, (int) $row['amount_shillings'] * 100, 'M-Pesa', $receipt, $note, false);
+            $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+            $c->execute([$order['customer_id']]);
+            $email = (string) $c->fetchColumn();
+            $this->mail($this->ownerEmail(), 'Shop payment received: ' . $order['number'] . ' ' . self::money((int) $row['amount_shillings'] * 100),
+                'Order ' . $order['number'] . " got an M-Pesa payment.\n" . $note . "\nPaid so far: " . self::money(self::paidSoFar($order)) . ' of ' . self::money((int) $order['total_cents']) . ".\nCustomer: $email");
+            $this->sendReceipt((int) $order['id'], $email);
+            return;
+        }
         if (in_array($order['status'], self::PAID_STATUSES, true) || $order['status'] === 'cancelled') {
             $this->event((int) $order['id'], (string) $order['status'], $note . ' The order was already ' . ($order['status'] === 'cancelled' ? 'cancelled' : 'marked paid') . ' - check for a refund or double payment.', false);
             $this->mail($this->ownerEmail(), 'Check shop order ' . $order['number'] . ': an extra M-Pesa payment', $note . "\nThe order was already " . $order['status'] . '. Check it on the shop admin page.');
@@ -2884,6 +3298,9 @@ final class Store
     {
         $this->pdo->prepare("INSERT IGNORE INTO store_mpesa (order_id, code, amount_cents, payer_name, payer_phone, received_at, how, inbox_claimed, created_at) VALUES (?, ?, ?, '', ?, ?, 'daraja', 0, UTC_TIMESTAMP())")
             ->execute([$order['id'], $receipt, (int) $row['amount_shillings'] * 100, '0' . substr((string) $row['phone'], 3), gmdate('Y-m-d\TH:i:s\Z')]);
+        // (2026-12-21) a part paid by prompt before its receipt code came: the code goes on that payment for the receipt
+        $this->pdo->prepare("UPDATE store_order_payments SET reference = ? WHERE order_id = ? AND method = 'M-Pesa' AND reference = '' AND amount_cents = ? ORDER BY id LIMIT 1")
+            ->execute([$receipt, $order['id'], (int) $row['amount_shillings'] * 100]);
     }
 
     /**
@@ -2993,13 +3410,13 @@ final class Store
         if ($order === null) {
             return self::fail('Order not found.', 404);
         }
-        if ((string) $order['status'] !== 'awaiting_payment') {
+        if (!self::payable($order, ['awaiting_payment'])) {
             return self::fail('This order is not waiting for a payment.', 409);
         }
         if (!$this->qrReady()) {
             return self::fail('The QR code is not available right now. Use the payment details on the order.', 503);
         }
-        $shillings = (int) ceil((int) $order['total_cents'] / 100);
+        $shillings = (int) ceil(self::dueNow($order) / 100);   // (2026-12-21) paid in parts: the part due now
         $amount = $shillings * 100;
         $kept = $this->pdo->prepare('SELECT png FROM store_order_qr WHERE order_id = ? AND amount_cents = ?');
         $kept->execute([$order['id'], $amount]);
@@ -3195,8 +3612,12 @@ final class Store
         foreach ($this->pdo->query('SELECT status, COUNT(*) AS n FROM store_orders GROUP BY status')->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $counts[$r['status']] = (int) $r['n'];
         }
-        $paid = $this->pdo->query("SELECT COALESCE(SUM(total_cents), 0) FROM store_orders WHERE status IN ('" . implode("','", self::PAID_STATUSES) . "')")->fetchColumn();
-        $month = $this->pdo->query("SELECT COALESCE(SUM(total_cents), 0) FROM store_orders WHERE status IN ('" . implode("','", self::PAID_STATUSES) . "') AND paid_at >= DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-01')")->fetchColumn();
+        // (2026-12-21) an order paid in parts counts what is paid of it (by the day each part came)
+        $paid = $this->pdo->query("SELECT COALESCE(SUM(CASE WHEN parts IS NULL THEN total_cents ELSE LEAST(paid_cents, total_cents) END), 0) FROM store_orders
+                                   WHERE (parts IS NULL AND status IN ('" . implode("','", self::PAID_STATUSES) . "')) OR (parts IS NOT NULL AND status <> 'cancelled')")->fetchColumn();
+        $month = (int) $this->pdo->query("SELECT COALESCE(SUM(total_cents), 0) FROM store_orders WHERE parts IS NULL AND status IN ('" . implode("','", self::PAID_STATUSES) . "') AND paid_at >= DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-01')")->fetchColumn()
+            + (int) $this->pdo->query("SELECT COALESCE(SUM(p.amount_cents), 0) FROM store_order_payments p JOIN store_orders o ON o.id = p.order_id
+                                       WHERE o.parts IS NOT NULL AND o.status <> 'cancelled' AND p.created_at >= DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-01')")->fetchColumn();
         return [['success' => true, 'statuses' => self::STATUSES, 'status_words' => self::STATUS_WORDS, 'counts' => $counts,
             'paid_total_cents' => (int) $paid, 'paid_this_month_cents' => (int) $month,
             'products' => (int) $this->pdo->query('SELECT COUNT(*) FROM store_products WHERE deleted_at IS NULL')->fetchColumn(),
@@ -3273,6 +3694,39 @@ final class Store
         if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true)) {
             return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: the customer pays it with the order.');
         }
+        // (owner 2026-12-21) paying in parts: a list of amounts (cents) adding up to the total; [] = in one go again
+        $newParts = null;
+        if (array_key_exists('parts', $body) && $body['parts'] !== null) {
+            $list = $body['parts'];
+            if (!is_array($list) || !self::isList($list)) {
+                return self::fail('The parts could not be read. Enter them again.');
+            }
+            $totalAfter = $fee !== null ? (int) $this->itemsSum((int) $order['id']) + $fee - (int) ($order['discount_cents'] ?? 0) : (int) $order['total_cents'];
+            if ($list === []) {
+                if (self::partsOf($order) !== null && self::paidSoFar($order) > 0) {
+                    return self::fail('Part of this order is paid already: keep the parts (you can change the amounts still to pay).');
+                }
+                $newParts = self::partsOf($order) === null ? null : [];
+            } else {
+                if (count($list) < 2 || count($list) > self::MAX_PARTS) {
+                    return self::fail('Split the payment into 2 to ' . self::MAX_PARTS . ' parts.');
+                }
+                foreach ($list as $part) {
+                    if (!is_int($part) || $part < 100 || $part % 100 !== 0) {
+                        return self::fail('Write each part in whole shillings, at least KSh 1.');
+                    }
+                }
+                if (array_sum($list) !== $totalAfter) {
+                    return self::fail('The parts add up to ' . self::money(array_sum($list)) . ' but the order is ' . self::money($totalAfter) . '. Make them add up to the total.');
+                }
+                if (in_array($status, ['pending_payment', 'requested', 'cancelled'], true)) {
+                    return self::fail('Choose "' . self::STATUS_WORDS['awaiting_payment'] . '" to send the customer the parts to pay.');
+                }
+                $newParts = $list === self::partsOf($order) ? null : $list;
+            }
+        } elseif ($fee !== null && self::partsOf($order) !== null) {
+            return self::fail('The total changes with the delivery fee: set the parts again so they add up to it.');
+        }
         $details = array_key_exists('payment_details', $body) && $body['payment_details'] !== null ? self::text($body['payment_details'], 2000) : null;
         if ($status === 'awaiting_payment' && ($details ?? (string) $order['payment_details']) === '') {
             return self::fail('Write the payment details the customer should use (for example the Paybill or Till number and the amount).');
@@ -3295,12 +3749,19 @@ final class Store
             $this->pdo->prepare('UPDATE store_orders SET payment_details = ? WHERE id = ?')->execute([$details === '' ? null : $details, $order['id']]);
         }
         if ($fee !== null) {
-            $sum = $this->pdo->prepare('SELECT COALESCE(SUM(line_total_cents), 0) FROM store_order_items WHERE order_id = ?');
-            $sum->execute([$order['id']]);
-            $newTotal = (int) $sum->fetchColumn() + $fee;
+            $newTotal = $this->itemsSum((int) $order['id']) + $fee - (int) ($order['discount_cents'] ?? 0);
             $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ? WHERE id = ?')->execute([$fee, $newTotal, $order['id']]);
             $feeWords = 'Last-mile delivery' . (($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ': ' . self::money($fee) . '. Total to pay: ' . self::money($newTotal) . '.';
             $note = $note === '' ? $feeWords : $note . "\n" . $feeWords;
+            $order = $this->orderByNumber((string) $order['number']);
+        }
+        if ($newParts !== null) {
+            $this->pdo->prepare('UPDATE store_orders SET parts = ? WHERE id = ?')->execute([$newParts === [] ? null : json_encode($newParts), $order['id']]);
+            $partsNote = $newParts === [] ? 'The order is paid in one go: ' . self::money((int) $order['total_cents']) . '.' : self::partsWords($newParts);
+            if ($newParts !== [] && self::paidSoFar($order) > 0) {
+                $partsNote .= ' Paid so far: ' . self::money(self::paidSoFar($order)) . '.';
+            }
+            $note = $note === '' ? $partsNote : $note . "\n" . $partsNote;
             $order = $this->orderByNumber((string) $order['number']);
         }
         if ($eta !== null) {
@@ -3313,10 +3774,23 @@ final class Store
             return [['success' => true, 'order' => $this->orderView($order, true), 'warnings' => []], 200];
         }
         $wasPaid = in_array($order['status'], self::PAID_STATUSES, true);
+        // (2026-12-21) paid in parts: "Paid" from the owner = the rest arrived (checked by the owner); the receipt lists it
+        $split = self::partsOf($order) !== null;
+        $ownerPaidRest = $split && $status === 'paid' && $order['status'] !== 'paid' && self::balanceOf($order) > 0;
+        if ($ownerPaidRest) {
+            $rest = self::balanceOf($order);
+            $this->pdo->prepare("INSERT INTO store_order_payments (order_id, amount_cents, method, reference, created_at) VALUES (?, ?, 'Confirmed by NexaPOS', '', UTC_TIMESTAMP())")->execute([$order['id'], $rest]);
+            $this->pdo->prepare('UPDATE store_orders SET paid_cents = paid_cents + ? WHERE id = ?')->execute([$rest, $order['id']]);
+            $note = trim($note . "\n" . 'The rest (' . self::money($rest) . ') was marked paid by the owner. Fully paid.');
+            $order = $this->orderByNumber((string) $order['number']);
+        }
         $warnings = $this->moveTo($order, $status, $note, true, $label);
         $order = $this->orderByNumber((string) $order['number']);
+        if ($split && self::balanceOf($order) > 0 && in_array($status, ['processing', 'shipped', 'delivered'], true)) {
+            $warnings[] = self::money(self::balanceOf($order)) . ' is still to be paid on this order.';
+        }
         $words = $label ?? (self::STATUS_WORDS[$status] ?? $status);
-        if (($body['notify'] ?? true) !== false && !$wasPaid && in_array($status, self::PAID_STATUSES, true)) {
+        if (($body['notify'] ?? true) !== false && ($split ? $ownerPaidRest : !$wasPaid && in_array($status, self::PAID_STATUSES, true))) {
             // the owner marked it paid (a payment they checked themselves): the customer gets the receipt
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
@@ -3325,7 +3799,10 @@ final class Store
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
             $text = 'Your order ' . $order['number'] . ' (' . self::money((int) $order['total_cents']) . "):\n\n" . $words . ($note !== '' ? "\n\n" . $note : '');
-            if ($status === 'awaiting_payment' && (string) $order['payment_details'] !== '') {
+            if ($split && self::balanceOf($order) > 0 && !in_array($status, ['cancelled', 'requested'], true)) {
+                $text .= "\n\nPay now: " . self::money(self::dueNow($order)) . ' (part ' . self::partNumber($order) . ' of ' . count(self::partsOf($order)) . '). Left to pay in all: ' . self::money(self::balanceOf($order)) . '.';
+            }
+            if (($status === 'awaiting_payment' || ($split && self::balanceOf($order) > 0 && $status !== 'cancelled')) && (string) $order['payment_details'] !== '') {
                 $text .= "\n\nHow to pay:\n" . $order['payment_details'];
             }
             if (($order['eta_date'] ?? null) !== null && $status !== 'delivered' && $status !== 'cancelled' && $eta === null) {
@@ -3335,6 +3812,13 @@ final class Store
             $this->mail((string) $c->fetchColumn(), 'NexaPOS order ' . $order['number'] . ': ' . $words, $text);
         }
         return [['success' => true, 'order' => $this->orderView($order, true), 'warnings' => $warnings], 200];
+    }
+
+    private function itemsSum(int $orderId): int
+    {
+        $sum = $this->pdo->prepare('SELECT COALESCE(SUM(line_total_cents), 0) FROM store_order_items WHERE order_id = ?');
+        $sum->execute([$orderId]);
+        return (int) $sum->fetchColumn();
     }
 
     /** @return array{0: array, 1: int} */
@@ -3687,7 +4171,8 @@ final class Store
         $rows = $this->pdo->query(
             "SELECT c.id, c.email, c.username, c.name, c.phone, c.town, c.created_at, c.last_seen_at,
                     (SELECT COUNT(*) FROM store_orders o WHERE o.customer_id = c.id) AS orders,
-                    (SELECT COALESCE(SUM(total_cents), 0) FROM store_orders o WHERE o.customer_id = c.id AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) AS paid_cents
+                    (SELECT COALESCE(SUM(CASE WHEN o.parts IS NULL THEN o.total_cents ELSE LEAST(o.paid_cents, o.total_cents) END), 0) FROM store_orders o WHERE o.customer_id = c.id
+                       AND ((o.parts IS NULL AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) OR (o.parts IS NOT NULL AND o.status <> 'cancelled'))) AS paid_cents
              FROM store_customers c ORDER BY c.id DESC LIMIT 1000"
         )->fetchAll(PDO::FETCH_ASSOC);
         return [['success' => true, 'customers' => array_map(static fn (array $c): array => [

@@ -108,6 +108,9 @@
   .dl-row input { margin: 0; }
   .dl-head { margin-bottom: 2px; }
   @media (max-width: 600px) { .dl-row { grid-template-columns: 1fr 1fr; } .dl-head { display: none; } }
+  .part-row { display: grid; grid-template-columns: 90px 180px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 480px; }
+  .part-row button { justify-self: start; }
+  .coupon-state { white-space: nowrap; }
   .opt-rows .cond-row { grid-template-columns: 140px 160px; }
   .opt-rows .past-row { grid-template-columns: 1.4fr 1fr 70px 110px auto; }
   @media (max-width: 600px) { .opt-rows .past-row { grid-template-columns: 1fr 1fr; } }
@@ -170,6 +173,7 @@
         <button type="button" data-tab="customers">Customers</button>
         <button type="button" data-tab="mpesa">Payments</button>
         <button type="button" data-tab="delivery">Delivery</button>
+        <button type="button" data-tab="coupons">Coupons</button>
       </div>
       <div class="row">
         <button id="refreshBtn" type="button" class="ghost">Refresh</button>
@@ -215,6 +219,25 @@
       <div id="deliveryRows"></div>
       <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
       <div class="msg" id="deliveryMsg"></div>
+    </section>
+
+    <section class="card" id="couponsPanel" hidden>
+      <h2>Coupons</h2>
+      <p class="muted small">Give one customer an amount off their next order. It is emailed to them and shown on their account. It works only on that customer's account (signed in as them), once, on an order of more than its amount. If that order is cancelled before anything is paid, they get the coupon back.</p>
+      <label for="couponAccount">Customer</label>
+      <select id="couponAccount"></select>
+      <div class="two">
+        <div><label for="couponAmount">Amount off (KSh)</label><input id="couponAmount" inputmode="numeric" maxlength="9" placeholder="For example 500" autocomplete="off"></div>
+        <div><label for="couponEnds">Last day it can be used (optional)</label><input id="couponEnds" type="date"></div>
+      </div>
+      <div class="two">
+        <div><label for="couponCode">Code (optional: leave empty for one made for you)</label><input id="couponCode" maxlength="20" autocomplete="off" placeholder="For example WANJIRU500"></div>
+        <div><label for="couponNote">Message with it (optional)</label><input id="couponNote" maxlength="300" autocomplete="off" placeholder="Thank you for shopping with us!"></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button id="couponSendBtn" type="button">Send the coupon</button></div>
+      <div class="msg" id="couponsMsg"></div>
+      <h3 style="margin:18px 0 6px;font-size:16px">Coupons sent</h3>
+      <div id="couponsList"></div>
     </section>
 
     <section class="card" id="mpesaPanel" hidden>
@@ -288,6 +311,15 @@
     <div id="deliveryFeeBox" hidden>
       <label for="orderDeliveryFee">Last-mile delivery fee in KSh (added to the total the customer pays)</label>
       <input id="orderDeliveryFee" inputmode="decimal" maxlength="12" placeholder="For example 500" style="max-width:220px">
+    </div>
+    <div id="partsBox" hidden>
+      <label class="check"><input type="checkbox" id="partsOn"> Let the customer pay in parts (a deposit now, the rest later)</label>
+      <div id="partsEditor" hidden>
+        <p class="muted small" style="margin:4px 0 8px">Write each part in KSh; the last part is the rest of the total. The customer is asked for one part at a time (M-Pesa prompt, till, QR code or Paystack) and gets a receipt for each payment. You can prepare and send the order after the first part.</p>
+        <div id="partsRows"></div>
+        <div class="row"><button id="addPartBtn" type="button" class="ghost">+ Add a part</button></div>
+        <p class="small" id="partsSum" style="margin:6px 0 0"></p>
+      </div>
     </div>
     <div id="orderMpesaBox" hidden>
       <label for="orderMpesaCode">Paid by M-Pesa but not matched? Type the M-Pesa code</label>
@@ -389,6 +421,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.3"></script>
+<script src="store.js?v=20261221.4"></script>
 </body>
 </html>
