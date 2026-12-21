@@ -135,6 +135,9 @@ r=$(cpost store_update_me '{"phone":"12345"}'); check "a bad phone: refused" "$r
 
 echo "=== an order request ==="
 r=$(get store_products); check "the shop lists the owner's delivery places" "$r" '"region":"Makueni","phone":100000,"laptop":75000'
+check "Kisii is added once at KSh 350 (owner 2026-12-21)" "$r" '"region":"Kisii","phone":35000,"laptop":null'
+check "...after the owner's places" "$r" '"region":"Mombasa","phone":null,"laptop":100000},{"region":"Kisii"'
+check "...only once" "$(sql "SELECT value FROM $DB.store_settings WHERE name = 'delivery_kisii_added'")" "1"
 check "...and the choice for other places" "$(jget "$r" delivery.other)" "Somewhere else"
 # the tests below deliver to "Testville", free, so their totals stay the items' prices (last-mile tests further down)
 r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}'); check "delivery places saved" "$(jget "$r" success)" "true"
@@ -194,6 +197,8 @@ r=$(cpost store_check_order "{\"number\":\"$N2\"}"); check "paid once Paystack s
 check "stock taken" "$(stock_of $P1)" "2"
 check "the owner is told about the money" "$(jget "$(mail_last owner@nexapos.test)" subject)" "Shop payment received: $N2"
 check "the customer gets a receipt" "$(jget "$(mail_last buyer@example.com)" subject)" "Receipt for your NexaPOS order $N2"
+H=$(jget "$(mail_last buyer@example.com)" html); check "...also as an HTML receipt (owner 2026-12-21)" "$H" "Follow your order</a>"
+check "...with its badge" "$H" ">PAID</span>"; check "...and the order number" "$H" "$N2"
 check "...saying how it was paid" "$(jget "$(mail_last buyer@example.com)" text)" "by Paystack ($REF2)"
 r=$(cpost store_check_order "{\"number\":\"$N2\"}"); check "checking again changes nothing" "$(stock_of $P1)" "2"
 r=$(cpost store_cancel_order "{\"number\":\"$N2\"}"); check "a paid order cannot be cancelled by the customer" "$r" "can no longer be cancelled"
@@ -443,6 +448,7 @@ r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Nairobi","phone
 r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"","phone":1,"laptop":1}]}'); check "a place without a name: refused" "$r" "a name"
 r=$(apost store_admin_save_delivery_fees '{"regions":[{"region":"Testville","phone":0,"laptop":0},{"region":"Nairobi","phone":35000,"laptop":75000},{"region":"Mombasa","phone":null,"laptop":100000}]}')
 r=$(get store_admin_delivery_fees); check "the admin fees need the admin" "$r" '"success":false'
+r=$(get store_products); check_not "...a Kisii the owner removed is not added back" "$r" '"region":"Kisii"'
 r=$(apost store_admin_save_product '{"name":"Test phone","price_cents":2000000,"stock":9,"category":"Phones"}'); DPH=$(jget "$r" id)
 r=$(apost store_admin_save_product '{"name":"Test laptop","price_cents":5000000,"stock":9,"category":"Laptops"}'); DLP=$(jget "$r" id)
 r=$(get store_product "id=$DLP"); check "a product in Laptops pays the laptop fees" "$(jget "$r" product.delivery_kind)" "laptop"
@@ -655,7 +661,15 @@ r=$(get store_product "id=$PH"); check "the review is a verified purchase" "$(jg
 check "...with the delivery day" "$(jget "$r" product.review_list.0.delivered_at)" "$PAST 12:00:00"
 check "...and the photo" "$(jget "$r" product.review_list.0.images)" "[$RP3]"
 check "...the username from the name given" "$(jget "$r" product.review_list.0.name)" "ot•••"
-r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "another past sale for the same buyer: same account" "$(sql "SELECT COUNT(*) FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")" "1"
+# (owner 2026-12-21: "I emailed a client twice the same review request and now store.html records that as 2 orders")
+r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "the same sale recorded again: refused" "$r" "already recorded as order $NP"
+check "...names it" "$(jget "$r" duplicate_of)" "$NP"; check "...tells how to email the buyer again" "$r" "Send the review email again"
+check "...nothing was saved" "$(sql "SELECT COUNT(*) FROM $DB.store_orders o JOIN $DB.store_customers c ON c.id = o.customer_id WHERE c.email = 'oldbuyer@example.com'")" "1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"again\":true,\"items\":$PITEMS}"); NAG=$(jget "$r" order.number)
+check "...unless the owner says it is another sale" "$(jget "$r" success)" "true"
+check "another past sale for the same buyer: same account" "$(sql "SELECT COUNT(*) FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")" "1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":[{\"product_id\":$PH,\"details\":\"256GB Mint\",\"quantity\":2,\"price_cents\":3900000}]}")
+check "...another quantity is another sale" "$(jget "$r" success)" "true"; NQ2=$(jget "$r" order.number)
 echo "--- (owner 2026-12-21) the review email again, in the new look, once, for sales recorded before it"
 OLDCOUNT=$(mail_count oldbuyer@example.com)
 r=$(apost store_admin_record_past_sale "{\"email\":\"resend.buyer@example.com\",\"name\":\"Wanjiru Kamau\",\"delivered_on\":\"$PAST\",\"items\":$PITEMS}"); NRS=$(jget "$r" order.number)
@@ -674,6 +688,39 @@ check "...not a sale recorded after the new look came (the owner unticked the em
 aget store_admin_orders >/dev/null; aget store_admin_reviews >/dev/null; get store_products >/dev/null
 check "...only once" "$(mail_count resend.buyer@example.com)" "2"
 check "...and then it is finished" "$(sql "SELECT value FROM $DB.store_settings WHERE name = 'review_resend_done'")" "1"
+echo "--- (owner 2026-12-21) a customer's page: their orders; copies deleted; the review email again; search"
+CID=$(sql "SELECT id FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")
+r=$(aget store_admin_customers); check "the customers list gives each one's id" "$r" "\"id\":$CID,"
+check "...how many orders were outside the shop" "$r" "\"id\":$CID,\"outside_orders\":3,\"requests\":0"
+r=$(aget store_admin_orders "status=&customer=$CID"); check "one customer's orders" "$(echo "$r" | grep -o '"customer":{"email":"[^"]*"' | sort -u)" '"customer":{"email":"oldbuyer@example.com"'
+check "...all three" "$(echo "$r" | grep -o '"customer_id":' | wc -l | tr -d ' ')" "3"
+check "...each saying when the review email went out" "$(jget "$r" orders.2.review_mail_at)" "20"
+check "...and whose it is" "$(jget "$r" orders.0.customer_id)" "$CID"
+r=$(aget store_admin_orders "status=&customer=abc"); check "a bad customer id: just ignored" "${r:0:15}" '{"success":true'
+r=$(aget store_admin_orders "status=manual"); check "the sales recorded by hand, delivered ones too" "$r" "\"number\":\"$NP\""
+check "...only those" "$(echo "$r" | grep -o '"payment":"[a-z]*"' | sort -u)" '"payment":"manual"'
+r=$(aget store_admin_orders "status=&q=Flip5%20(256GB"); check "orders found by what was bought" "$r" "\"number\":\"$NP\""
+r=$(aget store_admin_orders "status=&q=Otieno"); check "...and by the account's name" "$r" "\"number\":\"$NP\""
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$N2\"}"); check "an online order cannot be deleted" "$r" "Only sales you recorded by hand"
+r=$(curl -s -X POST "$LI?action=store_admin_delete_recorded_sale" -H "Content-Type: application/json" -d "{\"number\":\"$NAG\"}"); check "only the owner deletes a sale" "$r" "admin secret"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NAG\"}"); check "the copy is deleted" "$(jget "$r" deleted)" "$NAG"
+check "...gone, with its items and updates" "$(sql "SELECT (SELECT COUNT(*) FROM $DB.store_orders WHERE number = '$NAG') + (SELECT COUNT(*) FROM $DB.store_order_items i LEFT JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.id IS NULL) + (SELECT COUNT(*) FROM $DB.store_order_events e LEFT JOIN $DB.store_orders o ON o.id = e.order_id WHERE o.id IS NULL)")" "0"
+check "...the first sale stays" "$(sql "SELECT COUNT(*) FROM $DB.store_orders WHERE number IN ('$NP', '$NQ2')")" "2"
+check "...the buyer's review stays" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com' AND r.auto = 0")" "1"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NAG\"}"); check "...deleting it again: not found" "$r" "Order not found"
+CP1=$(jget "$(apost store_admin_upload_image "{\"data\":\"$PNG\"}")" id)
+r=$(apost store_admin_record_past_sale "{\"email\":\"copy.photo@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":[{\"product_id\":$PH,\"quantity\":1,\"price_cents\":100000,\"photos\":[$CP1]}]}"); NCP=$(jget "$r" order.number)
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NCP\"}"); check "a deleted sale's photos go with it" "$(jget "$r" success):$(sql "SELECT COUNT(*) FROM $DB.store_images WHERE id = $CP1")" "true:0"
+r=$(apost store_admin_resend_review "{\"number\":\"$NRW\"}"); check "the review email again: only for delivered orders" "$r" "for delivered orders"
+sql "UPDATE $DB.store_orders SET review_mail_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR) WHERE number = '$NP'"
+r=$(apost store_admin_resend_review "{\"number\":\"$NP\"}"); check "...nothing to ask when the buyer reviewed it all" "$r" "already reviewed everything"
+r=$(apost store_admin_resend_review "{\"number\":\"$NRS\"}"); check "...not twice in 10 minutes" "$r" "less than 10 minutes ago"
+sql "UPDATE $DB.store_orders SET review_mail_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR) WHERE number = '$NRS'"
+RC=$(mail_count resend.buyer@example.com)
+r=$(apost store_admin_resend_review "{\"number\":\"$NRS\"}"); check "...sent again when the owner asks" "$(jget "$r" message)" "sent again to resend.buyer@example.com"
+check "...one more email" "$(mail_count resend.buyer@example.com)" "$((RC + 1))"; check "...the new look" "$(jget "$(mail_last resend.buyer@example.com)" html)" "Write your review</a>"
+check "...the order says when" "$(jget "$r" order.review_mail_at)" "20"
+r=$(curl -s -X POST "$LI?action=store_admin_resend_review" -H "Content-Type: application/json" -d "{\"number\":\"$NRS\"}"); check "...only the owner" "$r" "admin secret"
 echo "--- moving a past sale to the account the buyer made"
 r=$(apost store_admin_record_past_sale "{\"email\":\"typo.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NL=$(jget "$r" order.number)
 B5="browser5-$TS-abcdefgh"
@@ -1045,6 +1092,7 @@ check "...not counted as fully paid" "$(sql "SELECT IFNULL(paid_at,'none') FROM 
 check "...the stock is held" "$(sql "SELECT stock_taken FROM $DB.store_orders WHERE number='$NP'")" "1"
 M=$(mail_last parts@example.com); check "the customer gets a receipt for the part" "$(jget "$M" subject)" "Receipt for your NexaPOS order $NP (part payment)"
 check "...listing the payment" "$(jget "$M" text)" "Payment 1: KSh 15,000 by M-Pesa (TPT1PART01)"; check "...and what is left" "$(jget "$M" text)" "Left to pay: KSh 25,000"
+check "...the HTML receipt says part paid" "$(jget "$M" html)" ">PART PAID</span>"; check "...and what is left" "$(jget "$M" html)" "KSh 25,000"
 check "...and the coupon" "$(jget "$M" text)" "Coupon $CP: -KSh 5,000"
 check "the account shows part 2 due" "$(part_info $NP due_now_cents)" "2500000"; check "...the receipt so far" "$(part_info $NP receipt.balance_cents)" "2500000"
 check "...it can no longer be cancelled" "$(part_info $NP can_cancel)" "false"
