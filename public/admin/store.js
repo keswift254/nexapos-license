@@ -43,6 +43,9 @@ const TEMPLATES = [
   ['Delivered - thank you', 'delivered', 'Your order was delivered. Thank you for shopping with NexaPOS!'],
 ];
 
+// (owner 2026-12-21) statuses of an order that is paid
+const PAID = ['paid', 'processing', 'shipped', 'delivered'];
+
 // ---- small helpers -----------------------------------------------------------------------------------------------------
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -173,6 +176,8 @@ function fillOrderFilter() {
   const select = document.getElementById('orderFilter');
   select.appendChild(el('option', { value: 'open', text: 'Open orders (not delivered or cancelled)' }));
   select.appendChild(el('option', { value: '', text: 'All orders' }));
+  // (owner 2026-12-21) sales recorded by hand are saved as delivered, so "Open orders" never shows them
+  select.appendChild(el('option', { value: 'manual', text: 'Recorded by you (sales outside the shop)' }));
   for (const s of STATUS_ORDER) select.appendChild(el('option', { value: s, text: STATUS_LABEL[s] }));
   const status = document.getElementById('orderStatus');
   for (const s of STATUS_ORDER) status.appendChild(el('option', { value: s, text: STATUS_LABEL[s] }));
@@ -186,6 +191,7 @@ async function loadOrders() {
   clear(list);
   if (data.orders.length === 0) { list.appendChild(el('div', { class: 'empty', text: 'No orders here.' })); return; }
   const body = el('tbody');
+  const copies = copiesOf(data.orders);
   for (const o of data.orders) {
     const items = o.items.map((i) => i.quantity + ' × ' + i.name).join(', ');
     body.appendChild(el('tr', { class: 'click', 'data-order': o.number, tabindex: '0' }, [
@@ -193,7 +199,8 @@ async function loadOrders() {
       el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.has_account === false ? 'No account yet' : o.customer.email })]),
       el('td', { class: 'hide-small', text: items }),
       el('td', {}, [el('div', { text: money(o.total_cents) }), o.parts ? el('div', { class: 'muted small', text: o.balance_cents > 0 ? 'In parts · ' + money(o.paid_cents) + ' paid' : 'In parts · fully paid' }) : null]),
-      el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by hand' : 'Request') })]),
+      el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by hand' : 'Request') }),
+        copies[o.number] ? el('div', { class: 'small', style: 'color:var(--danger)', text: 'Copy of ' + copies[o.number] + '?' }) : null]),
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Order', 'Customer', 'Items', 'Total', 'Status'].map((h, i) => el('th', { class: i === 2 ? 'hide-small' : null, text: h })))]), body]));
@@ -201,7 +208,7 @@ async function loadOrders() {
 }
 
 function openOrder(number) {
-  const order = (document.getElementById('ordersList')._orders || []).find((o) => o.number === number);
+  const order = (document.getElementById('ordersList')._orders || []).concat(customerOrders).find((o) => o.number === number);
   if (!order) return;
   drawOrder(order);
   say('orderMsg', '', '');
@@ -214,8 +221,17 @@ function drawOrder(o) {
   currentOrder = o;
   document.getElementById('orderTitle').textContent = 'Order ' + o.number;
   const box = clear(document.getElementById('orderBody'));
-  box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: 'Placed ' + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : 'Order request') + (o.paid_at ? ' · paid ' + when(o.paid_at) : '') })]));
-  if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account.' }));
+  box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: (o.payment === 'manual' ? 'Recorded by you (a sale outside the shop), dated ' : 'Placed ') + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'paid outside the shop' : 'Order request')) + (o.paid_at && o.payment !== 'manual' ? ' · paid ' + when(o.paid_at) : '') })]));
+  if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account. Not selling it? Press "Cancel this request".' }));
+  if (o.can_cancel) box.appendChild(el('div', { class: 'row', style: 'margin:4px 0 10px' }, [el('button', { type: 'button', class: 'danger', 'data-cancel-order': o.number, text: o.status === 'requested' ? 'Cancel this request' : 'Cancel this order' })]));
+  if (o.payment === 'manual' || o.review_mail_at) box.appendChild(el('div', { class: 'muted small', style: 'margin-bottom:8px', text: reviewMailWords(o) }));
+  // (owner 2026-12-21) email the review request again (never record the sale twice for it); delete a sale recorded by mistake
+  const extra = [];
+  if (o.status === 'delivered' && o.has_account !== false) extra.push(el('button', { type: 'button', class: 'ghost small', 'data-resend-review': o.number, text: 'Send the review email again' }));
+  if (o.payment === 'manual') extra.push(el('button', { type: 'button', class: 'danger small', 'data-delete-sale': o.number, text: 'Delete this recorded sale' }));
+  if (extra.length) box.appendChild(el('div', { class: 'row', style: 'margin:0 0 10px' }, extra));
+  // (owner 2026-12-21) the customer paid for the items while the fee was still to confirm: the fee is invoiced
+  if (o.delivery_fee_pending && PAID.includes(o.status) && !o.parts) box.appendChild(el('div', { class: 'warn-box', text: 'The customer paid for the items. Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below and save: they get an invoice for it and pay it on their order. Write 0 if delivery is free.' }));
   if (o.delivery_fee_pending && ['requested', 'awaiting_payment'].includes(o.status)) box.appendChild(el('div', { class: 'warn-box', text: 'Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below before you confirm: it is added to what the customer pays.' }));
   for (const i of o.items) {
     box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
@@ -273,7 +289,7 @@ function drawOrder(o) {
   document.getElementById('orderTemplate').value = '';
   document.getElementById('orderMpesaBox').hidden = !(['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status) || (o.parts && o.balance_cents > 0));
   // the delivery fee can be written (or changed) until the customer pays
-  document.getElementById('deliveryFeeBox').hidden = !['requested', 'awaiting_payment'].includes(o.status);
+  document.getElementById('deliveryFeeBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.delivery_fee_pending && PAID.includes(o.status) && !o.parts));
   document.getElementById('orderDeliveryFee').value = o.delivery_fee_cents === null || o.delivery_fee_cents === undefined ? '' : String(o.delivery_fee_cents / 100);
   // (2026-12-21) paying in parts: set when confirming, changed while something is left to pay
   document.getElementById('partsBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.parts && o.balance_cents > 0 && o.status !== 'cancelled'));
@@ -400,7 +416,7 @@ async function saveOrder() {
     if (fee !== null) {
       if (fee !== currentOrder.delivery_fee_cents) body.delivery_fee_cents = fee;
     } else if (currentOrder.delivery_fee_pending && !['requested', 'cancelled'].includes(status)) {
-      say('orderMsg', 'err', 'Write the last-mile delivery fee first: the customer pays it with the order.');
+      say('orderMsg', 'err', PAID.includes(currentOrder.status) ? 'Write the last-mile delivery fee first: the customer gets an invoice for it (write 0 if it is free).' : 'Write the last-mile delivery fee first: the customer pays it with the order.');
       return;
     }
   }
@@ -637,7 +653,7 @@ async function loadProducts() {
   if (products.length === 0) { list.appendChild(el('div', { class: 'empty', text: 'No products yet. Add your first one.' })); return; }
   const body = el('tbody');
   for (const p of products) {
-    body.appendChild(el('tr', {}, [
+    body.appendChild(el('tr', { 'data-search': [p.description || '', p.category || '', p.status === 'active' ? 'shown' : 'hidden', Object.values(p.options || {}).flat().map((c) => (c && c.label) || '').join(' ')].join(' ') }, [
       el('td', {}, [p.images.length ? el('img', { class: 'thumb', src: imageUrl(p.images[0]), alt: '' }) : el('span', { class: 'thumb' })]),
       el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + (p.shipping_time ? ' · ships: ' + p.shipping_time : '') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') }),
         el('div', { class: 'show-small' }, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')])]),   // (phone: the Shop column is hidden)
@@ -654,6 +670,7 @@ async function loadProducts() {
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['', 'Product', 'Price', 'Stock', 'Shop', ''].map((h) => el('th', { class: h === 'Shop' ? 'hide-small' : null, text: h })))]), body]));
+  filterList('productsList', 'productsSearch');
 }
 
 function chatText(p) {
@@ -1136,6 +1153,7 @@ async function loadReviews() {
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Product', 'Stars', 'Review', 'Shop', ''].map((h) => el('th', { text: h })))]), body]));
+  filterList('reviewsList', 'reviewsSearch');
 }
 
 async function reviewAction(id, what) {
@@ -1145,18 +1163,156 @@ async function reviewAction(id, what) {
   loadReviews();
 }
 
+// ---- one customer's page (owner 2026-12-21: "click ... and see how many orders they have made ... cancel order requests ...
+// orders made outside the shop that I've emailed the users make them show") ------------------------------------------------
+let customerOrders = [];
+let openCustomerId = null;
+
+function reviewMailWords(o) {
+  if (o.review_mail_at) return 'Review email sent ' + when(o.review_mail_at) + '.';
+  if (o.payment !== 'manual') return '';
+  if (o.has_account === false) return 'No email yet: attach the sale to the buyer\'s account once they sign up.';
+  if (o.status !== 'delivered') return 'The review email goes when you mark it delivered.';
+  return 'No review email sent (you unticked it, or the buyer had already reviewed it).';
+}
+
+async function openCustomer(id) {
+  const c = (document.getElementById('customersList')._customers || []).find((x) => x.id === id);
+  if (!c) return;
+  openCustomerId = id;
+  document.getElementById('customerTitle').textContent = c.name || c.email;
+  const head = clear(document.getElementById('customerHead'));
+  head.appendChild(el('div', { class: 'pre', text: [c.email, [c.phone, c.town].filter(Boolean).join(' · '), (c.username ? 'Username ' + c.username + ' · ' : '') + 'Joined ' + when(c.created_at) + (c.last_seen_at ? ' · last seen ' + when(c.last_seen_at) : ' · has not signed in yet')].filter(Boolean).join('\n') }));
+  head.appendChild(el('div', { class: 'row', style: 'margin-top:10px' }, [el('button', { type: 'button', class: 'ghost', 'data-coupon-for': c.email, text: 'Give a coupon' })]));
+  say('customerMsg', '', '');
+  document.getElementById('customerDialog').showModal();
+  await loadCustomerOrders();
+}
+
+async function loadCustomerOrders() {
+  const box = clear(document.getElementById('customerOrders'));
+  const stats = clear(document.getElementById('customerStats'));
+  box.appendChild(el('p', { class: 'muted small', text: 'Loading the orders...' }));
+  const data = await api('store_admin_orders', undefined, { status: '', customer: String(openCustomerId) });
+  clear(box);
+  if (!data.success) { say('customerMsg', 'err', data.message || 'The orders could not be loaded.'); return; }
+  customerOrders = data.orders;
+  const paid = data.orders.reduce((sum, o) => sum + (o.status === 'cancelled' ? 0 : (o.paid_cents || 0)), 0);
+  const outside = data.orders.filter((o) => o.payment === 'manual').length;
+  const requests = data.orders.filter((o) => o.status === 'requested').length;
+  const cancelled = data.orders.filter((o) => o.status === 'cancelled').length;
+  [[String(data.orders.length), data.orders.length === 1 ? 'Order' : 'Orders'], [String(outside), 'Outside the shop'], [String(requests), requests === 1 ? 'Request to confirm' : 'Requests to confirm'], [money(paid), 'Paid'], [String(cancelled), 'Cancelled']]
+    .forEach((s) => stats.appendChild(el('div', { class: 'cust-stat' }, [el('strong', { text: s[0] }), el('span', { class: 'muted small', text: s[1] })])));
+  if (data.orders.length === 0) { box.appendChild(el('div', { class: 'empty', text: 'No orders yet.' })); return; }
+  const copies = copiesOf(data.orders);
+  if (Object.keys(copies).length) say('customerMsg', 'err', Object.keys(copies).length === 1 ? 'One sale is recorded twice: delete the copy below.' : Object.keys(copies).length + ' sales are recorded twice: delete the copies below.');
+  for (const o of data.orders) {
+    box.appendChild(el('div', { class: 'cust-order click', 'data-order': o.number, tabindex: '0', title: 'Open order ' + o.number }, [
+      el('div', { class: 'cust-order-top' }, [el('strong', { text: o.number }), pill(o.status, o.status_label || undefined), el('strong', { class: 'cust-total', text: money(o.total_cents) })]),
+      el('div', { class: 'muted small', text: when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by you (outside the shop)' : 'Order request')) }),
+      el('div', { class: 'small', text: o.items.map((i) => i.quantity + ' × ' + i.name).join(', ') }),
+      reviewMailWords(o) ? el('div', { class: 'muted small', text: reviewMailWords(o) }) : null,
+      copies[o.number] ? el('div', { class: 'warn-box', style: 'margin:4px 0 0' }, ['Looks like a copy of ' + copies[o.number] + ' (same day, items and price). ',
+        el('button', { type: 'button', class: 'danger small', 'data-delete-sale': o.number, text: 'Delete this copy' })]) : null,
+      o.can_cancel ? el('div', { class: 'row', style: 'margin-top:6px' }, [el('button', { type: 'button', class: 'danger small', 'data-cancel-order': o.number, text: o.status === 'requested' ? 'Cancel this request' : 'Cancel this order' })]) : null,
+    ]));
+  }
+}
+
+/** Cancel an order request (or an unpaid order) from its row or its page: the customer is emailed, the stock goes back. */
+async function cancelOrder(number) {
+  const o = (document.getElementById('ordersList')._orders || []).concat(customerOrders).find((x) => x.number === number) || (currentOrder && currentOrder.number === number ? currentOrder : null);
+  if (!o) return;
+  if (!confirm('Cancel ' + (o.status === 'requested' ? 'the order request ' : 'order ') + number + ' (' + money(o.total_cents) + ')?\n\nThe customer is emailed that it was cancelled.')) return;
+  const dialogOpen = document.getElementById('orderDialog').open && currentOrder && currentOrder.number === number;
+  const where = dialogOpen ? 'orderMsg' : (document.getElementById('customerDialog').open ? 'customerMsg' : 'ordersMsg');
+  say(where, '', 'Cancelling...');
+  const data = await api('store_admin_update_order', { number, status: 'cancelled', note: '', notify: true });
+  if (!data.success) { say(where, 'err', data.message || 'It could not be cancelled.'); return; }
+  if (dialogOpen) drawOrder(data.order);
+  say(where, 'ok', 'Order ' + number + ' cancelled - the customer was emailed.');
+  if (document.getElementById('customerDialog').open) loadCustomerOrders();
+  loadOrders();
+  refreshOverview();
+}
+
+/** (owner 2026-12-21) Delete a sale recorded by hand (a copy made by mistake). */
+async function deleteRecordedSale(number) {
+  const o = (document.getElementById('ordersList')._orders || []).concat(customerOrders).find((x) => x.number === number) || (currentOrder && currentOrder.number === number ? currentOrder : null);
+  if (!o) return;
+  if (!confirm('Delete the recorded sale ' + number + ' (' + money(o.total_cents) + ', ' + o.items.map((i) => i.quantity + ' × ' + i.name).join(', ') + ') for good?\n\nIt disappears from the orders and from the buyer\'s account. Their reviews stay. This cannot be undone.')) return;
+  const dialogOpen = document.getElementById('orderDialog').open && currentOrder && currentOrder.number === number;
+  const data = await api('store_admin_delete_recorded_sale', { number });
+  const where = dialogOpen ? 'orderMsg' : (document.getElementById('customerDialog').open ? 'customerMsg' : 'ordersMsg');
+  if (!data.success) { say(where, 'err', data.message || 'It could not be deleted.'); return; }
+  if (dialogOpen) document.getElementById('orderDialog').close();
+  if (document.getElementById('customerDialog').open) { await loadCustomerOrders(); say('customerMsg', 'ok', 'Sale ' + number + ' deleted.'); }
+  else say('ordersMsg', 'ok', 'Sale ' + number + ' deleted.');
+  loadOrders();
+  if (tab === 'customers') loadCustomers();
+  refreshOverview();
+}
+
+/** (owner 2026-12-21) The review email again, for a delivered order. */
+async function resendReview(number, button) {
+  if (!confirm('Email the buyer of ' + number + ' the review request again?')) return;
+  const where = document.getElementById('orderDialog').open && currentOrder && currentOrder.number === number ? 'orderMsg' : 'customerMsg';
+  button.disabled = true;
+  const data = await api('store_admin_resend_review', { number });
+  button.disabled = false;
+  if (!data.success) { say(where, 'err', data.message || 'It could not be sent.'); return; }
+  if (where === 'orderMsg') drawOrder(data.order);
+  say(where, 'ok', data.message);
+  if (document.getElementById('customerDialog').open) loadCustomerOrders();
+}
+
+// ---- search in the lists (owner 2026-12-21: "add search in store html") ------------------------------------------------
+/** Shows only the rows of a list that hold every word typed (any order, any case); the count says how many match. */
+function filterList(listId, inputId) {
+  const words = document.getElementById(inputId).value.toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = document.querySelectorAll('#' + listId + ' tbody tr');
+  let shown = 0;
+  for (const row of rows) {
+    const text = (row.textContent + ' ' + (row.dataset.search || '')).toLowerCase();
+    const hit = words.every((w) => text.includes(w));
+    row.hidden = !hit;
+    if (hit) shown++;
+  }
+  const list = document.getElementById(listId);
+  let note = list.querySelector('.search-none');
+  if (words.length && rows.length && shown === 0) {
+    if (!note) list.appendChild(el('div', { class: 'empty search-none', text: 'Nothing matches "' + document.getElementById(inputId).value.trim() + '".' }));
+    else note.textContent = 'Nothing matches "' + document.getElementById(inputId).value.trim() + '".';
+  } else if (note) note.remove();
+}
+
+/** Sales recorded by hand that look like copies of an earlier one (same day, total and items): number -> the first one's number. */
+function copiesOf(orders) {
+  const seen = {};
+  const copies = {};
+  for (const o of orders.slice().reverse()) {   // oldest first: the first one is the sale, the later ones the copies
+    if (o.payment !== 'manual') continue;
+    const key = o.created_at + '|' + o.total_cents + '|' + o.items.map((i) => i.product_id + ':' + i.name + ':' + i.quantity + ':' + i.unit_price_cents).sort().join(',');
+    if (seen[key]) copies[o.number] = seen[key]; else seen[key] = o.number;
+  }
+  return copies;
+}
+
 async function loadCustomers() {
   const list = clear(document.getElementById('customersList'));
   const data = await api('store_admin_customers');
   if (!data.success) { say('customersMsg', 'err', data.message); return; }
   if (data.customers.length === 0) { list.appendChild(el('div', { class: 'empty', text: 'No customers yet.' })); return; }
   const body = el('tbody');
+  list._customers = data.customers;
   for (const c of data.customers) {
-    body.appendChild(el('tr', {}, [
+    // (owner 2026-12-21) a customer opens their own page: their orders (also the sales recorded by hand), cancel a request
+    body.appendChild(el('tr', { class: 'click', 'data-customer': c.id, tabindex: '0', title: 'Open ' + (c.name || c.email), 'data-search': [c.username, c.phone, c.town].filter(Boolean).join(' ') }, [
       el('td', {}, [el('strong', { text: c.name || '(no name yet)' }), el('div', { class: 'muted small', text: c.email }),
+        c.requests > 0 ? el('div', {}, [pill('requested', c.requests === 1 ? '1 request to confirm' : c.requests + ' requests to confirm')]) : null,
         el('div', { class: 'show-small muted small', text: [c.phone, c.town].filter(Boolean).join(' · ') })]),   // (phone: that column is hidden)
       el('td', { class: 'hide-small', text: [c.phone, c.town].filter(Boolean).join(' · ') }),
-      el('td', { text: String(c.orders) }),
+      el('td', {}, [el('div', { text: String(c.orders) }), c.outside_orders > 0 ? el('div', { class: 'muted small', text: c.outside_orders + ' outside the shop' }) : null]),
       el('td', { text: money(c.paid_cents) }),
       el('td', { class: 'hide-small muted small', text: 'Joined ' + when(c.created_at) + (c.last_seen_at ? '\nLast seen ' + when(c.last_seen_at) : '') }),
       el('td', {}, [el('button', { type: 'button', class: 'ghost', 'data-coupon-for': c.email, text: 'Give a coupon' })]),
@@ -1164,6 +1320,7 @@ async function loadCustomers() {
   }
   // (the 5th column, joined / last seen, is hidden on a phone: its heading too, so the columns stay in line)
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', '', ''].map((h, i) => el('th', { class: i === 1 || i === 4 ? 'hide-small' : null, text: h })))]), body]));
+  filterList('customersList', 'customersSearch');
 }
 
 // ---- sales made before the online shop ------------------------------------------------------------------------------------------
@@ -1305,7 +1462,13 @@ async function savePastSale() {
   const button = document.getElementById('pastSaveBtn');
   button.disabled = true;
   say('pastMsg', '', 'Saving...');
-  const data = await api('store_admin_record_past_sale', body);
+  let data = await api('store_admin_record_past_sale', body);
+  // (owner 2026-12-21) the same sale again (same buyer, day, items, prices): saved only if the owner says it is another sale
+  if (!data.success && data.duplicate_of) {
+    if (!confirm(data.message + '\n\nRecord it again as ANOTHER sale?')) { button.disabled = false; say('pastMsg', 'err', data.message); return; }
+    body.again = true;
+    data = await api('store_admin_record_past_sale', body);
+  }
   button.disabled = false;
   if (!data.success) { say('pastMsg', 'err', data.message || 'It could not be saved.'); return; }
   document.getElementById('pastDialog').close();
@@ -1542,6 +1705,10 @@ async function checkMpesa() {
   on('orderFilter', 'change', function (event) { loadOrders(); });
   on('orderSearch', 'input', function (event) { clearTimeout(searchTimer); searchTimer = setTimeout(loadOrders, 300); });
   on('orderDialogClose', 'click', function (event) { document.getElementById('orderDialog').close(); });
+  on('customerDialogClose', 'click', function (event) { document.getElementById('customerDialog').close(); });
+  on('productsSearch', 'input', function (event) { filterList('productsList', 'productsSearch'); });
+  on('reviewsSearch', 'input', function (event) { filterList('reviewsList', 'reviewsSearch'); });
+  on('customersSearch', 'input', function (event) { filterList('customersList', 'customersSearch'); });
   on('orderStatus', 'change', function (event) { stageChanged(); });
   on('orderSaveBtn', 'click', function (event) { saveOrder(); });
   on('addProductBtn', 'click', function (event) { openProduct(null); });
@@ -1596,7 +1763,13 @@ async function checkMpesa() {
       showTab('orders');
       return;
     }
-    const orderRow = event.target.closest('tr[data-order]');
+    const cancel = event.target.closest('[data-cancel-order]');
+    if (cancel) { cancelOrder(cancel.dataset.cancelOrder); return; }
+    const delSale = event.target.closest('[data-delete-sale]');
+    if (delSale) { deleteRecordedSale(delSale.dataset.deleteSale); return; }
+    const resend = event.target.closest('[data-resend-review]');
+    if (resend) { resendReview(resend.dataset.resendReview, resend); return; }
+    const orderRow = event.target.closest('[data-order]');
     if (orderRow) { openOrder(orderRow.dataset.order); return; }
     const edit = event.target.closest('[data-edit-product]');
     if (edit) { openProduct(Number(edit.dataset.editProduct)); return; }
@@ -1613,13 +1786,19 @@ async function checkMpesa() {
     const couponFor = event.target.closest('[data-coupon-for]');
     if (couponFor) { tab = 'coupons'; for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === 'coupons');
       for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery', 'coupons']) document.getElementById(panel + 'Panel').hidden = panel !== 'coupons';
+      document.getElementById('customerDialog').close();
       loadCoupons(couponFor.dataset.couponFor); return; }
+    const customerRow = event.target.closest('tr[data-customer]');
+    if (customerRow) { openCustomer(Number(customerRow.dataset.customer)); return; }
     const review = event.target.closest('[data-review]');
     if (review) reviewAction(Number(review.dataset.review), review.dataset.do);
   });
   document.addEventListener('keydown', function (event) {
-    const orderRow = event.target.closest && event.target.closest('tr[data-order]');
-    if (orderRow && event.key === 'Enter') openOrder(orderRow.dataset.order);
+    if (event.key !== 'Enter' || !event.target.closest || event.target.closest('button')) return;
+    const orderRow = event.target.closest('[data-order]');
+    if (orderRow) { openOrder(orderRow.dataset.order); return; }
+    const customerRow = event.target.closest('tr[data-customer]');
+    if (customerRow) openCustomer(Number(customerRow.dataset.customer));
   });
 })();
 

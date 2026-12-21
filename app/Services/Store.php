@@ -87,6 +87,13 @@ final class Store
         return is_array($parts) && count($parts) >= 2 ? array_map('intval', array_values($parts)) : null;
     }
 
+    /** (owner 2026-12-21) The customer paid for the items while the delivery fee was still to confirm: it is invoiced later. */
+    private static function feeAfterPaying(array $order): bool
+    {
+        return ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null
+            && ($order['parts'] ?? null) === null && in_array($order['status'], self::PAID_STATUSES, true);
+    }
+
     private static function paidSoFar(array $order): int
     {
         return (int) ($order['paid_cents'] ?? 0);
@@ -1636,9 +1643,8 @@ final class Store
         if ($problem !== null) {
             return self::fail($problem);
         }
-        if ($fee === null && $method !== 'request') {
-            return self::fail('We confirm the delivery fee to ' . ($region === self::OTHER_REGION ? 'your place' : $region) . ' with you first: send an order request.');
-        }
+        // (owner 2026-12-21) a delivery fee still to confirm no longer stops paying now: the customer pays for the items, and
+        // when the owner sets the fee they get an invoice for it (it becomes the second part of the order, see adminUpdateOrder)
         $total += $fee ?? 0;
         // (owner 2026-12-21) a coupon the owner gave this customer: its amount comes off the order
         $coupon = null;
@@ -1820,6 +1826,9 @@ final class Store
             $customer = $c->fetch(PDO::FETCH_ASSOC) ?: ['email' => '', 'name' => '', 'phone' => ''];
             $view['customer'] = ['email' => (string) $customer['email'], 'name' => (string) $customer['name'], 'phone' => (string) $customer['phone']];
             $view['has_account'] = $order['customer_id'] !== null;
+            $view['customer_id'] = $order['customer_id'] === null ? null : (int) $order['customer_id'];
+            // (2026-12-21) when the review email went out (sales recorded by hand, and delivered orders); null = not (yet)
+            $view['review_mail_at'] = ($order['review_mail_at'] ?? null) === null ? null : (string) $order['review_mail_at'];
             $view['stock_taken'] = (int) $order['stock_taken'] === 1;
             $p = $this->pdo->prepare('SELECT reference, amount_minor, status, paystack_status, created_at, paid_at FROM store_payments WHERE order_id = ? ORDER BY id');
             $p->execute([$order['id']]);
@@ -2174,9 +2183,40 @@ final class Store
     /** The owner's regions and fees: [['region' => 'Nairobi', 'phone' => 35000, 'laptop' => 75000], ...]; null = confirm first. */
     private function deliveryFees(): array
     {
+        $this->addKisiiOnce();
         $raw = $this->setting('delivery_fees');
         $list = $raw === null ? null : json_decode($raw, true);
         return is_array($list) ? $list : self::DEFAULT_DELIVERY_FEES;
+    }
+
+    private bool $kisiiChecked = false;
+
+    /**
+     * (owner 2026-12-21: "to Kisii is also 350") Kisii is added ONCE to the owner's places, KSh 350 for phones and small
+     * items (laptops: the owner confirms the fee). The owner's other places and fees are kept; if the owner already has
+     * Kisii, or removes it later, it is not touched again.
+     */
+    private function addKisiiOnce(): void
+    {
+        if ($this->kisiiChecked) {
+            return;
+        }
+        $this->kisiiChecked = true;
+        if ($this->setting('delivery_kisii_added') !== null) {
+            return;
+        }
+        $raw = $this->setting('delivery_fees');
+        $list = $raw === null ? null : json_decode($raw, true);
+        $list = is_array($list) ? $list : self::DEFAULT_DELIVERY_FEES;
+        $has = false;
+        foreach ($list as $row) {
+            $has = $has || (is_array($row) && strcasecmp((string) ($row['region'] ?? ''), 'Kisii') === 0);
+        }
+        if (!$has && count($list) < self::MAX_REGIONS) {
+            $list[] = ['region' => 'Kisii', 'phone' => 35000, 'laptop' => null];
+            $this->saveSetting('delivery_fees', json_encode($list, JSON_UNESCAPED_UNICODE));
+        }
+        $this->saveSetting('delivery_kisii_added', '1');
     }
 
     /**
@@ -2867,8 +2907,9 @@ final class Store
         }
         $items = $this->pdo->prepare('SELECT name, unit_price_cents, quantity, line_total_cents FROM store_order_items WHERE order_id = ? ORDER BY id');
         $items->execute([$orderId]);
+        $itemRows = $items->fetchAll(PDO::FETCH_ASSOC);
         $lines = '';
-        foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $i) {
+        foreach ($itemRows as $i) {
             $lines .= $i['quantity'] . ' x ' . $i['name'] . ' @ ' . self::money((int) $i['unit_price_cents']) . ' = ' . self::money((int) $i['line_total_cents']) . "\n";
         }
         $paidLines = "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '');
@@ -2891,7 +2932,62 @@ final class Store
             . "\n\nDeliver to: " . $order['delivery_name'] . ', ' . $order['delivery_phone'] . "\n" . $order['delivery_address'] . ', ' . $order['delivery_town']
             . ($ownerNote !== '' ? "\n\n" . $ownerNote : '')
             . "\n\nWe will let you know when it is on the way. Print this receipt or follow your order on " . $this->siteBase() . '/account/';
-        $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'] . (isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? ' (part payment)' : ''), $text);
+        // (owner 2026-12-21 "the receipts ... too plain") the same receipt as an HTML email (ShopReceiptMail)
+        $kenya = static fn (string $utc): string => gmdate('j M Y, H:i', (int) strtotime($utc . ' UTC') + 3 * 3600);
+        $extra = [];
+        $delivery = self::deliveryLine($order);
+        if ($delivery !== '') {
+            $cut = strrpos($delivery, ': ');
+            $extra[] = $cut === false ? [$delivery, ''] : [substr($delivery, 0, $cut), substr($delivery, $cut + 2)];
+        }
+        if ((int) ($order['discount_cents'] ?? 0) > 0) {
+            $extra[] = ['Coupon ' . $order['coupon_code'], '-' . self::money((int) $order['discount_cents'])];
+        }
+        $payments = isset($receipt['payments'])
+            ? array_map(static fn (array $pay, int $n): array => ['Payment ' . ($n + 1) . ' · ' . $pay['method'] . ($pay['reference'] !== '' ? ' (' . $pay['reference'] . ')' : '') . ' · ' . $kenya($pay['at']),
+                self::money($pay['amount_cents'])], $receipt['payments'], array_keys($receipt['payments']))
+            : [[$receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : ''), self::money((int) $receipt['amount_cents'])]];
+        $html = ShopReceiptMail::html([
+            'receipt_number' => (string) $receipt['number'], 'order_number' => (string) $order['number'],
+            'date' => $kenya(isset($receipt['payments']) ? $receipt['payments'][count($receipt['payments']) - 1]['at'] : (string) $receipt['paid_at']) . ' (Kenya time)',
+            'customer' => (string) $order['delivery_name'],
+            'items' => array_map(static fn (array $i): array => ['name' => (string) $i['name'], 'quantity' => (int) $i['quantity'],
+                'unit' => self::money((int) $i['unit_price_cents']), 'total' => self::money((int) $i['line_total_cents'])], $itemRows),
+            'extra' => $extra, 'total' => self::money((int) $order['total_cents']), 'payments' => $payments,
+            'paid' => self::money((int) $receipt['amount_cents']),
+            'left' => isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? self::money((int) $receipt['balance_cents']) : null,
+            'deliver_to' => trim(implode("\n", array_filter([trim($order['delivery_name'] . ', ' . $order['delivery_phone'], ', '), trim($order['delivery_address'] . ', ' . $order['delivery_town'], ', ')]))),
+            'note' => $ownerNote, 'follow_url' => $this->siteBase() . '/account/',
+        ]);
+        $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'] . (isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? ' (part payment)' : ''), $text, $html);
+    }
+
+    /** (owner 2026-12-21) Emails the invoice for the delivery fee of an order whose items are paid (paid in 2 parts now). */
+    private function sendDeliveryInvoice(array $order, string $note): void
+    {
+        $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $email = (string) $c->fetchColumn();
+        if ($email === '') {
+            return;
+        }
+        $fee = (int) $order['delivery_fee_cents'];
+        $paid = self::paidSoFar($order);
+        $where = ($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '';
+        $details = trim((string) ($order['payment_details'] ?? ''));
+        $url = $this->siteBase() . '/account/';
+        $text = 'INVOICE - last-mile delivery' . "\nOrder: " . $order['number'] . "\n\n"
+            . 'Items: ' . self::money($paid) . " - paid, thank you.\n"
+            . 'Last-mile delivery' . $where . ': ' . self::money($fee) . "\n\n"
+            . 'To pay now: ' . self::money(self::balanceOf($order))
+            . "\n\nPay it on your order (M-Pesa) at " . $url . ($details !== '' ? "\n\nOr pay with:\n" . $details : '')
+            . ($note !== '' ? "\n\n" . $note : '');
+        $html = ShopReceiptMail::invoiceHtml([
+            'order_number' => (string) $order['number'], 'customer' => (string) $order['delivery_name'],
+            'items_paid' => self::money($paid), 'delivery_label' => 'Last-mile delivery' . $where, 'delivery' => self::money($fee),
+            'to_pay' => self::money(self::balanceOf($order)), 'details' => $details, 'pay_url' => $url,
+        ]);
+        $this->mail($email, 'Invoice for delivery: NexaPOS order ' . $order['number'] . ' (' . self::money(self::balanceOf($order)) . ')', $text, $html);
     }
 
     // ---- coupons (owner 2026-12-21) -----------------------------------------------------------------------------------------
@@ -3189,6 +3285,15 @@ final class Store
             }
         }
         $at = $day . ' 12:00:00';
+        // (owner 2026-12-21: "I emailed a client twice the same review request and now store.html records that as 2 orders")
+        // the same sale recorded again (same buyer, day, items and prices) is refused unless the owner says it is another sale
+        if (($body['again'] ?? false) !== true) {
+            $same = $this->sameRecordedSale($email, $name, $phone, $at, $total, $lines);
+            if ($same !== null) {
+                return [['success' => false, 'duplicate_of' => $same, 'message' => 'This sale is already recorded as order ' . $same
+                    . '. To email the buyer again, open that order and press "Send the review email again". Only record it again if it is another sale.'], 409];
+            }
+        }
         $this->pdo->beginTransaction();
         try {
             $customerId = null;
@@ -3744,6 +3849,104 @@ final class Store
         return [['success' => true, 'status' => (string) $row['status'], 'message' => $words], 200];
     }
 
+    /** The number of a sale recorded by hand that is the same as this one (same buyer, day, total and items), or null. */
+    private function sameRecordedSale(string $email, string $name, string $phone, string $at, int $total, array $lines): ?string
+    {
+        if ($email !== '') {
+            $find = $this->pdo->prepare("SELECT o.id, o.number FROM store_orders o JOIN store_customers c ON c.id = o.customer_id
+                WHERE c.email = ? AND o.payment_method = 'manual' AND o.created_at = ? AND o.total_cents = ?");
+            $find->execute([$email, $at, $total]);
+        } else {
+            $find = $this->pdo->prepare("SELECT o.id, o.number FROM store_orders o
+                WHERE o.customer_id IS NULL AND o.payment_method = 'manual' AND o.created_at = ? AND o.total_cents = ? AND o.delivery_phone = ? AND o.delivery_name = ?");
+            $find->execute([$at, $total, $phone, $name !== '' ? $name : 'Buyer']);
+        }
+        $want = array_map(static fn (array $l): string => $l['product_id'] . '|' . $l['name'] . '|' . $l['unit'] . '|' . $l['qty'], $lines);
+        sort($want);
+        $items = $this->pdo->prepare('SELECT product_id, name, unit_price_cents, quantity FROM store_order_items WHERE order_id = ?');
+        foreach ($find->fetchAll(PDO::FETCH_ASSOC) as $o) {
+            $items->execute([$o['id']]);
+            $have = array_map(static fn (array $i): string => $i['product_id'] . '|' . $i['name'] . '|' . $i['unit_price_cents'] . '|' . $i['quantity'], $items->fetchAll(PDO::FETCH_ASSOC));
+            sort($have);
+            if ($have === $want) {
+                return (string) $o['number'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * (owner 2026-12-21) Delete a sale the owner recorded by hand (a copy made by mistake): the order, its items, their photos
+     * and its updates. Only sales recorded by hand, and never one with a payment of any kind on it. Reviews stay (they belong
+     * to the buyer and the product). @return array{0: array, 1: int}
+     */
+    public function adminDeleteRecordedSale(array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''));
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ((string) $order['payment_method'] !== 'manual') {
+            return self::fail('Only sales you recorded by hand can be deleted. Cancel an online order instead.');
+        }
+        $id = (int) $order['id'];
+        foreach (['store_payments', 'store_mpesa', 'store_daraja', 'store_order_payments', 'store_coupons'] as $table) {
+            $has = $this->pdo->prepare("SELECT COUNT(*) FROM $table WHERE order_id = ?");
+            $has->execute([$id]);
+            if ((int) $has->fetchColumn() > 0) {
+                return self::fail('This sale has a payment or a coupon on it, so it is kept. Cancel it instead.');
+            }
+        }
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('DELETE i FROM store_images i JOIN store_order_items t ON t.id = i.order_item_id WHERE t.order_id = ?')->execute([$id]);
+            $this->pdo->prepare('DELETE FROM store_order_items WHERE order_id = ?')->execute([$id]);
+            $this->pdo->prepare('DELETE FROM store_order_events WHERE order_id = ?')->execute([$id]);
+            $this->pdo->prepare('DELETE FROM store_mpesa_tries WHERE order_id = ?')->execute([$id]);
+            $this->pdo->prepare('DELETE FROM store_order_qr WHERE order_id = ?')->execute([$id]);
+            $this->pdo->prepare("DELETE FROM store_orders WHERE id = ? AND payment_method = 'manual'")->execute([$id]);
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
+        return [['success' => true, 'deleted' => (string) $order['number']], 200];
+    }
+
+    /** (owner 2026-12-21) Send the review email for a delivered order again (instead of recording the sale twice). @return array{0: array, 1: int} */
+    public function adminResendReview(array $body): array
+    {
+        $order = $this->orderByNumber((string) ($body['number'] ?? ''));
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ((string) $order['status'] !== 'delivered') {
+            return self::fail('The review email is for delivered orders.');
+        }
+        if ($order['customer_id'] === null) {
+            return self::fail("This sale has no buyer's email yet: attach it to their account first.");
+        }
+        $sent = $order['review_mail_at'] ?? null;
+        if ($sent !== null && strtotime((string) $sent . ' UTC') > time() - 600) {
+            return self::fail('The review email was sent less than 10 minutes ago. Give the buyer a moment to see it.', 429);
+        }
+        $c = $this->pdo->prepare('SELECT email, name FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $customer = $c->fetch(PDO::FETCH_ASSOC);
+        if (!$customer) {
+            return self::fail("This sale has no buyer's email yet: attach it to their account first.");
+        }
+        $day = substr((string) (($order['paid_at'] ?? null) ?: $order['created_at']), 0, 10);
+        $ok = $this->sendReviewMail((string) $order['payment_method'] === 'manual' ? 'past' : 'delivered', (string) $customer['email'],
+            self::buyerName((string) $order['delivery_name'], (string) $customer['name']), [(int) $order['id']],
+            preg_match('/^\d{4}-\d{2}-\d{2}$/', $day) ? self::day($day) : 'recently', (string) $order['number'], '', (int) $order['customer_id']);
+        if (!$ok) {
+            return self::fail('Nothing to ask: the buyer has already reviewed everything in this order.');
+        }
+        return [['success' => true, 'order' => $this->orderView($this->orderByNumber((string) $order['number']), true),
+            'message' => 'The review email was sent again to ' . $customer['email'] . '.'], 200];
+    }
+
     // ---- the review email (owner 2026-12-21: "too plain fix that and if the email was already sent resend it") ---------
     /**
      * The new-look review email (ReviewMail) to [$email] for [$orderIds] (one customer's): the items they can review and have
@@ -3958,15 +4161,26 @@ final class Store
         $status = (string) ($query['status'] ?? '');
         if ($status === 'open') {
             $where[] = "o.status NOT IN ('delivered', 'cancelled')";
+        } elseif ($status === 'manual') {
+            // (owner 2026-12-21) the sales recorded by hand (outside the shop): they are saved delivered, so "open" never shows them
+            $where[] = "o.payment_method = 'manual'";
         } elseif (in_array($status, self::STATUSES, true)) {
             $where[] = 'o.status = ?';
             $args[] = $status;
         }
+        // (owner 2026-12-21) one customer's orders (the customer's page in the admin)
+        $customer = $query['customer'] ?? null;
+        if (is_string($customer) && preg_match('/^[1-9][0-9]{0,9}$/', $customer)) {
+            $where[] = 'o.customer_id = ?';
+            $args[] = (int) $customer;
+        }
         $q = self::line($query['q'] ?? '', 100);
         if ($q !== '') {
-            $where[] = '(o.number LIKE ? OR c.email LIKE ? OR o.delivery_name LIKE ? OR o.delivery_phone LIKE ?)';
+            // (owner 2026-12-21 "add search") also the items bought ("iPhone 12") and the customer's name on the account
+            $where[] = '(o.number LIKE ? OR c.email LIKE ? OR c.name LIKE ? OR o.delivery_name LIKE ? OR o.delivery_phone LIKE ?
+                OR EXISTS (SELECT 1 FROM store_order_items si WHERE si.order_id = o.id AND si.name LIKE ?))';
             $like = '%' . addcslashes($q, '%_\\') . '%';
-            array_push($args, $like, $like, $like, $like);
+            array_push($args, $like, $like, $like, $like, $like, $like);
         }
         $stmt = $this->pdo->prepare('SELECT o.* FROM store_orders o LEFT JOIN store_customers c ON c.id = o.customer_id' . ($where !== [] ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY o.id DESC LIMIT 200');
         $stmt->execute($args);
@@ -4005,16 +4219,26 @@ final class Store
             if (!is_int($fee) || $fee < 0 || $fee > self::MAX_DELIVERY_FEE_CENTS) {
                 return self::fail('Write the delivery fee in shillings, from 0 to 100,000.');
             }
-            if (!in_array($order['status'], ['requested', 'awaiting_payment'], true)) {
-                return self::fail('The delivery fee can only be set before the customer pays.');
+            $feeLater = self::feeAfterPaying($order);
+            if (!in_array($order['status'], ['requested', 'awaiting_payment'], true) && !$feeLater) {
+                return self::fail(($order['delivery_fee_cents'] ?? null) !== null && in_array($order['status'], self::PAID_STATUSES, true)
+                    ? 'The delivery fee of this order is set already (' . self::money((int) $order['delivery_fee_cents']) . ').'
+                    : 'The delivery fee can only be set before the customer pays.');
             }
             if ($fee === (($order['delivery_fee_cents'] ?? null) === null ? null : (int) $order['delivery_fee_cents'])) {
                 $fee = null;   // unchanged
             }
         }
         $feePending = ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null;
-        if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true)) {
-            return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: the customer pays it with the order.');
+        // (owner 2026-12-21) an order the customer chose to pay now (fee still to confirm) can be marked paid by the owner: the
+        // fee is invoiced afterwards
+        $payNowOrder = $feePending && $order['payment_method'] !== 'request' && $order['status'] === 'pending_payment' && in_array($status, self::PAID_STATUSES, true);
+        if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true) && !$payNowOrder) {
+            return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: '
+                . (self::feeAfterPaying($order) ? 'the customer paid for the items and gets an invoice for the delivery.' : 'the customer pays it with the order.'));
+        }
+        if ($fee !== null && self::feeAfterPaying($order) && $status === 'cancelled') {
+            return self::fail('Set the delivery fee or cancel the order, not both at once.');
         }
         // (owner 2026-12-21) paying in parts: a list of amounts (cents) adding up to the total; [] = in one go again
         $newParts = null;
@@ -4070,6 +4294,38 @@ final class Store
         if ($details !== null) {
             $this->pdo->prepare('UPDATE store_orders SET payment_details = ? WHERE id = ?')->execute([$details === '' ? null : $details, $order['id']]);
         }
+        $invoice = false;
+        if ($fee !== null && self::feeAfterPaying($order)) {
+            // (owner 2026-12-21) the items are paid; the delivery fee is invoiced: the order becomes 2 parts (what was paid, then
+            // the fee), the first payment is recorded for the receipt, and the customer pays the fee like any part
+            $paidBefore = (int) $order['total_cents'];
+            $info = $this->receiptInfo($order);
+            $newTotal = $paidBefore + $fee;
+            if ($fee > 0) {
+                $this->pdo->beginTransaction();
+                try {
+                    $this->pdo->prepare('INSERT INTO store_order_payments (order_id, amount_cents, method, reference, created_at) VALUES (?, ?, ?, ?, ?)')
+                        ->execute([$order['id'], $paidBefore, mb_substr((string) ($info['method'] ?? 'Payment confirmed by NexaPOS'), 0, 40),
+                            mb_substr((string) ($info['reference'] ?? ''), 0, 60), (string) ($order['paid_at'] ?? gmdate('Y-m-d H:i:s'))]);
+                    $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ?, parts = ?, paid_cents = ? WHERE id = ?')
+                        ->execute([$fee, $newTotal, json_encode([$paidBefore, $fee]), $paidBefore, $order['id']]);
+                    $this->pdo->commit();
+                } catch (\Throwable $e) {
+                    $this->pdo->rollBack();
+                    throw $e;
+                }
+            } else {
+                $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = 0 WHERE id = ?')->execute([$order['id']]);
+            }
+            $where = ($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '';
+            $feeWords = $fee > 0
+                ? 'Last-mile delivery' . $where . ': ' . self::money($fee) . '. The items are paid (' . self::money($paidBefore) . '); the delivery fee is invoiced: ' . self::money($fee) . ' to pay.'
+                : 'Last-mile delivery' . $where . ': free. Nothing more to pay.';
+            $note = $note === '' ? $feeWords : $note . "\n" . $feeWords;
+            $order = $this->orderByNumber((string) $order['number']);
+            $invoice = $fee > 0;
+            $fee = null;   // done here
+        }
         if ($fee !== null) {
             $newTotal = $this->itemsSum((int) $order['id']) + $fee - (int) ($order['discount_cents'] ?? 0);
             $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ? WHERE id = ?')->execute([$fee, $newTotal, $order['id']]);
@@ -4117,6 +4373,9 @@ final class Store
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
             $this->sendReceipt((int) $order['id'], (string) $c->fetchColumn(), $note);
+        } elseif (($body['notify'] ?? true) !== false && $invoice && $order['customer_id'] !== null) {
+            // (owner 2026-12-21) the invoice for the delivery fee of an order whose items are paid
+            $this->sendDeliveryInvoice($order, $note);
         } elseif (($body['notify'] ?? true) !== false && $status === 'delivered' && $order['customer_id'] !== null
             && !($split && self::balanceOf($order) > 0) && $this->deliveredReviewMail($order, $note)) {
             // (2026-12-21) delivered: the new-look email that also asks for a review (sent by deliveredReviewMail)
@@ -4496,11 +4755,16 @@ final class Store
         $rows = $this->pdo->query(
             "SELECT c.id, c.email, c.username, c.name, c.phone, c.town, c.created_at, c.last_seen_at,
                     (SELECT COUNT(*) FROM store_orders o WHERE o.customer_id = c.id) AS orders,
+                    (SELECT COUNT(*) FROM store_orders o WHERE o.customer_id = c.id AND o.payment_method = 'manual') AS outside_orders,
+                    (SELECT COUNT(*) FROM store_orders o WHERE o.customer_id = c.id AND o.status = 'requested') AS requests,
+                    (SELECT MAX(o.created_at) FROM store_orders o WHERE o.customer_id = c.id) AS last_order_at,
                     (SELECT COALESCE(SUM(CASE WHEN o.parts IS NULL THEN o.total_cents ELSE LEAST(o.paid_cents, o.total_cents) END), 0) FROM store_orders o WHERE o.customer_id = c.id
                        AND ((o.parts IS NULL AND o.status IN ('" . implode("','", self::PAID_STATUSES) . "')) OR (o.parts IS NOT NULL AND o.status <> 'cancelled'))) AS paid_cents
              FROM store_customers c ORDER BY c.id DESC LIMIT 1000"
         )->fetchAll(PDO::FETCH_ASSOC);
         return [['success' => true, 'customers' => array_map(static fn (array $c): array => [
+            'id' => (int) $c['id'], 'outside_orders' => (int) $c['outside_orders'], 'requests' => (int) $c['requests'],
+            'last_order_at' => $c['last_order_at'] === null ? null : (string) $c['last_order_at'],
             'email' => (string) $c['email'], 'username' => (string) ($c['username'] ?? ''), 'name' => (string) $c['name'], 'phone' => (string) $c['phone'], 'town' => (string) $c['town'],
             'orders' => (int) $c['orders'], 'paid_cents' => (int) $c['paid_cents'], 'created_at' => (string) $c['created_at'],
             'last_seen_at' => $c['last_seen_at'] === null ? null : (string) $c['last_seen_at'],

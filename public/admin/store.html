@@ -145,6 +145,16 @@
   body.signed-in .after-sign-in { display: block; }
   body.signed-in #setupCard { display: none; }
   #setupCard { max-width: 460px; }
+  .list-search { margin: 4px 0 8px; max-width: 460px; }
+  /* (2026-12-21) a customer's page: counts, then one card per order */
+  .cust-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-top: 12px; }
+  .cust-stat { border: 1px solid var(--row-border); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+  .cust-stat strong { font-size: 18px; }
+  .cust-order { border: 1px solid var(--row-border); border-radius: 12px; padding: 10px 12px; margin-top: 8px; cursor: pointer; display: grid; gap: 4px; }
+  .cust-order:hover, .cust-order:focus-visible { background: var(--accent-soft); }
+  .cust-order-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cust-order-top .cust-total { margin-left: auto; }
+  tr[data-customer] { cursor: pointer; }
   .show-small { display: none; }
   @media (max-width: 700px) {
     body { padding: 12px; }
@@ -218,7 +228,7 @@
     <section class="card" id="ordersPanel">
       <div class="row">
         <div class="grow"><label for="orderFilter">Show</label><select id="orderFilter"></select></div>
-        <div class="grow"><label for="orderSearch">Search (order number, email, name or phone)</label><input id="orderSearch" type="search" placeholder="Start typing..."></div>
+        <div class="grow"><label for="orderSearch">Search (order number, email, name, phone or item)</label><input id="orderSearch" type="search" placeholder="Start typing..."></div>
       </div>
       <div class="row" style="margin-top:8px"><button id="recordPastBtn" type="button" class="ghost">+ Record a sale made outside the online shop</button></div>
       <div class="msg err" id="ordersMsg"></div>
@@ -231,18 +241,21 @@
         <button id="addProductBtn" type="button">+ Add a product</button>
       </div>
       <p class="muted small">"Copy for chat" copies the name, price, description and link, ready to paste into a website chat reply; "Photo" opens the picture so you can save it and attach it to the chat.</p>
+      <input id="productsSearch" class="list-search" type="search" placeholder="Search products (name, category, choices...)" aria-label="Search products">
       <div class="msg" id="productsMsg"></div>
       <div id="productsList"></div>
     </section>
 
     <section class="card" id="reviewsPanel" hidden>
       <h2>Reviews</h2>
+      <input id="reviewsSearch" class="list-search" type="search" placeholder="Search reviews (product, customer, words...)" aria-label="Search reviews">
       <div class="msg" id="reviewsMsg"></div>
       <div id="reviewsList"></div>
     </section>
 
     <section class="card" id="customersPanel" hidden>
       <h2>Customers</h2>
+      <input id="customersSearch" class="list-search" type="search" placeholder="Search customers (name, email, phone, town...)" aria-label="Search customers">
       <div class="msg err" id="customersMsg"></div>
       <div id="customersList"></div>
     </section>
@@ -372,6 +385,18 @@
   </div>
 </dialog>
 
+<dialog id="customerDialog" aria-labelledby="customerTitle">
+  <div class="dlg-head"><h2 id="customerTitle" style="margin:0">Customer</h2><button id="customerDialogClose" type="button" class="ghost">Close</button></div>
+  <div class="dlg-body">
+    <div id="customerHead"></div>
+    <div id="customerStats" class="cust-stats"></div>
+    <h2 style="margin-top:16px">Orders</h2>
+    <p class="muted small" style="margin-top:0">All their orders, also the sales you recorded outside the shop. Tap an order to open it; an order request you will not sell can be cancelled here.</p>
+    <div class="msg" id="customerMsg"></div>
+    <div id="customerOrders"></div>
+  </div>
+</dialog>
+
 <dialog id="pastDialog" aria-labelledby="pastTitle">
   <div class="dlg-head"><h2 id="pastTitle" style="margin:0">A sale made outside the online shop</h2><button id="pastDialogClose" type="button" class="ghost">Close</button></div>
   <div class="dlg-body">
@@ -458,6 +483,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.8"></script>
+<script src="store.js?v=20261221.10"></script>
 </body>
 </html>
