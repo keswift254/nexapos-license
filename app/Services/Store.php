@@ -87,6 +87,13 @@ final class Store
         return is_array($parts) && count($parts) >= 2 ? array_map('intval', array_values($parts)) : null;
     }
 
+    /** (owner 2026-12-21) The customer paid for the items while the delivery fee was still to confirm: it is invoiced later. */
+    private static function feeAfterPaying(array $order): bool
+    {
+        return ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null
+            && ($order['parts'] ?? null) === null && in_array($order['status'], self::PAID_STATUSES, true);
+    }
+
     private static function paidSoFar(array $order): int
     {
         return (int) ($order['paid_cents'] ?? 0);
@@ -1636,9 +1643,8 @@ final class Store
         if ($problem !== null) {
             return self::fail($problem);
         }
-        if ($fee === null && $method !== 'request') {
-            return self::fail('We confirm the delivery fee to ' . ($region === self::OTHER_REGION ? 'your place' : $region) . ' with you first: send an order request.');
-        }
+        // (owner 2026-12-21) a delivery fee still to confirm no longer stops paying now: the customer pays for the items, and
+        // when the owner sets the fee they get an invoice for it (it becomes the second part of the order, see adminUpdateOrder)
         $total += $fee ?? 0;
         // (owner 2026-12-21) a coupon the owner gave this customer: its amount comes off the order
         $coupon = null;
@@ -2956,6 +2962,34 @@ final class Store
         $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'] . (isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? ' (part payment)' : ''), $text, $html);
     }
 
+    /** (owner 2026-12-21) Emails the invoice for the delivery fee of an order whose items are paid (paid in 2 parts now). */
+    private function sendDeliveryInvoice(array $order, string $note): void
+    {
+        $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $email = (string) $c->fetchColumn();
+        if ($email === '') {
+            return;
+        }
+        $fee = (int) $order['delivery_fee_cents'];
+        $paid = self::paidSoFar($order);
+        $where = ($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '';
+        $details = trim((string) ($order['payment_details'] ?? ''));
+        $url = $this->siteBase() . '/account/';
+        $text = 'INVOICE - last-mile delivery' . "\nOrder: " . $order['number'] . "\n\n"
+            . 'Items: ' . self::money($paid) . " - paid, thank you.\n"
+            . 'Last-mile delivery' . $where . ': ' . self::money($fee) . "\n\n"
+            . 'To pay now: ' . self::money(self::balanceOf($order))
+            . "\n\nPay it on your order (M-Pesa) at " . $url . ($details !== '' ? "\n\nOr pay with:\n" . $details : '')
+            . ($note !== '' ? "\n\n" . $note : '');
+        $html = ShopReceiptMail::invoiceHtml([
+            'order_number' => (string) $order['number'], 'customer' => (string) $order['delivery_name'],
+            'items_paid' => self::money($paid), 'delivery_label' => 'Last-mile delivery' . $where, 'delivery' => self::money($fee),
+            'to_pay' => self::money(self::balanceOf($order)), 'details' => $details, 'pay_url' => $url,
+        ]);
+        $this->mail($email, 'Invoice for delivery: NexaPOS order ' . $order['number'] . ' (' . self::money(self::balanceOf($order)) . ')', $text, $html);
+    }
+
     // ---- coupons (owner 2026-12-21) -----------------------------------------------------------------------------------------
     // The owner gives ONE customer an amount off (by email and on their account). The customer types the code at checkout;
     // it works only on that customer's account, once, until its last day. An order cancelled before anything was paid frees it.
@@ -4185,16 +4219,26 @@ final class Store
             if (!is_int($fee) || $fee < 0 || $fee > self::MAX_DELIVERY_FEE_CENTS) {
                 return self::fail('Write the delivery fee in shillings, from 0 to 100,000.');
             }
-            if (!in_array($order['status'], ['requested', 'awaiting_payment'], true)) {
-                return self::fail('The delivery fee can only be set before the customer pays.');
+            $feeLater = self::feeAfterPaying($order);
+            if (!in_array($order['status'], ['requested', 'awaiting_payment'], true) && !$feeLater) {
+                return self::fail(($order['delivery_fee_cents'] ?? null) !== null && in_array($order['status'], self::PAID_STATUSES, true)
+                    ? 'The delivery fee of this order is set already (' . self::money((int) $order['delivery_fee_cents']) . ').'
+                    : 'The delivery fee can only be set before the customer pays.');
             }
             if ($fee === (($order['delivery_fee_cents'] ?? null) === null ? null : (int) $order['delivery_fee_cents'])) {
                 $fee = null;   // unchanged
             }
         }
         $feePending = ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null;
-        if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true)) {
-            return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: the customer pays it with the order.');
+        // (owner 2026-12-21) an order the customer chose to pay now (fee still to confirm) can be marked paid by the owner: the
+        // fee is invoiced afterwards
+        $payNowOrder = $feePending && $order['payment_method'] !== 'request' && $order['status'] === 'pending_payment' && in_array($status, self::PAID_STATUSES, true);
+        if ($feePending && $fee === null && !in_array($status, ['requested', 'cancelled'], true) && !$payNowOrder) {
+            return self::fail('Enter the last-mile delivery fee' . ($order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '') . ' first: '
+                . (self::feeAfterPaying($order) ? 'the customer paid for the items and gets an invoice for the delivery.' : 'the customer pays it with the order.'));
+        }
+        if ($fee !== null && self::feeAfterPaying($order) && $status === 'cancelled') {
+            return self::fail('Set the delivery fee or cancel the order, not both at once.');
         }
         // (owner 2026-12-21) paying in parts: a list of amounts (cents) adding up to the total; [] = in one go again
         $newParts = null;
@@ -4250,6 +4294,38 @@ final class Store
         if ($details !== null) {
             $this->pdo->prepare('UPDATE store_orders SET payment_details = ? WHERE id = ?')->execute([$details === '' ? null : $details, $order['id']]);
         }
+        $invoice = false;
+        if ($fee !== null && self::feeAfterPaying($order)) {
+            // (owner 2026-12-21) the items are paid; the delivery fee is invoiced: the order becomes 2 parts (what was paid, then
+            // the fee), the first payment is recorded for the receipt, and the customer pays the fee like any part
+            $paidBefore = (int) $order['total_cents'];
+            $info = $this->receiptInfo($order);
+            $newTotal = $paidBefore + $fee;
+            if ($fee > 0) {
+                $this->pdo->beginTransaction();
+                try {
+                    $this->pdo->prepare('INSERT INTO store_order_payments (order_id, amount_cents, method, reference, created_at) VALUES (?, ?, ?, ?, ?)')
+                        ->execute([$order['id'], $paidBefore, mb_substr((string) ($info['method'] ?? 'Payment confirmed by NexaPOS'), 0, 40),
+                            mb_substr((string) ($info['reference'] ?? ''), 0, 60), (string) ($order['paid_at'] ?? gmdate('Y-m-d H:i:s'))]);
+                    $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ?, parts = ?, paid_cents = ? WHERE id = ?')
+                        ->execute([$fee, $newTotal, json_encode([$paidBefore, $fee]), $paidBefore, $order['id']]);
+                    $this->pdo->commit();
+                } catch (\Throwable $e) {
+                    $this->pdo->rollBack();
+                    throw $e;
+                }
+            } else {
+                $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = 0 WHERE id = ?')->execute([$order['id']]);
+            }
+            $where = ($order['delivery_region'] ?? null) !== null && $order['delivery_region'] !== self::OTHER_REGION ? ' to ' . $order['delivery_region'] : '';
+            $feeWords = $fee > 0
+                ? 'Last-mile delivery' . $where . ': ' . self::money($fee) . '. The items are paid (' . self::money($paidBefore) . '); the delivery fee is invoiced: ' . self::money($fee) . ' to pay.'
+                : 'Last-mile delivery' . $where . ': free. Nothing more to pay.';
+            $note = $note === '' ? $feeWords : $note . "\n" . $feeWords;
+            $order = $this->orderByNumber((string) $order['number']);
+            $invoice = $fee > 0;
+            $fee = null;   // done here
+        }
         if ($fee !== null) {
             $newTotal = $this->itemsSum((int) $order['id']) + $fee - (int) ($order['discount_cents'] ?? 0);
             $this->pdo->prepare('UPDATE store_orders SET delivery_fee_cents = ?, total_cents = ? WHERE id = ?')->execute([$fee, $newTotal, $order['id']]);
@@ -4297,6 +4373,9 @@ final class Store
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
             $this->sendReceipt((int) $order['id'], (string) $c->fetchColumn(), $note);
+        } elseif (($body['notify'] ?? true) !== false && $invoice && $order['customer_id'] !== null) {
+            // (owner 2026-12-21) the invoice for the delivery fee of an order whose items are paid
+            $this->sendDeliveryInvoice($order, $note);
         } elseif (($body['notify'] ?? true) !== false && $status === 'delivered' && $order['customer_id'] !== null
             && !($split && self::balanceOf($order) > 0) && $this->deliveredReviewMail($order, $note)) {
             // (2026-12-21) delivered: the new-look email that also asks for a review (sent by deliveredReviewMail)

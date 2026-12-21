@@ -468,7 +468,40 @@ check "a phone and a laptop: one fee, the highest (KSh 750)" "$(jget "$r" order.
 check "...total" "$(jget "$r" order.total_cents)" "7075000"
 D2=$(jget "$r" order.number)
 apost store_admin_save_mpesa_settings '{"shop_id":7,"paystack_offered":true}' >/dev/null
-r=$(cpost store_place_order "{\"payment\":\"paystack\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}"); check "a phone to Mombasa (no fee set): paying now refused" "$r" "confirm the delivery fee to Mombasa"
+# (owner 2026-12-21) "allow the client to pay for the order and an invoice will be sent later" for the delivery fee
+r=$(cpost store_place_order "{\"payment\":\"paystack\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}"); DI=$(jget "$r" order.number)
+check "a phone to Mombasa (no fee set): paying now is taken" "$(jget "$r" order.status)" "pending_payment"
+check "...for the items" "$(jget "$r" order.total_cents)" "2000000"; check "...the fee still to set" "$(jget "$r" order.delivery_fee_pending)" "true"
+REFI=$(sql "SELECT p.reference FROM $DB.store_payments p JOIN $DB.store_orders o ON o.id=p.order_id WHERE o.number='$DI'")
+check "...Paystack is asked for the items" "$(jget "$(curl -s "$FP/_test/payload?reference=$REFI")" amount)" "2000000"
+curl -s -X POST "$FP/_test/set" -d "{\"reference\":\"$REFI\",\"status\":\"success\"}" >/dev/null
+r=$(cpost store_check_order "{\"number\":\"$DI\"}"); check "...paid" "$(jget "$r" order.status)" "paid"
+check "...the fee still to set" "$(jget "$r" order.delivery_fee_pending)" "true"
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"processing\"}"); check "the owner cannot move it on without the fee" "$r" "gets an invoice for the delivery"
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"cancelled\",\"delivery_fee_cents\":50000}"); check "...nor set it and cancel at once" "$r" "not both"
+BEFORE_INV=$(mail_count "$(jget "$(cget store_me)" customer.email)")
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"paid\",\"delivery_fee_cents\":120000}")
+check "the owner sets the fee: invoiced" "$(jget "$r" order.delivery_fee_cents)" "120000"
+check "...the total now has it" "$(jget "$r" order.total_cents)" "2120000"
+check "...the items are paid" "$(jget "$r" order.paid_cents)" "2000000"; check "...the fee is left to pay" "$(jget "$r" order.balance_cents)" "120000"
+check "...due now" "$(jget "$r" order.due_now_cents)" "120000"; check "...still paid (the items)" "$(jget "$r" order.status)" "paid"
+check "...the first payment is kept for the receipt" "$(sql "SELECT CONCAT(amount_cents, ' ', method, ' ', reference) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number = '$DI'")" "2000000 Paystack $REFI"
+M=$(mail_last "$(jget "$(cget store_me)" customer.email)")
+check "...the customer gets an invoice" "$(jget "$M" subject)" "Invoice for delivery: NexaPOS order $DI (KSh 1,200)"
+check "...one email" "$(mail_count "$(jget "$(cget store_me)" customer.email)")" "$((BEFORE_INV + 1))"
+check "...saying what to pay" "$(jget "$M" text)" "To pay now: KSh 1,200"; check "...in the new look" "$(jget "$M" html)" "Pay the delivery fee</a>"
+r=$(cget store_my_orders); check "the customer can pay it with M-Pesa on the order" "$(echo "$r" | "$PHP" -r '$j=json_decode(stream_get_contents(STDIN),true); foreach ($j["orders"] as $o) if ($o["number"]===$argv[1]) echo json_encode([$o["can_pay_mpesa"], $o["due_now_cents"]]);' "$DI")" "[true,120000]"
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"paid\",\"delivery_fee_cents\":90000}"); check "the fee cannot change once invoiced" "$r" "set already"
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"processing\"}"); check "...the order moves on" "$(jget "$r" order.status)" "processing"
+r=$(apost store_admin_update_order "{\"number\":\"$DI\",\"status\":\"paid\"}"); check "the owner marks the delivery fee paid" "$(jget "$r" order.balance_cents)" "0"
+M=$(mail_last "$(jget "$(cget store_me)" customer.email)"); check "...the receipt lists both payments" "$(jget "$M" text)" "Payment 2: KSh 1,200 by Confirmed by NexaPOS"
+check "...fully paid" "$(jget "$M" text)" "Fully paid"
+r=$(cpost store_place_order "{\"payment\":\"paystack\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}"); DJ=$(jget "$r" order.number)
+r=$(apost store_admin_update_order "{\"number\":\"$DJ\",\"status\":\"paid\"}"); check "the owner may mark a pay-now order paid before the fee" "$(jget "$r" order.status)" "paid"
+r=$(apost store_admin_update_order "{\"number\":\"$DJ\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "a free delivery: nothing more to pay" "$(jget "$r" order.delivery_fee_cents):$(jget "$r" order.balance_cents):$(jget "$r" order.total_cents)" "0:0:2000000"
+check "...not split" "$(sql "SELECT IFNULL(parts,'none') FROM $DB.store_orders WHERE number = '$DJ'")" "none"
+check "...the customer is told" "$(jget "$(mail_last "$(jget "$(cget store_me)" customer.email)")" text)" "free. Nothing more to pay."
+for n in $DI $DJ; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\"}" >/dev/null; done
 apost store_admin_save_mpesa_settings '{"shop_id":7,"paystack_offered":false}' >/dev/null
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$DPH,\"quantity\":1}],$ND,\"region\":\"Mombasa\"}}")
 check "...as an order request: taken, the fee still to set" "$(jget "$r" order.delivery_fee_pending)" "true"
@@ -491,7 +524,7 @@ r=$(apost store_admin_update_order "{\"number\":\"$D5\",\"status\":\"paid\"}"); 
 r=$(apost store_admin_update_order "{\"number\":\"$D5\",\"status\":\"cancelled\"}"); check "cancelling without the fee: fine" "$(jget "$r" order.status)" "cancelled"
 r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\"}"); check "a known fee: paid as usual" "$(jget "$r" order.status)" "paid"
 check "the receipt shows the delivery" "$(jget "$(mail_last "$(jget "$(cget store_me)" customer.email)")" text)" "Last-mile delivery (Nairobi): KSh 350"
-r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "after paying the fee stays" "$r" "before the customer pays"
+r=$(apost store_admin_update_order "{\"number\":\"$D1\",\"status\":\"paid\",\"delivery_fee_cents\":0}"); check "after paying the fee stays" "$r" "set already (KSh 350)"
 for n in $D2 $D3 $D4; do apost store_admin_update_order "{\"number\":\"$n\",\"status\":\"cancelled\"}" >/dev/null; done
 echo "--- (2026-12-21) every Kenyan town in the delivery choice"
 sql "UPDATE $DB.store_orders SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR)"   # earlier test orders do not count towards the hourly limit

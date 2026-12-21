@@ -43,6 +43,9 @@ const TEMPLATES = [
   ['Delivered - thank you', 'delivered', 'Your order was delivered. Thank you for shopping with NexaPOS!'],
 ];
 
+// (owner 2026-12-21) statuses of an order that is paid
+const PAID = ['paid', 'processing', 'shipped', 'delivered'];
+
 // ---- small helpers -----------------------------------------------------------------------------------------------------
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -227,6 +230,8 @@ function drawOrder(o) {
   if (o.status === 'delivered' && o.has_account !== false) extra.push(el('button', { type: 'button', class: 'ghost small', 'data-resend-review': o.number, text: 'Send the review email again' }));
   if (o.payment === 'manual') extra.push(el('button', { type: 'button', class: 'danger small', 'data-delete-sale': o.number, text: 'Delete this recorded sale' }));
   if (extra.length) box.appendChild(el('div', { class: 'row', style: 'margin:0 0 10px' }, extra));
+  // (owner 2026-12-21) the customer paid for the items while the fee was still to confirm: the fee is invoiced
+  if (o.delivery_fee_pending && PAID.includes(o.status) && !o.parts) box.appendChild(el('div', { class: 'warn-box', text: 'The customer paid for the items. Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below and save: they get an invoice for it and pay it on their order. Write 0 if delivery is free.' }));
   if (o.delivery_fee_pending && ['requested', 'awaiting_payment'].includes(o.status)) box.appendChild(el('div', { class: 'warn-box', text: 'Write the last-mile delivery fee' + (o.delivery_region && o.delivery_region !== 'Somewhere else' ? ' to ' + o.delivery_region : ' (the customer chose "Somewhere else": see the town and address)') + ' below before you confirm: it is added to what the customer pays.' }));
   for (const i of o.items) {
     box.appendChild(el('div', { class: 'line' }, [el('span', { text: i.quantity + ' × ' + i.name + ' (' + money(i.unit_price_cents) + ' each)' }), el('strong', { text: money(i.line_total_cents) })]));
@@ -284,7 +289,7 @@ function drawOrder(o) {
   document.getElementById('orderTemplate').value = '';
   document.getElementById('orderMpesaBox').hidden = !(['awaiting_payment', 'requested', 'pending_payment', 'cancelled'].includes(o.status) || (o.parts && o.balance_cents > 0));
   // the delivery fee can be written (or changed) until the customer pays
-  document.getElementById('deliveryFeeBox').hidden = !['requested', 'awaiting_payment'].includes(o.status);
+  document.getElementById('deliveryFeeBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.delivery_fee_pending && PAID.includes(o.status) && !o.parts));
   document.getElementById('orderDeliveryFee').value = o.delivery_fee_cents === null || o.delivery_fee_cents === undefined ? '' : String(o.delivery_fee_cents / 100);
   // (2026-12-21) paying in parts: set when confirming, changed while something is left to pay
   document.getElementById('partsBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.parts && o.balance_cents > 0 && o.status !== 'cancelled'));
@@ -411,7 +416,7 @@ async function saveOrder() {
     if (fee !== null) {
       if (fee !== currentOrder.delivery_fee_cents) body.delivery_fee_cents = fee;
     } else if (currentOrder.delivery_fee_pending && !['requested', 'cancelled'].includes(status)) {
-      say('orderMsg', 'err', 'Write the last-mile delivery fee first: the customer pays it with the order.');
+      say('orderMsg', 'err', PAID.includes(currentOrder.status) ? 'Write the last-mile delivery fee first: the customer gets an invoice for it (write 0 if it is free).' : 'Write the last-mile delivery fee first: the customer pays it with the order.');
       return;
     }
   }
