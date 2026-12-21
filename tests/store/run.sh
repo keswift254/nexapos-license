@@ -375,7 +375,9 @@ r=$(apost store_admin_update_order "{\"number\":\"$NM5\",\"status\":\"paid\",\"n
 M=$(mail_last second@example.com); check "...the customer gets a receipt" "$(jget "$M" subject)" "Receipt for your NexaPOS order $NM5"
 check "...saying the payment was confirmed by NexaPOS" "$(jget "$M" text)" "Payment confirmed by NexaPOS"; check "...with the owner's note" "$(jget "$M" text)" "Paid in cash at the shop."
 echo "=== choices: storage, colour, condition ==="
-r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"85%","extra_cents":0}]}}'); check "a condition that is not offered: refused" "$r" "Condition is one of 80%, 90%, 95%, 99%, Used, Good, Very good, Excellent"
+r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"70%","extra_cents":0}]}}'); check "a condition that is not offered: refused" "$r" "Condition is one of 80%, 85%, 90%, 95%, 99%, Used, Good, Very good, Excellent"
+r=$(apost store_admin_save_product '{"name":"Phone 85","price_cents":4000000,"status":"hidden","options":{"condition":[{"label":"85%","extra_cents":0}]}}'); check "85% is a condition (owner 2026-12-21)" "$(aget store_admin_products)" '"label":"85%"'
+apost store_admin_delete_product "{\"id\":$(jget "$r" id)}" >/dev/null
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"storage":[{"label":"256GB","extra_cents":0},{"label":"256gb","extra_cents":5}]}}'); check "a choice twice: refused" "$r" "is there twice"
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"condition":[{"label":"80%","extra_cents":-4000000}]}}'); check "a choice costing nothing: refused" "$r" "cheapest choice would cost nothing"
 r=$(apost store_admin_save_product '{"name":"Phone","price_cents":4000000,"options":{"storage":[{"label":"","extra_cents":0}]}}'); check "a choice without a name: refused" "$r" "give every choice a name"
@@ -411,6 +413,12 @@ check "...how many are left" "$(jget "$r" product.stock_left)" "4"; check "...no
 r=$(aget store_admin_products); check "the admin page gets the shipping time back" "$r" '"shipping_time":"1-2 days in Nairobi"'
 apost store_admin_save_product "{\"id\":$UP,\"name\":\"Old Phone\",\"price_cents\":900000,\"stock\":4}" >/dev/null
 check "saving without the shipping time keeps it" "$(jget "$(get store_product "id=$UP")" product.shipping_time)" "1-2 days in Nairobi"
+# (owner 2026-12-21) weeks and months typed short are written out; the owner's other words stay as typed
+for pair in "2-3 wks|2-3 weeks" "1 mo|1 month" "1 weeks|1 week" "2 to 3 Months in Mombasa|2 to 3 months in Mombasa" "Same day in Nairobi|Same day in Nairobi"; do
+  apost store_admin_save_product "{\"id\":$UP,\"name\":\"Old Phone\",\"price_cents\":900000,\"stock\":4,\"shipping_time\":\"${pair%%|*}\"}" >/dev/null
+  check "shipping time '${pair%%|*}' shows as '${pair#*|}'" "$(jget "$(get store_product "id=$UP")" product.shipping_time)" "${pair#*|}"
+done
+apost store_admin_save_product "{\"id\":$UP,\"name\":\"Old Phone\",\"price_cents\":900000,\"stock\":4,\"shipping_time\":\"1-2 days in Nairobi\"}" >/dev/null
 r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$UP,\"quantity\":3,\"options\":{\"condition\":\"Used\"}}],$DEL}"); UNO=$(jget "$r" order.number)
 check "a Used one is ordered, named just Used" "$(jget "$r" order.items.0.name)" "Old Phone (Used)"
 check_not "...not 'Used condition'" "$r" "Used condition"
@@ -626,8 +634,14 @@ NP=$(jget "$r" order.number); check "a past sale is saved as a delivered order" 
 check "...with what they paid" "$(jget "$r" order.total_cents)" "3900000"; check "...and the details" "$(jget "$r" order.items.0.name)" "Galaxy Z Flip5 (256GB Mint)"
 check "...delivered on that day" "$(jget "$r" order.history.0.at)" "$PAST 12:00:00"
 check "...the stock is not touched" "$(stock_of $PH)" "$STOCK_BEFORE"
-M=$(mail_last oldbuyer@example.com); check "the buyer is invited to review" "$(jget "$M" subject)" "Review what you bought from NexaPOS"
-check "...told how to sign in" "$(jget "$M" text)" "/account/ with this email address"
+M=$(mail_last oldbuyer@example.com); check "the buyer is invited to review (2026-12-21: the new-look email)" "$(jget "$M" subject)" "How is your Galaxy Z Flip5? Tell us in a minute"
+check "...told how to sign in" "$(jget "$M" text)" "Sign in with this email address"
+check "...the link opens their Reviews" "$(jget "$M" text)" "/account/#reviews"
+check "...the item with its choices" "$(jget "$M" text)" "- Galaxy Z Flip5 (256GB Mint)"
+H=$(jget "$M" html); check "...an HTML email with a button" "$H" "Write your review</a>"
+check "...in the shop's indigo" "$H" "#4f46e5"; check "...with the stars" "$H" "&#9733;&#9733;&#9733;&#9733;&#9733;"
+check "...greeting them by first name" "$H" "Hello Otieno,"
+check "...the order is marked as emailed" "$(sql "SELECT review_mail_at IS NOT NULL FROM $DB.store_orders WHERE number = '$NP'")" "1"
 aget store_admin_reviews >/dev/null
 check "a past sale gets no automatic rating" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com'")" "0"
 B3="browser3-$TS-abcdefgh"
@@ -642,6 +656,24 @@ check "...with the delivery day" "$(jget "$r" product.review_list.0.delivered_at
 check "...and the photo" "$(jget "$r" product.review_list.0.images)" "[$RP3]"
 check "...the username from the name given" "$(jget "$r" product.review_list.0.name)" "ot•••"
 r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "another past sale for the same buyer: same account" "$(sql "SELECT COUNT(*) FROM $DB.store_customers WHERE email = 'oldbuyer@example.com'")" "1"
+echo "--- (owner 2026-12-21) the review email again, in the new look, once, for sales recorded before it"
+OLDCOUNT=$(mail_count oldbuyer@example.com)
+r=$(apost store_admin_record_past_sale "{\"email\":\"resend.buyer@example.com\",\"name\":\"Wanjiru Kamau\",\"delivered_on\":\"$PAST\",\"items\":$PITEMS}"); NRS=$(jget "$r" order.number)
+r=$(apost store_admin_record_past_sale "{\"email\":\"resend.onway@example.com\",\"status\":\"shipped\",\"delivered_on\":\"$PAST\",\"items\":$PITEMS}"); NRW=$(jget "$r" order.number)
+check "one email for the sale when it was recorded" "$(mail_count resend.buyer@example.com)" "1"
+ONWCOUNT=$(mail_count resend.onway@example.com)
+# as if it was recorded before the new look came: the plain email, no time kept; the cut-off is the last order then
+sql "UPDATE $DB.store_orders SET review_mail_at = NULL WHERE number IN ('$NRS', '$NRW'); DELETE FROM $DB.store_settings WHERE name IN ('review_resend_done', 'review_resend_upto'); INSERT INTO $DB.store_settings (name, value) SELECT 'review_resend_upto', MAX(id) FROM $DB.store_orders"
+r=$(apost store_admin_record_past_sale "{\"email\":\"resend.after@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}")
+aget store_admin_orders >/dev/null
+check "the owner opens the orders: the buyer gets the new-look email again" "$(mail_count resend.buyer@example.com)" "2"
+M=$(mail_last resend.buyer@example.com); check "...the new look" "$(jget "$M" html)" "Write your review</a>"; check "...by first name" "$(jget "$M" text)" "Hello Wanjiru,"
+check "...not a buyer who already reviewed it in their own words" "$(mail_count oldbuyer@example.com)" "$OLDCOUNT"
+check "...not a sale recorded as on the way" "$(mail_count resend.onway@example.com)" "$ONWCOUNT"
+check "...not a sale recorded after the new look came (the owner unticked the email)" "$(mail_count resend.after@example.com)" "0"
+aget store_admin_orders >/dev/null; aget store_admin_reviews >/dev/null; get store_products >/dev/null
+check "...only once" "$(mail_count resend.buyer@example.com)" "2"
+check "...and then it is finished" "$(sql "SELECT value FROM $DB.store_settings WHERE name = 'review_resend_done'")" "1"
 echo "--- moving a past sale to the account the buyer made"
 r=$(apost store_admin_record_past_sale "{\"email\":\"typo.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NL=$(jget "$r" order.number)
 B5="browser5-$TS-abcdefgh"
@@ -684,6 +716,8 @@ check "...told why it is there" "$r" "so you can follow it here"
 check "...nothing to review before delivery" "$(jget "$r" reviewable)" "[]"
 r=$(apost store_admin_update_order "{\"number\":\"$NW\",\"status\":\"delivered\"}"); check "the owner marks it delivered as usual" "$(jget "$r" order.status)" "delivered"
 check "...the buyer is emailed" "$(jget "$(mail_last later.buyer@example.com)" subject)" "$NW"
+M=$(mail_last later.buyer@example.com); check "...delivered: the new-look email asks for a review (2026-12-21)" "$(jget "$M" subject)" "Your NexaPOS order $NW was delivered - how is it?"
+check "...with the button" "$(jget "$M" html)" "Write your review</a>"
 check "...the shop's stock is still not touched" "$(stock_of $PH)" "$STOCK_W"
 r=$(cget store_my_orders); check "...now they can review it" "$(jget "$r" reviewable.0.product_id)" "$PH"
 RW1=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id); RW2=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id)
@@ -842,6 +876,9 @@ NQ=$(jget "$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"pro
 if [ -n "$NQ" ]; then r=$(cpost store_order_qr "{\"number\":\"$NQ\"}"); check "an order request not yet approved: no QR code" "$r" "not waiting for a payment"; check "...and no QR box" "$(qr_flag $NQ)" "false"; else check "an order request could be placed for the QR test" "no" "yes"; fi
 r=$(apost store_admin_daraja_qr_test '{}'); check "the owner's KSh 1 test QR" "$(jget "$r" qr | cut -c1-22)" "data:image/png;base64,"; check "...for KSh 1" "$(da_last body.Amount)" "1"
 r=$(apost store_admin_daraja_qr_test '{}'); check "...not again within seconds" "$r" "Wait a few seconds"
+# (owner 2026-12-21) any amount, not only KSh 1
+sql "UPDATE $DB.store_settings SET value = '0' WHERE name = 'daraja_qr_test_at'"
+r=$(apost store_admin_daraja_qr_test '{"amount":"2,500"}'); check "a test QR for an amount the owner types" "$(jget "$r" amount)" "2500"; check "...asked of Safaricom for that amount" "$(da_last body.Amount)" "2500"
 r=$(curl -s -X POST "$LI?action=store_admin_daraja_qr_test" -H "Content-Type: application/json" -d '{}'); check "the test QR needs the admin secret" "$r" "admin secret"
 apost store_admin_save_daraja '{"enabled":true,"qr_enabled":false}' >/dev/null; check "switched off: the QR box goes" "$(qr_flag $N2)" "false"
 echo "--- the owner's KSh 1 test"
@@ -853,6 +890,19 @@ r=$(apost store_admin_daraja_test_check "{\"checkout_id\":\"$TC\"}"); check "bef
 da_set "$TC" paid
 r=$(apost store_admin_daraja_test_check "{\"checkout_id\":\"$TC\"}"); check "after it: it works" "$(jget "$r" message)" "It works"
 r=$(apost store_admin_daraja_test_check '{"checkout_id":"nope"}'); check "an unknown test: not found" "$r" "not found"
+# (owner 2026-12-21: "I can prompt any amount apart from KSh 1")
+for bad in '"0"' '"abc"' '"250001"' '"1.5"' '-5'; do
+  r=$(apost store_admin_daraja_test "{\"phone\":\"0712345678\",\"amount\":$bad}"); check "a prompt for $bad: refused" "$r" "whole amount in shillings, from 1 to 250,000"
+done
+sql "UPDATE $DB.store_settings SET value = '0' WHERE name = 'daraja_test_at'"
+r=$(apost store_admin_daraja_test '{"phone":"0712345678","amount":"1,500"}'); TA=$(jget "$r" checkout_id); check "a prompt for the amount the owner types" "$(jget "$r" message)" "KSh 1,500 prompt was sent to 0712•••678"
+check "...asked of Safaricom for KSh 1,500" "$(da_last body.Amount)" "1500"
+check "...named NEXAPOS on the phone (it may be a real payment), not a test" "$(da_last body.AccountReference)" "NEXAPOS"
+check "...kept with its amount" "$(sql "SELECT amount_shillings FROM $DB.store_daraja WHERE checkout_id = '$TA'")" "1500"
+da_set "$TA" paid
+r=$(apost store_admin_daraja_test_check "{\"checkout_id\":\"$TA\"}"); check "...and its check names the amount" "$(jget "$r" message)" "confirmed the KSh 1,500 payment"
+sql "UPDATE $DB.store_settings SET value = '0' WHERE name = 'daraja_test_at'"
+r=$(apost store_admin_daraja_test '{"phone":"0712345678","amount":250000}'); check "KSh 250,000 is allowed" "$(jget "$r" message)" "KSh 250,000 prompt was sent"
 apost store_admin_save_daraja '{"enabled":false}' >/dev/null; r=$(get store_products); check "switched off: the shop stops offering it" "$(jget "$r" mpesa_prompt)" "false"
 TOKEN=$OLD_TOKEN
 

@@ -29,7 +29,7 @@ let currentOrder = null;
 let editing = null;        // the product being edited: {id|null, images: [ids]}
 let searchTimer = null;
 let customerWords = {};     // what the customer reads for each stage (from the server)
-const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];
+const CONDITIONS = ['80%', '85%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];
 // ready-made order updates: [label, status ('' = keep), message]
 const TEMPLATES = [
   ['Payment received - preparing the order', 'processing', 'We have received your payment and are preparing your order.'],
@@ -639,12 +639,13 @@ async function loadProducts() {
   for (const p of products) {
     body.appendChild(el('tr', {}, [
       el('td', {}, [p.images.length ? el('img', { class: 'thumb', src: imageUrl(p.images[0]), alt: '' }) : el('span', { class: 'thumb' })]),
-      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + (p.shipping_time ? ' · ships: ' + p.shipping_time : '') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') })]),
+      el('td', {}, [el('strong', { text: p.name }), el('div', { class: 'muted small', text: (p.category ? p.category + ' · ' : '') + p.images.length + (p.images.length === 1 ? ' photo' : ' photos') + (p.shipping_time ? ' · ships: ' + p.shipping_time : '') + ' · ' + p.sold_orders + ' paid ' + (p.sold_orders === 1 ? 'order' : 'orders') }),
+        el('div', { class: 'show-small' }, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')])]),   // (phone: the Shop column is hidden)
       el('td', {}, p.on_sale
         ? [el('div', { text: money(p.sale_price_cents) }), el('div', { class: 'muted small', text: 'Discount (was ' + money(p.price_cents) + ')' + (p.sale_ends ? ' until ' + p.sale_ends : '') })]
         : [el('div', { text: money(p.price_cents) }), p.sale_price_cents !== null ? el('div', { class: 'muted small', text: 'Discount ended' }) : null]),
       el('td', { text: p.stock === null ? 'Not counted' : String(p.stock) }),
-      el('td', {}, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')]),
+      el('td', { class: 'hide-small' }, [pill(p.status, p.status === 'active' ? 'Shown' : 'Hidden')]),
       el('td', {}, [el('div', { class: 'row' }, [
         el('button', { type: 'button', class: 'small', 'data-edit-product': p.id, text: 'Edit' }),
         el('button', { type: 'button', class: 'small ghost', 'data-copy-product': p.id, text: 'Copy for chat' }),
@@ -652,7 +653,7 @@ async function loadProducts() {
       ])]),
     ]));
   }
-  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['', 'Product', 'Price', 'Stock', 'Shop', ''].map((h) => el('th', { text: h })))]), body]));
+  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['', 'Product', 'Price', 'Stock', 'Shop', ''].map((h) => el('th', { class: h === 'Shop' ? 'hide-small' : null, text: h })))]), body]));
 }
 
 function chatText(p) {
@@ -1152,15 +1153,17 @@ async function loadCustomers() {
   const body = el('tbody');
   for (const c of data.customers) {
     body.appendChild(el('tr', {}, [
-      el('td', {}, [el('strong', { text: c.name || '(no name yet)' }), el('div', { class: 'muted small', text: c.email })]),
-      el('td', { text: [c.phone, c.town].filter(Boolean).join(' · ') }),
+      el('td', {}, [el('strong', { text: c.name || '(no name yet)' }), el('div', { class: 'muted small', text: c.email }),
+        el('div', { class: 'show-small muted small', text: [c.phone, c.town].filter(Boolean).join(' · ') })]),   // (phone: that column is hidden)
+      el('td', { class: 'hide-small', text: [c.phone, c.town].filter(Boolean).join(' · ') }),
       el('td', { text: String(c.orders) }),
       el('td', { text: money(c.paid_cents) }),
       el('td', { class: 'hide-small muted small', text: 'Joined ' + when(c.created_at) + (c.last_seen_at ? '\nLast seen ' + when(c.last_seen_at) : '') }),
       el('td', {}, [el('button', { type: 'button', class: 'ghost', 'data-coupon-for': c.email, text: 'Give a coupon' })]),
     ]));
   }
-  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', '', ''].map((h) => el('th', { text: h })))]), body]));
+  // (the 5th column, joined / last seen, is hidden on a phone: its heading too, so the columns stay in line)
+  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Customer', 'Phone · town', 'Orders', 'Paid', '', ''].map((h, i) => el('th', { class: i === 1 || i === 4 ? 'hide-small' : null, text: h })))]), body]));
 }
 
 // ---- sales made before the online shop ------------------------------------------------------------------------------------------
@@ -1349,13 +1352,15 @@ async function testDarajaQr() {
   button.disabled = true;
   img.hidden = true;
   say('darajaMsg', '', 'Asking Safaricom for the QR code...');
-  const data = await api('store_admin_daraja_qr_test', {});
+  const data = await api('store_admin_daraja_qr_test', { amount: document.getElementById('darajaTestAmount').value });
   button.disabled = false;
   if (!data.success) { say('darajaMsg', 'err', data.message || 'The QR code could not be made.'); return; }
   if (typeof data.qr !== 'string' || !data.qr.startsWith('data:image/png;base64,')) { say('darajaMsg', 'err', 'Safaricom gave an odd answer.'); return; }
   img.src = data.qr;
   img.hidden = false;
-  say('darajaMsg', 'ok', 'Scan it with the M-Pesa app on your phone: it should show till ' + data.till + ' and KSh 1. You do not have to pay it.');
+  const amount = 'KSh ' + Number(data.amount || 1).toLocaleString('en-KE');
+  img.alt = 'Test M-Pesa QR code for ' + amount;
+  say('darajaMsg', 'ok', 'Scan it with the M-Pesa app on your phone: it should show till ' + data.till + ' and ' + amount + '. You do not have to pay it.');
 }
 
 async function saveDaraja() {
@@ -1374,8 +1379,8 @@ async function saveDaraja() {
 async function testDaraja() {
   const button = document.getElementById('darajaTestBtn');
   button.disabled = true;
-  say('darajaMsg', '', 'Sending the KSh 1 prompt...');
-  const data = await api('store_admin_daraja_test', { phone: document.getElementById('darajaTestPhone').value });
+  say('darajaMsg', '', 'Sending the prompt...');
+  const data = await api('store_admin_daraja_test', { phone: document.getElementById('darajaTestPhone').value, amount: document.getElementById('darajaTestAmount').value });
   button.disabled = false;
   if (!data.success) { say('darajaMsg', 'err', data.message || 'The test could not be sent.'); return; }
   darajaTestId = data.checkout_id;

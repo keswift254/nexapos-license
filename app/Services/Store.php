@@ -194,7 +194,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v14_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v15_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -531,6 +531,14 @@ final class Store
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_orders ADD COLUMN coupon_code VARCHAR(20) NULL AFTER paid_cents, ADD COLUMN discount_cents INT NOT NULL DEFAULT 0 AFTER coupon_code');
         }
+        // (owner 2026-12-21) when the (new-look) review email went out for the order; NULL = never, or the old plain one.
+        // The sales recorded until this column came get the new-look email once (resendReviewMails); later ones never again.
+        $column->execute(['store_orders', 'review_mail_at']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_orders ADD COLUMN review_mail_at TIMESTAMP NULL DEFAULT NULL');
+            $pdo->prepare('INSERT IGNORE INTO store_settings (name, value) VALUES (?, ?)')
+                ->execute(['review_resend_upto', (string) (int) $pdo->query('SELECT COALESCE(MAX(id), 0) FROM store_orders')->fetchColumn()]);
+        }
         self::$tablesChecked = true;
         @file_put_contents($note, gmdate('c'));
     }
@@ -582,13 +590,13 @@ final class Store
         return 'KSh ' . number_format($whole) . ($rest !== 0 ? '.' . str_pad((string) $rest, 2, '0', STR_PAD_LEFT) : '');
     }
 
-    private function mail(string $to, string $subject, string $text): void
+    private function mail(string $to, string $subject, string $text, ?string $html = null): void
     {
         if ($to === '' || filter_var($to, FILTER_VALIDATE_EMAIL) === false) {
             return;
         }
         try {
-            (new Mailer($this->config))->send($to, $subject, $text, null, (string) ($this->config['notify_email'] ?? ''));
+            (new Mailer($this->config))->send($to, $subject, $text, $html, (string) ($this->config['notify_email'] ?? ''));
         } catch (\Throwable $e) {
             // best effort: an email hiccup never touches an order
             error_log('[nexapos_license] Store email failed: ' . $e->getMessage());
@@ -733,8 +741,29 @@ final class Store
     // Stored as {"storage":[{"label":"256GB","extra_cents":0},...],"colour":[...],"condition":[...]}; a group with no choices is
     // left out. The customer picks one choice of each group; the item's price is the product's price plus the choices' extras.
     public const OPTION_GROUPS = ['storage' => 'Storage', 'ram' => 'RAM', 'colour' => 'Colour', 'condition' => 'Condition'];   // (2026-12-20 owner: + RAM)
-    public const CONDITIONS = ['80%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
+    public const CONDITIONS = ['80%', '85%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
     private const MAX_CHOICES = 12;
+
+    /**
+     * (owner 2026-12-21: "make it accept weeks and months if I type") The shipping time stays the owner's own words; only
+     * a time typed short is written out: "2-3 wks" -> "2-3 weeks", "1 mo" -> "1 month", "5d" -> "5 days", "1 weeks" ->
+     * "1 week", "2 to 3 Months" -> "2 to 3 months". Anything else is kept exactly as typed. A bare "m" is left alone
+     * (minutes? metres?).
+     */
+    public static function shippingWords(string $text): string
+    {
+        $units = ['d' => 'day', 'day' => 'day', 'days' => 'day', 'dys' => 'day', 'w' => 'week', 'wk' => 'week', 'wks' => 'week',
+            'week' => 'week', 'weeks' => 'week', 'mo' => 'month', 'mos' => 'month', 'mth' => 'month', 'mths' => 'month',
+            'month' => 'month', 'months' => 'month'];
+        $out = preg_replace_callback('/\b(\d{1,3})(?:\s*(-|–|to)\s*(\d{1,3}))?\s*(days|day|dys|d|weeks|week|wks|wk|w|months|month|mths|mth|mos|mo)\b/iu',
+            static function (array $m) use ($units): string {
+                $unit = $units[strtolower($m[4])];
+                $last = isset($m[3]) && $m[3] !== '' ? (int) $m[3] : (int) $m[1];
+                $range = $m[1] . (isset($m[3]) && $m[3] !== '' ? (strtolower($m[2]) === 'to' ? ' to ' : $m[2]) . $m[3] : '');
+                return $range . ' ' . $unit . ($last === 1 ? '' : 's');
+            }, $text);
+        return is_string($out) ? mb_substr($out, 0, 80) : $text;
+    }
 
     /** "80% new", "Good condition", "Used": how a condition is worded to customers (owner 2026-12-21: "80% new"). */
     public static function conditionWords(string $label): string
@@ -3206,10 +3235,8 @@ final class Store
                 . "\nSent: " . self::day($day) . "\n\nYou can follow it on " . $this->siteBase() . "/account/ - sign in with this email address (we send you a 4-digit code). "
                 . "We will email you when it is delivered, and then you can review what you bought.\n\nThank you!");
         } elseif ($email !== '' && ($body['invite'] ?? true) !== false) {
-            $this->mail($email, 'Review what you bought from NexaPOS',
-                'Hello' . ($name !== '' ? ' ' . explode(' ', $name)[0] : '') . ",\n\nThank you for buying from NexaPOS:\n" . $this->itemsText($lines)
-                . "\nDelivered: " . self::day($day) . "\n\nWe now have an online shop, and we would love to hear what you think. Sign in on "
-                . $this->siteBase() . "/account/ with this email address (we send you a 4-digit code, no password), open Reviews, give your stars and add photos if you like.\n\nThank you!");
+            // (2026-12-21) the new-look review email (ReviewMail)
+            $this->sendReviewMail('past', $email, $name, [$orderId], self::day($day), $number, '', $customerId);
         }
         return [['success' => true, 'order' => $this->orderView($this->orderByNumber($number), true)], 200];
     }
@@ -3587,9 +3614,33 @@ final class Store
             'till' => $this->daraja?->till() ?? '', 'phone' => (string) $order['delivery_phone']], 200];
     }
 
-    /** A KSh 1 QR code for the owner to scan, to try the settings (not kept). @return array{0: array, 1: int} */
-    public function adminDarajaQrTest(): array
+    public const TEST_MAX_SHILLINGS = 250000;
+
+    /**
+     * (owner 2026-12-21: "I can prompt any amount apart from KSh 1") The owner's test prompt and test QR code are for KSh 1
+     * unless the owner types another whole amount, up to M-Pesa's KSh 250,000 a payment. [shillings, or the refusal]
+     * @return array{0: ?int, 1: string}
+     */
+    private static function testShillings(array $body): array
     {
+        $raw = $body['amount'] ?? 1;
+        if (is_string($raw)) {
+            $raw = str_replace([',', ' '], '', trim($raw));
+            $raw = $raw === '' ? 1 : $raw;
+        }
+        if (!(is_int($raw) || (is_string($raw) && preg_match('/^[0-9]{1,7}$/', $raw))) || (int) $raw < 1 || (int) $raw > self::TEST_MAX_SHILLINGS) {
+            return [null, 'Type a whole amount in shillings, from 1 to ' . number_format(self::TEST_MAX_SHILLINGS) . '.'];
+        }
+        return [(int) $raw, ''];
+    }
+
+    /** A QR code (KSh 1 unless the owner typed another amount) for the owner to scan, to try the settings (not kept). @return array{0: array, 1: int} */
+    public function adminDarajaQrTest(array $body = []): array
+    {
+        [$shillings, $refusal] = self::testShillings($body);
+        if ($shillings === null) {
+            return self::fail($refusal);
+        }
         if (!($this->daraja?->qrConfigured() ?? false)) {
             return self::fail('Add the Daraja settings on the server first (config/daraja.local.php): ' . implode(', ', $this->daraja?->qrMissing() ?? []) . '.');
         }
@@ -3602,11 +3653,11 @@ final class Store
         if ($token === null) {
             return self::fail('Safaricom did not accept the keys for the QR code (or could not be reached). Check qr_consumer_key and qr_consumer_secret (or consumer_key and consumer_secret) in config/daraja.local.php.', 502);
         }
-        $png = $this->daraja?->qrCode(1, 'TEST', $token);
+        $png = $this->daraja?->qrCode($shillings, 'TEST', $token);
         if ($png === null) {
             return self::fail('Safaricom did not make the QR code. Check that the Dynamic QR API is on your Daraja app and that till is your till number.', 502);
         }
-        return [['success' => true, 'qr' => 'data:image/png;base64,' . base64_encode($png), 'till' => $this->daraja?->till() ?? ''], 200];
+        return [['success' => true, 'qr' => 'data:image/png;base64,' . base64_encode($png), 'till' => $this->daraja?->till() ?? '', 'amount' => $shillings], 200];
     }
 
     /** The owner's Daraja status: which settings are missing (names only), the switch, the till. */
@@ -3637,9 +3688,13 @@ final class Store
         return [['success' => true, 'daraja' => $this->darajaStatus()], 200];
     }
 
-    /** A KSh 1 prompt to the owner's own phone, to try the keys. @return array{0: array, 1: int} */
+    /** A prompt (KSh 1 unless the owner typed another amount) to a phone the owner types, to try the keys. @return array{0: array, 1: int} */
     public function adminDarajaTest(array $body): array
     {
+        [$shillings, $refusal] = self::testShillings($body);
+        if ($shillings === null) {
+            return self::fail($refusal);
+        }
         if (!($this->daraja?->configured() ?? false)) {
             return self::fail('Add the Daraja settings on the server first (config/daraja.local.php).');
         }
@@ -3656,13 +3711,15 @@ final class Store
         if ($token === null) {
             return self::fail('Safaricom did not accept the consumer key and secret (or could not be reached). Check them in config/daraja.local.php.', 502);
         }
-        $answer = $this->daraja->prompt($phone, 1, 'NEXAPOSTEST', 'Test', $this->noticeUrl(), $token);
+        // KSh 1 is the owner's own test; another amount may be a real payment, so the phone shows "NEXAPOS", not "test"
+        $answer = $shillings === 1 ? $this->daraja->prompt($phone, 1, 'NEXAPOSTEST', 'Test', $this->noticeUrl(), $token)
+            : $this->daraja->prompt($phone, $shillings, 'NEXAPOS', 'Payment', $this->noticeUrl(), $token);
         if (!$answer['ok']) {
             return self::fail('Safaricom refused the prompt: ' . mb_substr($answer['message'], 0, 200) . ' Check the shortcode, till number and passkey.', 502);
         }
-        $this->pdo->prepare("INSERT INTO store_daraja (order_id, checkout_id, merchant_id, phone, amount_shillings, status, created_at, updated_at) VALUES (NULL, ?, ?, ?, 1, 'waiting', UTC_TIMESTAMP(), UTC_TIMESTAMP())")
-            ->execute([$answer['checkout_id'], substr($answer['merchant_id'], 0, 80), $phone]);
-        return [['success' => true, 'checkout_id' => $answer['checkout_id'], 'message' => 'A KSh 1 prompt was sent to ' . self::maskedPhone($phone) . '. Enter your PIN, then press Check the test.'], 200];
+        $this->pdo->prepare("INSERT INTO store_daraja (order_id, checkout_id, merchant_id, phone, amount_shillings, status, created_at, updated_at) VALUES (NULL, ?, ?, ?, ?, 'waiting', UTC_TIMESTAMP(), UTC_TIMESTAMP())")
+            ->execute([$answer['checkout_id'], substr($answer['merchant_id'], 0, 80), $phone, $shillings]);
+        return [['success' => true, 'checkout_id' => $answer['checkout_id'], 'message' => 'A ' . self::money($shillings * 100) . ' prompt was sent to ' . self::maskedPhone($phone) . '. Enter the PIN on that phone, then press Check the test.'], 200];
     }
 
     /** @return array{0: array, 1: int} */
@@ -3680,11 +3737,127 @@ final class Store
             $row = $find->fetch(PDO::FETCH_ASSOC);
         }
         $words = match ((string) $row['status']) {
-            'paid' => 'It works: Safaricom confirmed the KSh 1 payment' . ($row['receipt'] !== '' ? ' (' . $row['receipt'] . ')' : '') . '. You can switch the prompt on for customers.',
+            'paid' => 'It works: Safaricom confirmed the ' . self::money((int) $row['amount_shillings'] * 100) . ' payment' . ($row['receipt'] !== '' ? ' (' . $row['receipt'] . ')' : '') . '. You can switch the prompt on for customers.',
             'waiting' => 'Still waiting for the PIN on your phone. Press Check the test again in a few seconds.',
             default => 'Not paid: ' . ($row['result_desc'] !== '' ? $row['result_desc'] : 'the prompt was cancelled or timed out') . '.',
         };
         return [['success' => true, 'status' => (string) $row['status'], 'message' => $words], 200];
+    }
+
+    // ---- the review email (owner 2026-12-21: "too plain fix that and if the email was already sent resend it") ---------
+    /**
+     * The new-look review email (ReviewMail) to [$email] for [$orderIds] (one customer's): the items they can review and have
+     * not reviewed in their own words yet, each once, with the product's photo. Nothing is sent when no such item is left.
+     * The orders are marked with the time it went out. @return bool whether it was sent
+     */
+    private function sendReviewMail(string $kind, string $email, string $name, array $orderIds, string $day, string $orderNumber, string $note, ?int $customerId): bool
+    {
+        if ($orderIds === [] || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            return false;
+        }
+        $in = implode(',', array_fill(0, count($orderIds), '?'));
+        $stmt = $this->pdo->prepare(
+            "SELECT i.name, i.product_id FROM store_order_items i JOIN store_products p ON p.id = i.product_id AND p.deleted_at IS NULL
+             WHERE i.order_id IN ($in)" . ($customerId !== null
+                ? ' AND NOT EXISTS (SELECT 1 FROM store_reviews r WHERE r.product_id = i.product_id AND r.customer_id = ? AND r.auto = 0)' : '')
+            . ' ORDER BY i.order_id, i.id'
+        );
+        $stmt->execute($customerId !== null ? array_merge(array_values($orderIds), [$customerId]) : array_values($orderIds));
+        $rows = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $rows[(int) $r['product_id']] ??= (string) $r['name'];
+        }
+        if ($rows === []) {
+            return false;
+        }
+        $images = $this->imagesFor(array_keys($rows));
+        $base = (string) ($this->config['public_base_url'] ?? 'https://license.nexapos.cc/index.php');
+        $items = [];
+        foreach ($rows as $productId => $itemName) {
+            $first = $images[$productId][0] ?? null;
+            $items[] = ['name' => $itemName, 'image_url' => $first === null ? null : $base . '?action=store_image&id=' . $first . '&s=t'];
+        }
+        $mail = ReviewMail::build(['kind' => $kind, 'first_name' => $name !== '' ? explode(' ', trim($name))[0] : '', 'items' => $items,
+            'day' => $day, 'order_number' => $orderNumber, 'note' => $note, 'site' => $this->siteBase()]);
+        $this->mail($email, $mail['subject'], $mail['text'], $mail['html']);
+        $this->pdo->prepare("UPDATE store_orders SET review_mail_at = UTC_TIMESTAMP() WHERE id IN ($in)")->execute(array_values($orderIds));
+        return true;
+    }
+
+    /** An order the owner just marked delivered: the new-look email asking for a review. False = not sent (no email, nothing to review). */
+    private function deliveredReviewMail(array $order, string $note): bool
+    {
+        $c = $this->pdo->prepare('SELECT email, name FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $customer = $c->fetch(PDO::FETCH_ASSOC);
+        if (!$customer) {
+            return false;
+        }
+        $today = (new \DateTimeImmutable('now', new \DateTimeZone('Africa/Nairobi')))->format('Y-m-d');
+        return $this->sendReviewMail('delivered', (string) $customer['email'], self::buyerName((string) $order['delivery_name'], (string) $customer['name']),
+            [(int) $order['id']], self::day($today), (string) $order['number'], $note, (int) $order['customer_id']);
+    }
+
+    /** The name to greet: the order's name, unless it is only the email or "Buyer" (a sale recorded with no name). */
+    private static function buyerName(string $deliveryName, string $accountName): string
+    {
+        $name = trim($deliveryName);
+        return $name === '' || $name === 'Buyer' || str_contains($name, '@') ? trim($accountName) : $name;
+    }
+
+    /**
+     * (owner 2026-12-21: "if the email was already sent resend it", "automatically once") The sales the owner recorded as
+     * already delivered with the buyer's email before the new-look email came (the ones that got the old plain review
+     * email) get the new one once: one email per buyer, only the items they have not reviewed in their own words. Sales
+     * recorded after it are never resent (review_resend_upto is the last order id from before). Runs when the owner opens
+     * the orders (up to 5 buyers) and with the hourly automatic ratings (up to 3), so no page waits long for the emails,
+     * until none is left; each order is claimed before its email goes, so two pages at once cannot send it twice.
+     * @return int emails sent
+     */
+    public function resendReviewMails(int $limit = 5): int
+    {
+        if ($this->setting('review_resend_done') === '1') {
+            return 0;
+        }
+        $upto = (int) ($this->setting('review_resend_upto') ?? 0);
+        // recorded already delivered = its first update is "delivered" (sales recorded on the way got no review email)
+        $due = $this->pdo->prepare(
+            "SELECT o.id, o.number, o.customer_id, o.paid_at, o.delivery_name, c.email, c.name FROM store_orders o JOIN store_customers c ON c.id = o.customer_id
+             WHERE o.id <= ? AND o.payment_method = 'manual' AND o.status = 'delivered' AND o.review_mail_at IS NULL AND c.email <> ''
+               AND (SELECT e.status FROM store_order_events e WHERE e.order_id = o.id ORDER BY e.id LIMIT 1) = 'delivered'
+             ORDER BY o.customer_id, o.id"
+        );
+        $due->execute([$upto]);
+        $byCustomer = [];
+        foreach ($due->fetchAll(PDO::FETCH_ASSOC) as $o) {
+            $byCustomer[(int) $o['customer_id']][] = $o;
+        }
+        if ($byCustomer === []) {
+            $this->saveSetting('review_resend_done', '1');
+            return 0;
+        }
+        $claim = $this->pdo->prepare('UPDATE store_orders SET review_mail_at = UTC_TIMESTAMP() WHERE id = ? AND review_mail_at IS NULL');
+        $sent = 0;
+        foreach (array_slice($byCustomer, 0, max(1, $limit), true) as $customerId => $orders) {
+            $mine = [];
+            foreach ($orders as $o) {
+                $claim->execute([$o['id']]);
+                if ($claim->rowCount() === 1) {
+                    $mine[] = $o;
+                }
+            }
+            if ($mine === []) {
+                continue;
+            }
+            $last = end($mine);
+            $day = substr((string) ($last['paid_at'] ?? ''), 0, 10);
+            $name = self::buyerName((string) $last['delivery_name'], (string) $last['name']);
+            if ($this->sendReviewMail('past', (string) $last['email'], $name, array_map(static fn (array $o): int => (int) $o['id'], $mine),
+                preg_match('/^\d{4}-\d{2}-\d{2}$/', $day) ? self::day($day) : 'some time ago', (string) $last['number'], '', $customerId)) {
+                $sent++;
+            }
+        }
+        return $sent;
     }
 
     // ---- automatic ratings ------------------------------------------------------------------------------------------------
@@ -3703,6 +3876,7 @@ final class Store
             return 0;
         }
         $this->saveSetting('auto_reviews_at', (string) time());
+        $this->resendReviewMails(3);
         $due = $this->pdo->query(
             "SELECT i.id, i.product_id, o.customer_id FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
              WHERE o.status = 'delivered' AND i.auto_review_done = 0 AND i.product_id IS NOT NULL AND o.customer_id IS NOT NULL
@@ -3778,6 +3952,7 @@ final class Store
     {
         $this->matchMpesa();
         $this->sweepPrompts();
+        $this->resendReviewMails(5);
         $where = [];
         $args = [];
         $status = (string) ($query['status'] ?? '');
@@ -3942,6 +4117,9 @@ final class Store
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
             $this->sendReceipt((int) $order['id'], (string) $c->fetchColumn(), $note);
+        } elseif (($body['notify'] ?? true) !== false && $status === 'delivered' && $order['customer_id'] !== null
+            && !($split && self::balanceOf($order) > 0) && $this->deliveredReviewMail($order, $note)) {
+            // (2026-12-21) delivered: the new-look email that also asks for a review (sent by deliveredReviewMail)
         } elseif (($body['notify'] ?? true) !== false) {
             $c = $this->pdo->prepare('SELECT email FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
@@ -4027,7 +4205,7 @@ final class Store
             if (!is_string($body['shipping_time']) || mb_strlen(trim($body['shipping_time'])) > 80) {
                 return self::fail('Keep the shipping time short: at most 80 characters.');
             }
-            $shippingTime = self::line($body['shipping_time'], 80);
+            $shippingTime = self::shippingWords(self::line($body['shipping_time'], 80));
         }
         // (2026-12-21) which last-mile delivery fees it pays; changed only when the page sends it (a new product without it:
         // a laptop when its category says so, else phone fees)
