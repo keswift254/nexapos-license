@@ -1037,6 +1037,15 @@ check "...a backup code use is emailed" "$(jget "$(mail_last $SE)" subject)" "ba
 r=$(cget store_me); check "...7 backup codes left" "$(jget "$r" customer.backup_codes_left)" "7"
 post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$(ecode $SE)\",\"totp\":\"$B1\"}"); check "a backup code works once" "$r" "not right"
+echo "--- authenticator codes cannot be guessed without end (security review 2026-12-25)"
+sql "UPDATE $DB.license_email_codes SET created_at = DATE_SUB(created_at, INTERVAL 2 HOUR) WHERE email='$SE'"
+GB="guess-browser-$TS-abcdef"
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$GB\",\"code\":\"1234\",\"totp\":\"000000\"}"); check "no emailed code asked for on this browser: refused before the authenticator code is looked at" "$r" "has expired"
+check_not "...it says nothing about the authenticator code" "$r" "authenticator code is not right"
+post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$GB\"}" >/dev/null; GC=$(ecode $SE)
+for i in 1 2 3 4 5; do post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$GB\",\"code\":\"$GC\",\"totp\":\"00000$i\"}" >/dev/null; done
+r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$GB\",\"code\":\"$GC\",\"totp\":\"$B2\"}"); check "5 wrong authenticator guesses use up the emailed code: even the right codes are refused" "$r" "Too many wrong codes"
+check "...the backup code was not spent by that refusal" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE' AND c.used_at IS NULL")" "7"
 echo "--- forgot password"
 post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null; EC=$(ecode $SE)
 r=$(post store_reset_password "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"password\":\"short\"}"); check "a new password needs 8 characters" "$r" "at least 8"
@@ -1045,6 +1054,7 @@ r=$(post store_reset_password "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"x\"}"); check "the old password stops working" "$r" "email or password is wrong"
 echo "--- turning the authenticator off"
 r=$(cpost store_totp_disable '{"code":"000000"}'); check "turning off needs a code" "$r" "not right"
+check "...a wrong code counts as a wrong try of the account (security review 2026-12-25)" "$(sql "SELECT COUNT(*) FROM $DB.store_signin_tries WHERE email='$SE' AND ip=''")" "1"
 sql "UPDATE $DB.store_customers SET last_totp_step = 0 WHERE email='$SE'"
 r=$(cpost store_totp_disable "{\"code\":\"$(totp_now $KEY)\"}"); check "a right code turns it off" "$(jget "$r" customer.totp_on)" "false"
 check "...the backup codes are gone" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE'")" "0"

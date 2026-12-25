@@ -150,6 +150,39 @@ final class EmailCheck
         return [['success' => true, 'confirmed' => true, 'message' => 'Email confirmed.'], 200];
     }
 
+    /**
+     * (security review 2026-12-25) Uses up one try of the newest live code for this email on this device, without
+     * comparing it: a shop sign-in spends one before it even looks at an authenticator code, so authenticator codes can
+     * only be guessed as fast as emailed codes can (MAX_ATTEMPTS per code, CODES_PER_EMAIL_PER_HOUR) - not without end.
+     * Null when a try was spent; otherwise the refusal (no live code, or its tries are used up).
+     *
+     * @return array{0: array, 1: int}|null
+     */
+    public function spendAttempt(array $body): ?array
+    {
+        [$deviceId, $email, $problem] = $this->who($body);
+        if ($problem !== null) {
+            return $problem;
+        }
+        Database::ensureEmailCodeTable();
+        $find = $this->pdo->prepare(
+            'SELECT id FROM license_email_codes
+             WHERE email = ? AND device_id = ? AND used = 0 AND expires_at > UTC_TIMESTAMP()
+             ORDER BY id DESC LIMIT 1'
+        );
+        $find->execute([$email, $deviceId]);
+        $id = $find->fetchColumn();
+        if ($id === false) {
+            return [['success' => false, 'message' => 'That code is not right, or it has expired. Check the email, or send a new code.'], 422];
+        }
+        $spend = $this->pdo->prepare('UPDATE license_email_codes SET attempts = attempts + 1 WHERE id = ? AND used = 0 AND attempts < ' . self::MAX_ATTEMPTS);
+        $spend->execute([(int) $id]);
+        if ($spend->rowCount() !== 1) {
+            return [['success' => false, 'message' => 'Too many wrong codes. Send a new code.'], 429];
+        }
+        return null;
+    }
+
     /** Was [$email] confirmed on [$deviceId] within the last CONFIRMED_HOURS? */
     public function confirmedRecently(string $email, string $deviceId): bool
     {
