@@ -1,0 +1,215 @@
+/* NexaPOS shop admin - glass design (owner 2026-12-25: "make the store.html a better design glass morphism").
+   Loaded after the page's own styles and admin-glass.css, for <body class="store-glass"> only. Looks only: surfaces,
+   colours, shapes and light motion - no layout a control depends on, no behaviour. NexaPOS indigo stays the main
+   colour (owner 2026-12-13: indigo, not gold); light or dark follows the computer as before. */
+
+body.store-glass {
+  --sg-accent-2: #7c3aed;
+  --sg-grad: linear-gradient(135deg, #4f46e5 0%, #6d28d9 100%);
+  --sg-grad-hover: linear-gradient(135deg, #4338ca 0%, #5b21b6 100%);
+  --sg-panel: linear-gradient(155deg, rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0.52) 60%), rgba(255, 255, 255, 0.3);
+  --sg-solid: rgba(250, 251, 255, 0.9);
+  --sg-line: rgba(79, 70, 229, 0.12);
+  --sg-hover: rgba(79, 70, 229, 0.07);
+  --sg-field: rgba(255, 255, 255, 0.7);
+  --sg-field-border: rgba(79, 70, 229, 0.16);
+  --sg-ring: rgba(79, 70, 229, 0.22);
+  --sg-shadow: 0 1px 1px rgba(15, 23, 42, 0.03), 0 18px 40px -22px rgba(30, 27, 75, 0.35);
+  --sg-shadow-hover: 0 1px 1px rgba(15, 23, 42, 0.04), 0 26px 50px -22px rgba(30, 27, 75, 0.45);
+  --sg-orb-1: rgba(99, 102, 241, 0.28);
+  --sg-orb-2: rgba(168, 85, 247, 0.2);
+  --sg-orb-3: rgba(20, 184, 166, 0.16);
+  /* the status colours of the tiles and pills */
+  --sg-amber: #d97706;
+  --sg-green: #059669;
+  --sg-blue: #2563eb;
+  --sg-violet: #7c3aed;
+  --sg-indigo: #4f46e5;
+}
+@media (prefers-color-scheme: dark) {
+  body.store-glass {
+    --sg-panel: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.025) 55%), rgba(15, 17, 32, 0.62);
+    --sg-solid: rgba(16, 18, 33, 0.9);
+    --sg-line: rgba(255, 255, 255, 0.08);
+    --sg-hover: rgba(129, 140, 248, 0.1);
+    --sg-field: rgba(0, 0, 0, 0.28);
+    --sg-field-border: rgba(255, 255, 255, 0.12);
+    --sg-ring: rgba(129, 140, 248, 0.32);
+    --sg-shadow: 0 1px 1px rgba(0, 0, 0, 0.2), 0 20px 44px -24px rgba(0, 0, 0, 0.75);
+    --sg-shadow-hover: 0 1px 1px rgba(0, 0, 0, 0.25), 0 28px 54px -24px rgba(0, 0, 0, 0.85);
+    --sg-orb-1: rgba(99, 102, 241, 0.3);
+    --sg-orb-2: rgba(168, 85, 247, 0.22);
+    --sg-orb-3: rgba(20, 184, 166, 0.14);
+    --sg-amber: #fbbf24;
+    --sg-green: #34d399;
+    --sg-blue: #60a5fa;
+    --sg-violet: #a78bfa;
+    --sg-indigo: #818cf8;
+  }
+}
+
+/* soft colour light behind the glass (still, so it costs nothing while scrolling) */
+body.store-glass::after {
+  content: ""; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(42vmax 42vmax at 8% 6%, var(--sg-orb-1), transparent 62%),
+    radial-gradient(38vmax 38vmax at 96% 18%, var(--sg-orb-2), transparent 64%),
+    radial-gradient(40vmax 40vmax at 70% 100%, var(--sg-orb-3), transparent 62%);
+}
+
+/* ---- the header ---------------------------------------------------------------------------------------------------- */
+body.store-glass .page-head {
+  padding: 16px 20px; border-radius: 22px; margin-bottom: 16px;
+  background: var(--sg-panel); border: 1px solid var(--glass-border); box-shadow: var(--sg-shadow), var(--glass-edge);
+  -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
+}
+body.store-glass .page-head .logo {
+  width: 52px; height: 52px; flex: none; display: grid; place-items: center; border-radius: 16px;
+  background: var(--sg-grad); color: #fff; box-shadow: 0 12px 26px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+body.store-glass .page-head .logo svg { width: 28px; height: 28px; display: block; }
+body.store-glass h1 { font-size: 25px; font-weight: 800; }
+body.store-glass h1 .gold {
+  background: var(--sg-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+@media (prefers-color-scheme: dark) {
+  body.store-glass h1 .gold { background: linear-gradient(135deg, #a5b4fc, #c4b5fd); -webkit-background-clip: text; background-clip: text; }
+}
+body.store-glass .page-head .sub a {
+  display: inline-block; padding: 1px 10px; margin: 2px 0; border-radius: 999px; text-decoration: none; font-weight: 600; font-size: 13px;
+  background: var(--sg-hover); border: 1px solid var(--sg-line);
+}
+body.store-glass .page-head .sub a:hover { background: var(--sg-ring); }
+
+/* ---- the tiles: one colour per stage, the number large --------------------------------------------------------------- */
+body.store-glass .tiles { gap: 14px; }
+body.store-glass .tile {
+  --tone: var(--sg-indigo);
+  position: relative; overflow: hidden; border-radius: 18px; padding: 16px 16px 14px 18px;
+  background: var(--sg-panel); box-shadow: var(--sg-shadow), var(--glass-edge);
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+body.store-glass .tile::before {
+  content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 4px; border-radius: 0 4px 4px 0; background: var(--tone);
+  box-shadow: 0 0 14px var(--tone);
+}
+body.store-glass .tile::after {
+  content: ""; position: absolute; right: -30px; top: -30px; width: 90px; height: 90px; border-radius: 50%;
+  background: radial-gradient(circle, var(--tone), transparent 70%); opacity: 0.16; pointer-events: none;
+}
+body.store-glass .tile .n { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; color: var(--tone); line-height: 1.15; }
+body.store-glass .tile .w { font-weight: 600; }
+body.store-glass button.tile:hover:not(:disabled) { transform: translateY(-2px); box-shadow: var(--sg-shadow-hover), var(--glass-edge); background: var(--sg-panel); }
+body.store-glass .tile[data-filter="requested"] { --tone: var(--sg-amber); }
+body.store-glass .tile[data-filter="awaiting_payment"] { --tone: var(--sg-amber); }
+body.store-glass .tile[data-filter="paid"] { --tone: var(--sg-green); }
+body.store-glass .tile[data-filter="processing"] { --tone: var(--sg-blue); }
+body.store-glass .tile[data-filter="shipped"] { --tone: var(--sg-violet); }
+body.store-glass .tile[data-filter=""] .n { font-size: 22px; }
+/* a note among the tiles (Paystack not set up) runs the full width under them */
+body.store-glass .tiles .warn-box { grid-column: 1 / -1; margin-top: 0; }
+
+/* ---- the tab bar: one glass strip that stays in view while scrolling -------------------------------------------------- */
+body.store-glass .after-sign-in > .row {
+  position: -webkit-sticky; position: sticky; top: 10px; z-index: 5;
+  padding: 8px; border-radius: 18px;
+  background: var(--sg-panel); border: 1px solid var(--glass-border); box-shadow: var(--sg-shadow), var(--glass-edge);
+  -webkit-backdrop-filter: blur(22px) saturate(170%); backdrop-filter: blur(22px) saturate(170%);
+}
+body.store-glass .tabs { margin-bottom: 0; gap: 4px; }
+body.store-glass .tabs button {
+  background: transparent; border-color: transparent; color: var(--muted); padding: 8px 15px; font-weight: 650; box-shadow: none;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+body.store-glass .tabs button:hover:not(:disabled):not(.on) { background: var(--sg-hover); color: var(--text); }
+body.store-glass .tabs button.on { background: var(--sg-grad); color: #fff; border-color: transparent; box-shadow: 0 8px 20px -8px var(--glow); }
+
+/* ---- cards ------------------------------------------------------------------------------------------------------------ */
+body.store-glass .card { border-radius: 22px; padding: 20px 22px; background: var(--sg-panel); box-shadow: var(--sg-shadow), var(--glass-edge); }
+body.store-glass .card:hover { box-shadow: var(--sg-shadow), var(--glass-edge); }
+body.store-glass section.card h2 { font-size: 19px; font-weight: 750; letter-spacing: -0.01em; }
+body.store-glass #setupCard { border-radius: 6px; }
+
+/* ---- buttons: indigo gradient with a soft glow; the quiet ones are glass ------------------------------------------- */
+body.store-glass :where(button:not(.ghost):not(.danger):not(.tile)) {
+  background: var(--sg-grad); box-shadow: 0 8px 18px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  border-radius: 11px; transition: filter 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+}
+body.store-glass :where(button:not(.ghost):not(.danger):not(.tile)):hover:not(:disabled) { background: var(--sg-grad-hover); box-shadow: 0 10px 22px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
+body.store-glass :where(button):active:not(:disabled) { transform: translateY(1px); }
+body.store-glass button.ghost, body.store-glass button.danger {
+  background: var(--sg-field); border-color: var(--sg-field-border); border-radius: 11px;
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+body.store-glass button.ghost:hover:not(:disabled) { background: var(--sg-hover); border-color: var(--sg-ring); }
+body.store-glass button.danger:hover:not(:disabled) { background: var(--danger-soft); }
+
+/* ---- fields ------------------------------------------------------------------------------------------------------------- */
+body.store-glass input:not([type=checkbox]):not([type=radio]), body.store-glass select, body.store-glass textarea {
+  background: var(--sg-field); border-color: var(--sg-field-border); border-radius: 11px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+body.store-glass input:focus, body.store-glass select:focus, body.store-glass textarea:focus {
+  outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; box-shadow: 0 0 0 5px var(--sg-ring);
+}
+body.store-glass input[type=checkbox], body.store-glass input[type=radio] { accent-color: var(--accent); }
+
+/* ---- lists ------------------------------------------------------------------------------------------------------------ */
+body.store-glass th { border-bottom-color: var(--sg-line); font-weight: 700; }
+body.store-glass td { border-bottom-color: var(--sg-line); }
+body.store-glass tr.click td, body.store-glass tr[data-customer] td { transition: background 0.12s ease; }
+body.store-glass tr.click:hover td, body.store-glass tr[data-customer]:hover td { background: var(--sg-hover); }
+body.store-glass tr.click:hover td:first-child, body.store-glass tr[data-customer]:hover td:first-child { border-radius: 12px 0 0 12px; }
+body.store-glass tr.click:hover td:last-child, body.store-glass tr[data-customer]:hover td:last-child { border-radius: 0 12px 12px 0; }
+body.store-glass .thumb, body.store-glass .photo img, body.store-glass .review-photos img, body.store-glass .opt-thumb {
+  border-radius: 12px; box-shadow: 0 0 0 1px var(--sg-line), 0 6px 14px -8px rgba(15, 23, 42, 0.35);
+}
+body.store-glass .empty { border: 1px dashed var(--sg-field-border); border-radius: 16px; background: var(--sg-hover); }
+
+/* the stage pills: a dot in the stage's own colour */
+body.store-glass .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border: 1px solid transparent; }
+body.store-glass .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; opacity: 0.9; }
+
+/* the customer page and its orders */
+body.store-glass .cust-stat, body.store-glass .cust-order { border-color: var(--sg-line); border-radius: 14px; background: var(--sg-field); }
+body.store-glass .cust-order { transition: background 0.12s ease, transform 0.12s ease; }
+body.store-glass .cust-order:hover, body.store-glass .cust-order:focus-visible { background: var(--sg-hover); transform: translateY(-1px); }
+body.store-glass .history li { border-left-color: var(--sg-ring); }
+
+/* notes in a box */
+body.store-glass .ok-box, body.store-glass .warn-box { border-radius: 14px; border: 1px solid currentColor; border-color: color-mix(in srgb, currentColor 22%, transparent); }
+
+/* ---- windows (order, customer, product, recorded sale) ------------------------------------------------------------- */
+body.store-glass dialog {
+  border-radius: 24px; background: var(--sg-solid); border: 1px solid var(--glass-border);
+  box-shadow: 0 40px 80px -30px rgba(15, 12, 50, 0.6), var(--glass-edge);
+  -webkit-backdrop-filter: blur(26px) saturate(160%); backdrop-filter: blur(26px) saturate(160%);
+  scrollbar-width: thin; scrollbar-color: var(--sg-ring) transparent;
+}
+body.store-glass dialog::backdrop { background: rgba(14, 12, 40, 0.42); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+body.store-glass .dlg-head { background: var(--sg-solid); border-bottom-color: var(--sg-line); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); }
+body.store-glass .dlg-head h2 { margin: 0; }
+
+@media (max-width: 700px) {
+  body.store-glass .page-head { padding: 12px 14px; border-radius: 18px; }
+  body.store-glass .page-head .logo { width: 44px; height: 44px; border-radius: 14px; }
+  body.store-glass h1 { font-size: 21px; }
+  body.store-glass .card { padding: 16px; border-radius: 18px; }
+  /* on a phone the strip (tabs + Refresh/Sign out) would cover too much of the screen: it scrolls with the page */
+  body.store-glass .after-sign-in > .row { position: static; border-radius: 16px; }
+  /* the tabs scroll sideways inside the strip rather than wrapping into a tall bar */
+  body.store-glass .tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; max-width: 100%; }
+  body.store-glass .tabs::-webkit-scrollbar { display: none; }
+  body.store-glass .tabs button { flex: none; }
+  body.store-glass dialog { border-radius: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.store-glass * { transition: none !important; }
+  body.store-glass button.tile:hover:not(:disabled), body.store-glass .cust-order:hover { transform: none; }
+}
+
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  body.store-glass .page-head, body.store-glass .after-sign-in > .row, body.store-glass .card, body.store-glass .tile { background: var(--card-bg); }
+  body.store-glass dialog, body.store-glass .dlg-head { background: var(--card-bg); }
+}

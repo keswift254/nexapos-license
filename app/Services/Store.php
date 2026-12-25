@@ -1132,6 +1132,14 @@ final class Store
         $find->execute([$email]);
         $existing = $find->fetch(PDO::FETCH_ASSOC);
         if ($existing && ($existing['totp_secret'] ?? null) !== null) {
+            // (security review 2026-12-25) an authenticator code is only looked at for a try of a live emailed code
+            // (asked for with this browser): it could otherwise be guessed without end here, as it is checked first
+            if (is_string($body['totp'] ?? null) && trim($body['totp']) !== '') {
+                $spent = (new EmailCheck($this->pdo, $this->config))->spendAttempt(['device_id' => $device, 'email' => $email]);
+                if ($spent !== null) {
+                    return ['success' => false, 'status' => $spent[1]] + $spent[0];
+                }
+            }
             $problem = $this->secondStep($existing, $body);
             if ($problem !== null) {
                 return $problem;
@@ -1226,7 +1234,8 @@ final class Store
             (SELECT COUNT(*) FROM store_signin_tries WHERE ip = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE))');
         $count->execute([$email, $ip]);
         [$byEmail, $byIp] = $count->fetch(PDO::FETCH_NUM);
-        return (int) $byEmail >= self::TRIES_PER_EMAIL || (int) $byIp >= self::TRIES_PER_IP;
+        // ('' = no address: counted by the account only, never against one shared empty address)
+        return (int) $byEmail >= self::TRIES_PER_EMAIL || ($ip !== '' && (int) $byIp >= self::TRIES_PER_IP);
     }
 
     private function wrongTry(string $email, string $ip): void
@@ -1364,7 +1373,12 @@ final class Store
         if (($customer['totp_secret'] ?? null) === null) {
             return self::fail('The authenticator app is not on.', 409);
         }
+        // (security review 2026-12-25) wrong codes count like wrong passwords: a stolen sign-in cannot guess its way past
+        if ($this->tooManyTries((string) $customer['email'], '')) {
+            return self::fail('Too many wrong codes. Wait 15 minutes and try again.', 429);
+        }
         if (!$this->useSecondFactor($customer, is_string($body['code'] ?? null) ? trim($body['code']) : '')) {
+            $this->wrongTry((string) $customer['email'], '');
             return self::fail('That code is not right. Type the code your authenticator app shows now, or a backup code.');
         }
         $this->pdo->prepare('UPDATE store_customers SET totp_secret = NULL, totp_pending = NULL, totp_pending_at = NULL WHERE id = ?')->execute([$customer['id']]);
@@ -1379,8 +1393,12 @@ final class Store
         if (($customer['totp_secret'] ?? null) === null) {
             return self::fail('Turn the authenticator app on first.', 409);
         }
+        if ($this->tooManyTries((string) $customer['email'], '')) {
+            return self::fail('Too many wrong codes. Wait 15 minutes and try again.', 429);
+        }
         $step = Totp::step((string) $customer['totp_secret'], is_string($body['code'] ?? null) ? $body['code'] : '', (int) $customer['last_totp_step']);
         if ($step === null) {
+            $this->wrongTry((string) $customer['email'], '');
             return self::fail('That code from your authenticator app is not right.');
         }
         $this->pdo->prepare('UPDATE store_customers SET last_totp_step = ? WHERE id = ?')->execute([$step, $customer['id']]);
