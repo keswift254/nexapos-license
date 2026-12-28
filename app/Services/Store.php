@@ -201,7 +201,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v15_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v16_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -413,6 +413,36 @@ final class Store
                 deleted_at DATETIME NULL,
                 INDEX (customer_id),
                 INDEX (order_id)
+            )',
+            // (owner 2026-12-28 "I the admin will just do a one time signature then buyer will just sign there on the website
+            // digitally") the owner's signature, saved once and put on each agreement as it is signed
+            'CREATE TABLE IF NOT EXISTS store_owner_signature (
+                id TINYINT PRIMARY KEY,
+                name VARCHAR(120) NOT NULL,
+                png MEDIUMBLOB NOT NULL,
+                saved_at DATETIME NOT NULL
+            )',
+            // one signed sale and delivery agreement per order: what was agreed (snapshot + terms version), the signatures
+            // (the seller's copied in at signing, so a later change of the owner's signature leaves it as signed), and a fingerprint
+            'CREATE TABLE IF NOT EXISTS store_agreements (
+                order_id INT PRIMARY KEY,
+                customer_id INT NOT NULL,
+                terms_version VARCHAR(20) NOT NULL,
+                snapshot MEDIUMTEXT NOT NULL,
+                buyer_name VARCHAR(120) NOT NULL,
+                buyer_id_no VARCHAR(40) NOT NULL DEFAULT \'\',
+                buyer_png MEDIUMBLOB NOT NULL,
+                witness_name VARCHAR(120) NOT NULL DEFAULT \'\',
+                witness_id_no VARCHAR(40) NOT NULL DEFAULT \'\',
+                witness_phone VARCHAR(30) NOT NULL DEFAULT \'\',
+                witness_png MEDIUMBLOB NULL,
+                seller_name VARCHAR(120) NOT NULL,
+                seller_png MEDIUMBLOB NOT NULL,
+                fingerprint CHAR(64) NOT NULL,
+                ip VARCHAR(45) NOT NULL DEFAULT \'\',
+                user_agent VARCHAR(255) NOT NULL DEFAULT \'\',
+                signed_at DATETIME NOT NULL,
+                INDEX (customer_id)
             )',
             'CREATE TABLE IF NOT EXISTS store_order_qr (
                 order_id INT PRIMARY KEY,
@@ -1843,6 +1873,7 @@ final class Store
             'can_qr_mpesa' => self::payable($order, ['awaiting_payment']) && $this->qrReady(),
             'mpesa_prompt' => $this->lastPrompt((int) $order['id']),
             'receipt' => $this->receiptInfo($order),
+            'agreement_signed_at' => $this->agreementSignedAt((int) $order['id']),
         ];
         if ($view['receipt'] !== null) {
             $view['receipt']['check_url'] = $this->siteBase() . '/account/#check=' . $view['receipt']['number'] . '.' . $this->receiptCheckCode($view['receipt']['number']);
@@ -2966,6 +2997,250 @@ final class Store
         $c->execute([$order['customer_id']]);
         $customer = $c->fetch(PDO::FETCH_ASSOC);
         return self::maskedUsername($customer ? $this->usernameFor($customer) : null);
+    }
+
+    // ---- (owner 2026-12-28) the sale and delivery agreement, signed on the website: the owner signs once (Delivery tab of
+    // the shop admin), the buyer signs each order's agreement on their account page, a witness may sign beside them.
+    // The words of the agreement live on the account page under AGREEMENT_TERMS; the server keeps which words were signed.
+    private const AGREEMENT_TERMS = '2026-12-28';
+    private const SIGNATURE_MAX_BYTES = 300 * 1024;
+
+    /** A signature drawn on the page (a PNG data URL) as PNG bytes on white; null when it is not one, or is empty. */
+    private static function signaturePng(mixed $data): ?string
+    {
+        if (!is_string($data) || !str_starts_with($data, 'data:image/png;base64,')) {
+            return null;
+        }
+        $b64 = substr($data, 22);
+        if ($b64 === '' || strlen($b64) > intdiv(self::SIGNATURE_MAX_BYTES * 4, 3) + 8) {
+            return null;
+        }
+        $bytes = base64_decode($b64, true);
+        if ($bytes === false || $bytes === '') {
+            return null;
+        }
+        $info = @getimagesizefromstring($bytes);
+        if ($info === false || $info[2] !== IMAGETYPE_PNG || $info[0] < 60 || $info[1] < 20 || $info[0] > 2000 || $info[1] > 1000) {
+            return null;
+        }
+        if (function_exists('imagecreatefromstring') && function_exists('imagepng')) {
+            // drawn again from its pixels on white (only the picture is kept), and an empty box is not a signature
+            $image = @imagecreatefromstring($bytes);
+            if ($image === false) {
+                return null;
+            }
+            $w = imagesx($image);
+            $h = imagesy($image);
+            $canvas = imagecreatetruecolor($w, $h);
+            imagefill($canvas, 0, 0, imagecolorallocate($canvas, 255, 255, 255));
+            imagealphablending($canvas, true);
+            imagecopy($canvas, $image, 0, 0, 0, 0, $w, $h);
+            $ink = 0;
+            for ($y = 0; $y < $h && $ink < 20; $y += 2) {
+                for ($x = 0; $x < $w; $x += 2) {
+                    $rgb = imagecolorat($canvas, $x, $y);
+                    if ((($rgb >> 16) & 255) + (($rgb >> 8) & 255) + ($rgb & 255) < 450 && ++$ink >= 20) {
+                        break;
+                    }
+                }
+            }
+            if ($ink < 20) {
+                return null;
+            }
+            ob_start();
+            imagepng($canvas, null, 9);
+            $bytes = (string) ob_get_clean();
+        }
+        return $bytes;
+    }
+
+    private static function pngUrl(?string $png): ?string
+    {
+        return $png === null || $png === '' ? null : 'data:image/png;base64,' . base64_encode($png);
+    }
+
+    /** @return array{name: string, png: string, saved_at: string}|null */
+    private function ownerSignature(): ?array
+    {
+        $row = $this->pdo->query('SELECT name, png, saved_at FROM store_owner_signature WHERE id = 1')->fetch(PDO::FETCH_ASSOC);
+        return $row ? ['name' => (string) $row['name'], 'png' => (string) $row['png'], 'saved_at' => (string) $row['saved_at']] : null;
+    }
+
+    private function agreementSignedAt(int $orderId): ?string
+    {
+        $s = $this->pdo->prepare('SELECT signed_at FROM store_agreements WHERE order_id = ?');
+        $s->execute([$orderId]);
+        $at = $s->fetchColumn();
+        return $at === false ? null : (string) $at;
+    }
+
+    /** What the agreement was about when it was signed: the order as the buyer saw it (never the email). */
+    private function agreementSnapshot(array $order): array
+    {
+        $v = $this->orderView($order);
+        return [
+            'number' => $v['number'], 'created_at' => $v['created_at'], 'currency' => $v['currency'],
+            'items' => array_map(static fn (array $i): array => ['name' => $i['name'], 'quantity' => $i['quantity'], 'unit_price_cents' => $i['unit_price_cents'], 'line_total_cents' => $i['line_total_cents']], $v['items']),
+            'total_cents' => $v['total_cents'], 'delivery_fee_cents' => $v['delivery_fee_cents'], 'delivery_region' => $v['delivery_region'],
+            'delivery_fee_pending' => $v['delivery_fee_pending'], 'discount_cents' => $v['discount_cents'], 'coupon_code' => $v['coupon_code'],
+            'delivery' => ['name' => self::notEmail((string) $v['delivery']['name']), 'phone' => $v['delivery']['phone'], 'address' => $v['delivery']['address'], 'town' => $v['delivery']['town']],
+            'eta_date' => $v['eta_date'], 'paid_cents' => $v['paid_cents'], 'balance_cents' => $v['balance_cents'], 'receipt' => $v['receipt'] !== null,
+        ];
+    }
+
+    private function agreementView(array $order, bool $forOwner = false): array
+    {
+        $s = $this->pdo->prepare('SELECT * FROM store_agreements WHERE order_id = ?');
+        $s->execute([$order['id']]);
+        $row = $s->fetch(PDO::FETCH_ASSOC);
+        if ($row) {
+            $view = [
+                'signed' => true, 'terms_version' => (string) $row['terms_version'], 'signed_at' => (string) $row['signed_at'],
+                'snapshot' => json_decode((string) $row['snapshot'], true),
+                'buyer' => ['name' => (string) $row['buyer_name'], 'id_no' => (string) $row['buyer_id_no'], 'signature' => self::pngUrl((string) $row['buyer_png'])],
+                'witness' => (string) $row['witness_name'] === '' ? null : [
+                    'name' => (string) $row['witness_name'], 'id_no' => (string) $row['witness_id_no'], 'phone' => (string) $row['witness_phone'],
+                    'signature' => self::pngUrl($row['witness_png'] === null ? null : (string) $row['witness_png']),
+                ],
+                'seller' => ['name' => (string) $row['seller_name'], 'signature' => self::pngUrl((string) $row['seller_png'])],
+                'fingerprint' => substr((string) $row['fingerprint'], 0, 16),
+            ];
+            if ($forOwner) {
+                $view['ip'] = (string) $row['ip'];
+                $view['user_agent'] = (string) $row['user_agent'];
+            }
+            return $view;
+        }
+        $owner = $this->ownerSignature();
+        return [
+            'signed' => false, 'terms_version' => self::AGREEMENT_TERMS,
+            'can_sign' => $owner !== null && in_array((string) $order['status'], self::STOCK_TAKEN_IN, true),
+            'seller' => $owner === null ? null : ['name' => $owner['name'], 'signature' => self::pngUrl($owner['png'])],
+        ];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function agreement(array $customer, mixed $number): array
+    {
+        $order = $this->orderByNumber(is_string($number) ? strtoupper(trim($number)) : '', (int) $customer['id']);
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        return [['success' => true, 'agreement' => $this->agreementView($order)], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function signAgreement(array $customer, array $body, string $ip, string $agent): array
+    {
+        $order = $this->orderByNumber(is_string($body['number'] ?? null) ? strtoupper(trim($body['number'])) : '', (int) $customer['id']);
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        if ($this->agreementSignedAt((int) $order['id']) !== null) {
+            return self::fail('This agreement is already signed.', 409);
+        }
+        if (!in_array((string) $order['status'], self::STOCK_TAKEN_IN, true)) {
+            return self::fail('This order cannot be signed now.', 409);
+        }
+        if (($body['terms_version'] ?? null) !== self::AGREEMENT_TERMS) {
+            return self::fail('The agreement has changed. Reload the page and read it again before you sign.', 409);
+        }
+        $owner = $this->ownerSignature();
+        if ($owner === null) {
+            return self::fail('The seller has not signed yet. Try again later, or ask us in the chat.', 409);
+        }
+        if (($body['agree'] ?? null) !== true) {
+            return self::fail('Tick the box to say you have read the agreement and agree to it.');
+        }
+        foreach (['buyer_name', 'buyer_id_no', 'witness_name', 'witness_id_no', 'witness_phone'] as $field) {
+            if (!self::validUtf8($body[$field] ?? null)) {
+                return self::fail('Some of the writing could not be read. Type it again.');
+            }
+        }
+        $buyerName = self::line($body['buyer_name'] ?? '', 120);
+        $buyerId = self::line($body['buyer_id_no'] ?? '', 40);
+        if (mb_strlen($buyerName) < 2 || str_contains($buyerName, '@')) {
+            return self::fail('Write your full name.');
+        }
+        $buyerPng = self::signaturePng($body['buyer_signature'] ?? null);
+        if ($buyerPng === null) {
+            return self::fail('Sign in your box with your finger or the mouse.');
+        }
+        $witnessName = self::line($body['witness_name'] ?? '', 120);
+        $witnessId = self::line($body['witness_id_no'] ?? '', 40);
+        $witnessPhone = self::line($body['witness_phone'] ?? '', 30);
+        $witnessRaw = $body['witness_signature'] ?? null;
+        $witnessPng = null;
+        if ($witnessName !== '' || $witnessId !== '' || $witnessPhone !== '' || (is_string($witnessRaw) && $witnessRaw !== '')) {
+            if (mb_strlen($witnessName) < 2 || str_contains($witnessName, '@')) {
+                return self::fail('Write the witness\'s full name, or clear the witness part.');
+            }
+            $witnessPng = self::signaturePng($witnessRaw);
+            if ($witnessPng === null) {
+                return self::fail('The witness signs in their box, or clear the witness part.');
+            }
+        }
+        $snapshot = json_encode($this->agreementSnapshot($order), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $signedAt = gmdate('Y-m-d H:i:s');
+        $fingerprint = hash('sha256', (string) json_encode([
+            self::AGREEMENT_TERMS, $snapshot, $buyerName, $buyerId, hash('sha256', $buyerPng),
+            $witnessName, $witnessId, $witnessPhone, $witnessPng === null ? '' : hash('sha256', $witnessPng),
+            $owner['name'], hash('sha256', $owner['png']), $signedAt,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        try {
+            $this->pdo->prepare(
+                'INSERT INTO store_agreements (order_id, customer_id, terms_version, snapshot, buyer_name, buyer_id_no, buyer_png, witness_name,
+                 witness_id_no, witness_phone, witness_png, seller_name, seller_png, fingerprint, ip, user_agent, signed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([
+                $order['id'], $customer['id'], self::AGREEMENT_TERMS, $snapshot, $buyerName, $buyerId, $buyerPng, $witnessName,
+                $witnessId, $witnessPhone, $witnessPng, $owner['name'], $owner['png'], $fingerprint, substr($ip, 0, 45), substr((string) preg_replace('/[^\x20-\x7E]/', '?', $agent), 0, 255), $signedAt,
+            ]);
+        } catch (\PDOException $e) {
+            if ((string) $e->getCode() === '23000') {
+                return self::fail('This agreement is already signed.', 409);
+            }
+            throw $e;
+        }
+        return [['success' => true, 'agreement' => $this->agreementView($order)], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminSignature(): array
+    {
+        $owner = $this->ownerSignature();
+        $count = (int) $this->pdo->query('SELECT COUNT(*) FROM store_agreements')->fetchColumn();
+        return [['success' => true, 'signed_count' => $count, 'signature' => $owner === null ? null : [
+            'name' => $owner['name'], 'signature' => self::pngUrl($owner['png']), 'saved_at' => $owner['saved_at'],
+        ]], 200];
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminSaveSignature(array $body): array
+    {
+        if (!self::validUtf8($body['name'] ?? null)) {
+            return self::fail('The name could not be read. Type it again.');
+        }
+        $name = self::line($body['name'] ?? '', 120);
+        if (mb_strlen($name) < 2) {
+            return self::fail('Write the name that goes beside your signature.');
+        }
+        $png = self::signaturePng($body['signature'] ?? null);
+        if ($png === null) {
+            return self::fail('Sign in the box with your finger or the mouse.');
+        }
+        $this->pdo->prepare('REPLACE INTO store_owner_signature (id, name, png, saved_at) VALUES (1, ?, ?, ?)')->execute([$name, $png, gmdate('Y-m-d H:i:s')]);
+        return $this->adminSignature();
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function adminAgreement(mixed $number): array
+    {
+        $order = $this->orderByNumber(is_string($number) ? strtoupper(trim($number)) : '');
+        if ($order === null) {
+            return self::fail('Order not found.', 404);
+        }
+        return [['success' => true, 'agreement' => $this->agreementView($order, true)], 200];
     }
 
     /** Emails the customer the receipt of a paid order. */

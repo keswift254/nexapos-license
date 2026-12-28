@@ -107,6 +107,10 @@
   .dl-row { display: grid; grid-template-columns: 1fr 170px 170px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 760px; }
   .dl-row input { margin: 0; }
   .dl-head { margin-bottom: 2px; }
+  .sig-head { display: flex; justify-content: space-between; align-items: center; max-width: 560px; margin-top: 12px; }
+  .sig-pad { display: block; width: 100%; max-width: 560px; height: 160px; margin-top: 6px; background: #fff; border: 1px dashed #9ca3af; border-radius: 12px; touch-action: none; cursor: crosshair; }
+  .sig-now img, .ag-sigs img { display: block; max-width: 100%; max-height: 80px; margin-top: 6px; background: #fff; border-radius: 8px; }
+  .ag-sigs { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 8px; }
   @media (max-width: 600px) { .dl-row { grid-template-columns: 1fr 1fr; } .dl-head { display: none; } }
   .part-row { display: grid; grid-template-columns: 90px 180px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 480px; }
   .part-row button { justify-self: start; }
@@ -292,6 +296,16 @@
       <div id="deliveryRows"></div>
       <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
       <div class="msg" id="deliveryMsg"></div>
+      <!-- (owner 2026-12-28 "I the admin will just do a one time signature then buyer will just sign there on the website") -->
+      <h2 style="margin-top:28px">Your signature on delivery agreements</h2>
+      <p class="muted small">Sign once here. Your name and this signature go on every buyer's sale and delivery agreement when the buyer signs it on the website (their Account page, the order's "Delivery agreement" button). Until you save a signature, buyers cannot sign on the website. If you sign again later, agreements already signed keep the signature they were signed with.</p>
+      <div id="sigCurrent" class="sig-now"></div>
+      <label for="sigName">Your name, as it goes beside your signature</label>
+      <input id="sigName" type="text" maxlength="120" autocomplete="name" style="max-width:560px">
+      <div class="sig-head"><span class="muted small">Sign in the box with your finger, a pen or the mouse</span><button id="sigClearBtn" type="button" class="ghost">Clear</button></div>
+      <canvas id="sigPad" class="sig-pad" role="img" aria-label="Sign here"></canvas>
+      <div class="row" style="margin-top:8px"><button id="sigSaveBtn" type="button">Save my signature</button></div>
+      <div class="msg" id="sigMsg"></div>
     </section>
 
     <section class="card" id="couponsPanel" hidden>
@@ -507,6 +521,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261228.1"></script>
+<script src="store.js?v=20261228.2"></script>
 </body>
 </html>

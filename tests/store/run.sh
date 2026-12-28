@@ -1271,6 +1271,64 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$F1&s=t
 code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$RP1&s=t"); check "a hidden review's photo: still not public as a small copy" "$code" "404"
 sql "UPDATE $DB.store_images SET thumb = NULL WHERE id = $BIGID"
 r=$(curl -s -o /dev/null -w "%{http_code} %{size_download}" "$LI?action=store_image&id=$BIGID&s=t"); check "a server that cannot draw pictures sends the full photo" "$r" "200 $FULL"
+echo "=== (owner 2026-12-28) the sale and delivery agreement, signed on the website ==="
+sigpng() { "$PHP" -d extension=gd -r '$i=imagecreatetruecolor(400,120); imagefill($i,0,0,imagecolorallocate($i,255,255,255)); if($argv[1]!=="blank"){ imagesetthickness($i,4); $k=imagecolorallocate($i,10,10,40); imageline($i,20,90,120,30,$k); imageline($i,120,30,220,95,$k); imageline($i,220,95,380,$argv[1]==="ink2"?100:40,$k); } ob_start(); imagepng($i); echo "data:image/png;base64,".base64_encode(ob_get_clean());' "$1"; }
+INK=$(sigpng ink); BLANK=$(sigpng blank)
+gcget() { curl -s "$GD?action=$1${2:+&$2}" -H "Authorization: Bearer $TOKEN"; }
+gcpostf() { echo "$2" > /tmp/store_sig.json; curl -s -X POST "$GD?action=$1" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @/tmp/store_sig.json; }
+gapostf() { echo "$2" > /tmp/store_sig.json; curl -s -X POST "$GD?action=$1" -H "Content-Type: application/json" -H "X-Admin-Secret: $SECRET" --data-binary @/tmp/store_sig.json; }
+B10="browser10-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"agree.buyer@example.com\",\"browser_id\":\"$B10\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"agree.buyer@example.com\",\"browser_id\":\"$B10\",\"code\":\"$(ecode agree.buyer@example.com)\"}")" token)
+check "a buyer signs in to sign an agreement" "${#TOKEN}" "64"
+AG_TOKEN=$TOKEN
+AG1=$(order_confirmed)
+AG_REQ=$(jget "$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$P2,\"quantity\":1}],$DEL}")" order.number)
+r=$(aget store_admin_signature); check "no owner signature at first" "$(jget "$r" signature)" "null"
+r=$(gcget store_agreement "number=$AG1"); check "the agreement: not signed, cannot be signed before the owner signs" "$(jget "$r" agreement.signed) $(jget "$r" agreement.can_sign) $(jget "$r" agreement.terms_version)" "false false 2026-12-28"
+SIGN_BODY() { echo "{\"number\":\"$1\",\"terms_version\":\"2026-12-28\",\"agree\":true,\"buyer_name\":\"$2\",\"buyer_id_no\":\"12345678\",\"buyer_signature\":\"$3\"${4:+,$4}}"; }
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK")"); check "...signing is refused until the owner signs" "$(jget "$r" message)" "seller has not signed yet"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$BLANK\"}"); check "the owner: an empty box is not a signature" "$(jget "$r" success) $(jget "$r" message)" "false Sign in the box"
+r=$(gapostf store_admin_save_signature "{\"name\":\"\",\"signature\":\"$INK\"}"); check "...a name is needed" "$(jget "$r" message)" "Write the name"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"data:image/jpeg;base64,$PNG\"}"); check "...only a drawn PNG" "$(jget "$r" success)" "false"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$INK\"}"); check "...signs once" "$(jget "$r" success) $(jget "$r" signature.name)" "true Felix Owner"
+check "...the signature is kept as a picture" "$(jget "$r" signature.signature | cut -c1-22)" "data:image/png;base64,"
+OWNER_SIG1=$(jget "$r" signature.signature)
+r=$(curl -s "$GD?action=store_admin_signature"); check "...nobody else can see it" "$(jget "$r" success)" "false"
+r=$(gcget store_agreement "number=$AG1"); check "the buyer can now sign; the owner's name and signature are on it" "$(jget "$r" agreement.can_sign) $(jget "$r" agreement.seller.name)" "true Felix Owner"
+r=$(gcget store_agreement "number=$AG_REQ"); check "...an order not confirmed yet cannot be signed" "$(jget "$r" agreement.can_sign)" "false"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG_REQ 'Wanjiru Kamau' "$INK")"); check "...and signing it is refused" "$(jget "$r" message)" "cannot be signed now"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" | sed 's/"agree":true/"agree":false/')"); check "the buyer must tick that they agree" "$(jget "$r" message)" "Tick the box"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" | sed 's/"terms_version":"2026-12-28"/"terms_version":"2020-01-01"/')"); check "...old words cannot be signed" "$(jget "$r" message)" "agreement has changed"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$BLANK")"); check "...an empty box is not a signature" "$(jget "$r" message)" "Sign in your box"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'w@example.com' "$INK")"); check "...an email is not a name" "$(jget "$r" message)" "full name"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" "\"witness_name\":\"Otieno Witness\"")"); check "...a witness who gave a name must sign too" "$(jget "$r" message)" "witness signs in their box"
+B11="browser11-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"other.signer@example.com\",\"browser_id\":\"$B11\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"other.signer@example.com\",\"browser_id\":\"$B11\",\"code\":\"$(ecode other.signer@example.com)\"}")" token)
+check "another customer signs in" "${#TOKEN}" "64"
+r=$(gcget store_agreement "number=$AG1"); check "another customer cannot see the agreement" "$(jget "$r" message)" "Order not found"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK")"); check "...nor sign it" "$(jget "$r" message)" "Order not found"
+TOKEN=$AG_TOKEN
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau 😊' "$INK" "\"witness_name\":\"Otieno Witness\",\"witness_id_no\":\"87654321\",\"witness_phone\":\"0711000111\",\"witness_signature\":\"$INK\"")")
+check "the buyer signs, with a witness" "$(jget "$r" success) $(jget "$r" agreement.signed) $(jget "$r" agreement.witness.name)" "true true Otieno Witness"
+check "...the buyer's name and ID as written" "$(jget "$r" agreement.buyer.name) / $(jget "$r" agreement.buyer.id_no)" "Wanjiru Kamau 😊 / 12345678"
+check "...a 16-character fingerprint" "$(jget "$r" agreement.fingerprint | grep -cE '^[0-9a-f]{16}$')" "1"
+check "...the owner's signature is on it" "$(jget "$r" agreement.seller.signature)" "$OWNER_SIG1"
+check "...what was agreed is kept (the goods, the total)" "$(jget "$r" agreement.snapshot.number) $(jget "$r" agreement.snapshot.total_cents)" "$AG1 "
+check_not "...with no email in it" "$(jget "$r" agreement.snapshot)" "@"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Someone Else' "$INK")"); check "it cannot be signed twice" "$(jget "$r" message)" "already signed"
+check "...kept once, the emoji too" "$(sql "SELECT COUNT(*), MAX(HEX(buyer_name)) FROM $DB.store_agreements WHERE order_id = (SELECT id FROM $DB.store_orders WHERE number = '$AG1')")" "1	$("$PHP" -r 'echo strtoupper(bin2hex("Wanjiru Kamau \u{1F60A}"));')"
+r=$(cget store_my_orders); check "the buyer's orders say it is signed" "$("$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o) if($o["number"]===$argv[2]) echo $o["agreement_signed_at"]===null?"no":"signed";' "$r" "$AG1")" "signed"
+check "...and the unsigned one is not" "$("$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o) if($o["number"]===$argv[2]) echo $o["agreement_signed_at"]===null?"no":"signed";' "$r" "$AG_REQ")" "no"
+r=$(aget store_admin_agreement "number=$AG1"); check "the owner sees the signed agreement, with where it was signed from" "$(jget "$r" agreement.signed) $(jget "$r" agreement.ip)" "true 127.0.0.1"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix New\",\"signature\":\"$(sigpng ink2)\"}"); check "the owner can sign again" "$(jget "$r" signature.name) $( [ "$(jget "$r" signature.signature)" != "$OWNER_SIG1" ] && echo new)" "Felix New new"
+r2=$(gcget store_agreement "number=$AG1"); check "a new owner signature leaves a signed agreement as it was signed" "$(jget "$r2" agreement.seller.name) $( [ "$(jget "$r2" agreement.seller.signature)" = "$OWNER_SIG1" ] && echo same)" "Felix Owner same"
+apost store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$INK\"}" >/dev/null
+AG2=$(order_confirmed)
+echo "$(SIGN_BODY $AG2 'Wanjiru Kamau' "$INK")" > /tmp/store_sig.json
+r=$(curl -s -X POST "$LI?action=store_sign_agreement" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @/tmp/store_sig.json); check "a server that cannot draw pictures still takes a PNG signature" "$(jget "$r" agreement.signed)" "true"
+rm -f /tmp/store_sig.json
 kill_port $GD_PORT; rm -f /tmp/store_big.json /tmp/store_small.jpg
 
 echo

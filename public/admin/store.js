@@ -158,7 +158,7 @@ function showTab(name) {
   for (const button of document.querySelectorAll('#tabs button')) button.classList.toggle('on', button.dataset.tab === name);
   for (const panel of ['orders', 'products', 'reviews', 'customers', 'mpesa', 'delivery', 'coupons']) document.getElementById(panel + 'Panel').hidden = panel !== name;
   if (name === 'orders') loadOrders();
-  else if (name === 'delivery') loadDelivery();
+  else if (name === 'delivery') { loadDelivery(); loadSignature(); }
   else if (name === 'coupons') loadCoupons();
   else if (name === 'products') loadProducts();
   else if (name === 'reviews') { if (reviewView === 'reviews') loadReviews(); loadReviewRequests(); }
@@ -257,6 +257,9 @@ function drawOrder(o) {
   box.appendChild(el('div', { class: 'pre', text: [o.has_account === false ? 'Not on an account yet (attach it below when the buyer has one)' : o.customer.email, d.name + ', ' + d.phone, d.address + ', ' + d.town, o.delivery_region ? 'Delivery region: ' + o.delivery_region : '', d.notes ? 'Notes: ' + d.notes : ''].filter(Boolean).join('\n') }));
   if (o.receipt && o.receipt.payments) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' paid in ' + o.receipt.payments.length + (o.receipt.payments.length === 1 ? ' payment' : ' payments') + (o.receipt.balance_cents > 0 ? ' · ' + money(o.receipt.balance_cents) + ' left' : ' · fully paid') }));
   else if (o.receipt) box.appendChild(el('div', { class: 'ok-box', text: 'Receipt ' + o.receipt.number + ' · ' + money(o.receipt.amount_cents) + ' by ' + o.receipt.method + (o.receipt.reference ? ' (' + o.receipt.reference + ')' : '') + ' · ' + when(o.receipt.paid_at) }));
+  // (owner 2026-12-28) the buyer signed the sale and delivery agreement on the website
+  if (o.agreement_signed_at) box.appendChild(el('div', { class: 'ok-box' }, ['📄 Delivery agreement signed by the buyer ' + when(o.agreement_signed_at) + ' ',
+    el('button', { type: 'button', class: 'ghost small', 'data-show-agreement': o.number, text: 'Show the signatures' })]));
   if (o.mpesa && o.mpesa.length) {
     box.appendChild(el('h2', { style: 'margin-top:16px', text: 'M-Pesa payments' }));
     const how = { auto: 'matched automatically', customer: "from the customer's message", owner: 'code typed by you', daraja: 'PIN prompt' };
@@ -608,6 +611,106 @@ async function loadDelivery() {
   if (!data.success) { say('deliveryMsg', 'err', data.message || 'The fees could not be loaded.'); return; }
   say('deliveryMsg', '', '');
   drawDelivery(data);
+}
+
+// ---- (owner 2026-12-28) the owner's one-time signature for the sale and delivery agreements ---------------------------------
+const sig = { ctx: null, ink: 0, last: null };
+function sigFit() {
+  const canvas = document.getElementById('sigPad');
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  const r = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * r);
+  canvas.height = Math.round(h * r);
+  sig.ctx = canvas.getContext('2d');
+  sig.ctx.fillStyle = '#ffffff';
+  sig.ctx.fillRect(0, 0, canvas.width, canvas.height);
+  sig.ink = 0;
+  sig.last = null;
+}
+function sigPoint(event) {
+  const canvas = document.getElementById('sigPad');
+  const b = canvas.getBoundingClientRect();
+  const s = canvas.width / (b.width || 1);
+  return { x: (event.clientX - b.left) * s, y: (event.clientY - b.top) * s, s };
+}
+function sigDown(event) {
+  if (!sig.ctx) sigFit();
+  if (!sig.ctx) return;
+  event.preventDefault();
+  try { event.currentTarget.setPointerCapture(event.pointerId); } catch (e) { /* old browsers */ }
+  sig.last = sigPoint(event);
+  sig.ctx.fillStyle = '#111827';
+  sig.ctx.beginPath(); sig.ctx.arc(sig.last.x, sig.last.y, 1.3 * sig.last.s, 0, Math.PI * 2); sig.ctx.fill();
+}
+function sigMove(event) {
+  if (!sig.last) return;
+  event.preventDefault();
+  const p = sigPoint(event);
+  const c = sig.ctx;
+  c.strokeStyle = '#111827'; c.lineWidth = 2.6 * p.s; c.lineCap = 'round'; c.lineJoin = 'round';
+  c.beginPath(); c.moveTo(sig.last.x, sig.last.y); c.lineTo(p.x, p.y); c.stroke();
+  sig.ink += Math.hypot(p.x - sig.last.x, p.y - sig.last.y) / p.s;
+  sig.last = p;
+}
+function sigPng() {
+  const canvas = document.getElementById('sigPad');
+  const w = Math.min(canvas.width, 900);
+  const h = Math.max(20, Math.round(canvas.height * w / canvas.width));
+  const out = document.createElement('canvas');
+  out.width = w; out.height = h;
+  const c = out.getContext('2d');
+  c.fillStyle = '#ffffff'; c.fillRect(0, 0, w, h);
+  c.drawImage(canvas, 0, 0, w, h);
+  return out.toDataURL('image/png');
+}
+function drawSignature(data) {
+  const box = clear(document.getElementById('sigCurrent'));
+  const s = data.signature;
+  if (!s) { box.appendChild(el('div', { class: 'warn-box', text: 'No signature saved yet: buyers cannot sign their agreements on the website until you sign here.' })); return; }
+  box.appendChild(el('div', { class: 'ok-box' }, [
+    'Saved ' + when(s.saved_at) + ' as ' + s.name + ' · ' + (data.signed_count || 0) + ' agreement' + (data.signed_count === 1 ? '' : 's') + ' signed by buyers so far',
+    el('img', { src: s.signature, alt: 'Your saved signature' })
+  ]));
+  const name = document.getElementById('sigName');
+  if (!name.value) name.value = s.name;
+}
+async function loadSignature() {
+  say('sigMsg', '', '');
+  const data = await api('store_admin_signature');
+  if (!data.success) { say('sigMsg', 'err', data.message || 'Your signature could not be loaded.'); return; }
+  drawSignature(data);
+  sigFit();
+}
+async function saveSignature() {
+  const name = document.getElementById('sigName').value.trim();
+  if (name.length < 2) { say('sigMsg', 'err', 'Write the name that goes beside your signature.'); return; }
+  if (sig.ink <= 60) { say('sigMsg', 'err', 'Sign in the box with your finger, a pen or the mouse.'); return; }
+  const button = document.getElementById('sigSaveBtn');
+  button.disabled = true;
+  say('sigMsg', '', 'Saving...');
+  const data = await api('store_admin_save_signature', { name, signature: sigPng() });
+  button.disabled = false;
+  if (!data.success) { say('sigMsg', 'err', data.message || 'It could not be saved.'); return; }
+  say('sigMsg', 'ok', 'Saved. Buyers can now sign their agreements on the website.');
+  drawSignature(data);
+  sigFit();
+}
+async function showAgreement(number, button) {
+  button.disabled = true;
+  const data = await api('store_admin_agreement', undefined, { number });
+  const holder = button.parentNode;
+  button.remove();
+  if (!data.success) { holder.appendChild(el('div', { class: 'small', text: data.message || 'It could not be loaded.' })); return; }
+  const a = data.agreement;
+  if (!a.signed) { holder.appendChild(el('div', { class: 'small', text: 'Not signed.' })); return; }
+  const part = (title, lines, url) => el('div', {}, [el('strong', { text: title }), el('div', { class: 'small', text: lines.filter(Boolean).join(' · ') }), url ? el('img', { src: url, alt: 'Signature: ' + title }) : null]);
+  holder.appendChild(el('div', { class: 'ag-sigs' }, [
+    part('Seller', [a.seller.name], a.seller.signature),
+    part('Buyer', [a.buyer.name, a.buyer.id_no ? 'ID ' + a.buyer.id_no : ''], a.buyer.signature),
+    a.witness ? part('Witness', [a.witness.name, a.witness.id_no ? 'ID ' + a.witness.id_no : '', a.witness.phone], a.witness.signature) : part('Witness', ['none on the website'], null)
+  ]));
+  holder.appendChild(el('div', { class: 'small muted', style: 'margin-top:6px', text: 'Signed ' + when(a.signed_at) + ' from ' + (a.ip || '?') + ' · fingerprint ' + a.fingerprint + ' · words of ' + a.terms_version }));
 }
 
 function addDeliveryRow() {
@@ -1815,6 +1918,12 @@ async function checkMpesa() {
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
   on('addDeliveryBtn', 'click', function (event) { addDeliveryRow(); });
   on('deliverySaveBtn', 'click', function (event) { saveDelivery(); });
+  on('sigPad', 'pointerdown', function (event) { sigDown(event); });
+  on('sigPad', 'pointermove', function (event) { sigMove(event); });
+  on('sigPad', 'pointerup', function (event) { sig.last = null; });
+  on('sigPad', 'pointercancel', function (event) { sig.last = null; });
+  on('sigClearBtn', 'click', function (event) { sigFit(); });
+  on('sigSaveBtn', 'click', function (event) { saveSignature(); });
   on('partsOn', 'change', function (event) { partsSwitched(); });
   on('addPartBtn', 'click', function (event) { addPartRow(''); });
   on('partsRows', 'input', function (event) { partsChanged(); });
@@ -1836,6 +1945,8 @@ async function checkMpesa() {
     if (cancel) { cancelOrder(cancel.dataset.cancelOrder); return; }
     const delSale = event.target.closest('[data-delete-sale]');
     if (delSale) { deleteRecordedSale(delSale.dataset.deleteSale); return; }
+    const agreementButton = event.target.closest('[data-show-agreement]');
+    if (agreementButton) { showAgreement(agreementButton.dataset.showAgreement, agreementButton); return; }
     const resend = event.target.closest('[data-resend-review]');
     if (resend) { resendReview(resend.dataset.resendReview, resend); return; }
     const orderRow = event.target.closest('[data-order]');

@@ -1699,6 +1699,7 @@ if (str_starts_with($action, 'store_')) {
         'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST', 'store_order_qr' => 'POST',
         'store_change_password' => 'POST', 'store_totp_begin' => 'POST', 'store_totp_enable' => 'POST', 'store_totp_disable' => 'POST',
         'store_backup_codes' => 'POST', 'store_sign_out_others' => 'POST', 'store_my_coupons' => 'GET', 'store_check_coupon' => 'POST',
+        'store_agreement' => 'GET', 'store_sign_agreement' => 'POST',
     ];
     if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
         $customer = $store->customerFor(headerValue('Authorization'));
@@ -1727,6 +1728,9 @@ if (str_starts_with($action, 'store_')) {
             'store_totp_disable' => $store->totpDisable($customer, $body),
             'store_backup_codes' => $store->newBackupCodes($customer, $body),
             'store_sign_out_others' => $store->signOutOthers($customer, headerValue('Authorization')),
+            // (owner 2026-12-28) the sale and delivery agreement, signed on the website
+            'store_agreement' => $store->agreement($customer, $_GET['number'] ?? null),
+            'store_sign_agreement' => $store->signAgreement($customer, $body, callerIp(), (string) ($_SERVER['HTTP_USER_AGENT'] ?? '')),
         };
         jsonResponse($payload, $status);
     }
@@ -1741,6 +1745,7 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_till_phones' => 'GET', 'store_admin_add_till_phone' => 'POST', 'store_admin_remove_till_phone' => 'POST',
         'store_admin_daraja_qr_test' => 'POST', 'store_admin_delivery_fees' => 'GET', 'store_admin_save_delivery_fees' => 'POST',
         'store_admin_coupons' => 'GET', 'store_admin_send_coupon' => 'POST', 'store_admin_delete_coupon' => 'POST',
+        'store_admin_signature' => 'GET', 'store_admin_save_signature' => 'POST', 'store_admin_agreement' => 'GET',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1776,6 +1781,9 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_coupons' => $store->adminCoupons(),
             'store_admin_send_coupon' => $store->adminSendCoupon($body),
             'store_admin_delete_coupon' => $store->adminDeleteCoupon($body),
+            'store_admin_signature' => $store->adminSignature(),
+            'store_admin_save_signature' => $store->adminSaveSignature($body),
+            'store_admin_agreement' => $store->adminAgreement($_GET['number'] ?? null),
         };
         jsonResponse($payload, $status);
     }
