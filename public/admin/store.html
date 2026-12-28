@@ -491,6 +491,9 @@
     <label>RAM</label>
     <div id="optRam" class="opt-rows"></div>
     <button id="addRamBtn" type="button" class="ghost small-btn">+ Add a RAM size</button>
+    <label>Version (for example UK version, US version, Dual SIM, eSIM)</label>
+    <div id="optVersion" class="opt-rows"></div>
+    <button id="addVersionBtn" type="button" class="ghost small-btn">+ Add a version</button>
     <label>Colour (choose a photo to show it when the customer picks that colour)</label>
     <div id="optColour" class="opt-rows"></div>
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
@@ -498,7 +501,7 @@
     <div id="optCondition" class="opt-rows"></div>
     <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each storage and condition (for example 128GB 80% new, 128GB 95% new and 256GB 95% new each have their own price)</label>
     <div id="pairPricesBox" hidden>
-      <p class="muted small" style="margin:4px 0 6px">Write the full price of each storage size in each condition. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; RAM and colour differences are still added, and a discount takes the same shillings off each.</p>
+      <p class="muted small" style="margin:4px 0 6px">Write the full price of each storage size in each condition. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; RAM, version and colour differences are still added, and a discount takes the same shillings off each.</p>
       <div id="pairPrices" class="pair-grid"></div>
     </div>
     <label for="productDeliveryKind">Last-mile delivery fee it pays (set the fees in the Delivery tab)</label>
@@ -521,6 +524,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261228.2"></script>
+<script src="store.js?v=20261228.3"></script>
 </body>
 </html>

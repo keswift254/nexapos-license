@@ -970,9 +970,9 @@ async function saveProduct() {
   refreshOverview();
 }
 
-const OPTION_BOXES = { storage: 'optStorage', ram: 'optRam', colour: 'optColour' };   // the groups the owner types in (condition is ticked)
-const OPTION_TYPED = [['storage', 'optStorage', 'Storage'], ['ram', 'optRam', 'RAM'], ['colour', 'optColour', 'Colour']];
-// ---- choices (storage, RAM, colour, condition) ----------------------------------------------------------------------------------
+const OPTION_BOXES = { storage: 'optStorage', ram: 'optRam', version: 'optVersion', colour: 'optColour' };   // the groups the owner types in (condition is ticked)
+const OPTION_TYPED = [['storage', 'optStorage', 'Storage'], ['ram', 'optRam', 'RAM'], ['version', 'optVersion', 'Version'], ['colour', 'optColour', 'Colour']];
+// ---- choices (storage, RAM, version, colour, condition) ----------------------------------------------------------------------------------
 function centsText(cents) { return cents ? String(cents / 100) : ''; }
 /** "80% new", "Good", "Used": how a condition shows (owner 2026-12-21: "80% new", not "80% condition"). */
 function conditionText(label) { return /^\d+%$/.test(label) ? label + ' new' : label; }
@@ -1033,7 +1033,7 @@ function readPairPrices() {
 function optionRow(group, label, extra, imageId) {
   const photo = group === 'colour' ? el('select', { class: 'opt-photo', 'aria-label': 'Photo shown for this colour' }) : null;
   if (photo) fillPhotoSelect(photo, imageId || null);
-  const name = el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : group === 'ram' ? 'e.g. 8GB' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : group === 'ram' ? 'RAM size' : 'Colour' });
+  const name = el('input', { class: 'opt-label', maxlength: '40', placeholder: group === 'storage' ? 'e.g. 256GB' : group === 'ram' ? 'e.g. 8GB' : group === 'version' ? 'e.g. UK version' : 'e.g. Mint green', value: label || '', 'aria-label': group === 'storage' ? 'Storage size' : group === 'ram' ? 'RAM size' : group === 'version' ? 'Version' : 'Colour' });
   const row = el('div', { class: 'opt-row' + (photo ? ' colour-row' : ''), 'data-group': group }, [
     photo ? el('div', { class: 'opt-name' }, [el('span', { class: 'opt-dot unknown', 'aria-hidden': 'true' }), name]) : name,
     el('input', { class: 'opt-extra', inputmode: 'decimal', placeholder: 'Price difference', value: centsText(extra), 'aria-label': 'Price difference in KSh' }),
@@ -1915,6 +1915,7 @@ async function checkMpesa() {
   on('pastStatus', 'change', function (event) { pastStatusChanged(); });
   on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
   on('addRamBtn', 'click', function (event) { addOptionRow('ram'); });
+  on('addVersionBtn', 'click', function (event) { addOptionRow('version'); });
   on('addColourBtn', 'click', function (event) { addOptionRow('colour'); });
   on('addDeliveryBtn', 'click', function (event) { addDeliveryRow(); });
   on('deliverySaveBtn', 'click', function (event) { saveDelivery(); });
