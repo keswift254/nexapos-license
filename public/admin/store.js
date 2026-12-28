@@ -922,7 +922,7 @@ function photoAction(event) {
 }
 
 async function saveProduct() {
-  // with a price for each storage + condition pair, the price at the top is the cheapest pair (each pair = its difference from it)
+  // with a price table, the price at the top is the cheapest mix (each mix = its difference from it)
   const pairs = readPairPrices();
   if (typeof pairs === 'string') { say('productMsg', 'err', pairs); return; }
   if (pairs) document.getElementById('productPrice').value = String(Math.min(...pairs.map((x) => x.price_cents)) / 100);
@@ -951,8 +951,8 @@ async function saveProduct() {
   const options = readOptions();
   if (typeof options === 'string') { say('productMsg', 'err', options); return; }
   if (pairs) {
-    options.prices = pairs.map((x) => ({ storage: x.storage, condition: x.condition, extra_cents: x.price_cents - body.price_cents }));
-    for (const group of ['storage', 'condition']) for (const c of options[group] || []) c.extra_cents = 0;
+    options.prices = pairs.map((x) => Object.assign({}, x.combo, { extra_cents: x.price_cents - body.price_cents }));
+    for (const group of pairGroups()) for (const c of options[group] || []) c.extra_cents = 0;
   }
   body.options = options;
   if (editing.id) body.id = editing.id;
@@ -977,56 +977,104 @@ function centsText(cents) { return cents ? String(cents / 100) : ''; }
 /** "80% new", "Good", "Used": how a condition shows (owner 2026-12-21: "80% new", not "80% condition"). */
 function conditionText(label) { return /^\d+%$/.test(label) ? label + ' new' : label; }
 
-// ---- a price for each storage + condition pair (owner 2026-12-21) -----------------------------------------------------
-let pairValues = {};   // "128GB\u001F80%" => the price typed, kept while sizes and conditions change
-function pairKey(storage, condition) { return storage + '\u001F' + condition; }
-function pairStorages() {
+// ---- a price for each mix of choices (owner 2026-12-21 storage + condition; 2026-12-28 any groups, e.g. storage + colour) ----
+const PRICE_GROUPS = [['storage', 'Storage'], ['ram', 'RAM'], ['version', 'Version'], ['colour', 'Colour'], ['condition', 'Condition']];
+const MAX_PRICE_ROWS = 400;   // the server's limit too
+let pairValues = {};   // "storage=128GB\u001Fcolour=Blue" => the price typed, kept while choices change
+function pairKey(row, groups) { return groups.map((g) => g + '=' + row[g]).join('\u001F'); }
+/** The choices of a group as they are in the editor now (typed names, or the ticked conditions). */
+function groupChoices(group) {
+  if (group === 'condition') return [...document.querySelectorAll('#optCondition .cond-on')].filter((c) => c.checked).map((c) => c.dataset.label);
   const seen = new Set();
-  return [...document.querySelectorAll('#optStorage .opt-label')].map((i) => i.value.trim()).filter((s) => s !== '' && !seen.has(s) && seen.add(s));
+  return [...document.querySelectorAll('#' + OPTION_BOXES[group] + ' .opt-label')].map((i) => i.value.trim()).filter((s) => s !== '' && !seen.has(s) && seen.add(s));
 }
-function pairConditions() { return [...document.querySelectorAll('#optCondition .cond-on')].filter((c) => c.checked).map((c) => c.dataset.label); }
+/** The groups ticked for the table, in the shop's order. */
+function pairGroups() { return [...document.querySelectorAll('#pairGroups .pair-group')].filter((c) => c.checked).map((c) => c.dataset.group); }
+function choiceText(group, label) { return group === 'condition' ? conditionText(label) : label; }
+/** The price typed for a mix; a mix not typed yet takes the price of a smaller mix it contains (e.g. 512GB 80% new -> 512GB 80% new Blue). */
+function pairValue(row, groups) {
+  const key = pairKey(row, groups);
+  if (key in pairValues) return pairValues[key];
+  const parts = new Set(key.split('\u001F'));
+  let best = '', bestSize = 0;
+  for (const k of Object.keys(pairValues)) {
+    const kp = k.split('\u001F');
+    if (pairValues[k] !== '' && kp.length > bestSize && kp.length < parts.size && kp.every((p) => parts.has(p))) { best = pairValues[k]; bestSize = kp.length; }
+  }
+  return best;
+}
 
 function drawPairPrices() {
   const on = document.getElementById('pairPricesOn').checked;
   document.getElementById('pairPricesBox').hidden = !on;
-  document.getElementById('productDialog').classList.toggle('pairs-on', on);
+  const groups = on ? pairGroups() : [];
+  const dialog = document.getElementById('productDialog');
+  for (const [g] of PRICE_GROUPS) dialog.classList.toggle('pg-' + g, groups.length >= 2 && groups.includes(g));
   const box = clear(document.getElementById('pairPrices'));
   if (!on) return;
-  const storages = pairStorages();
-  const conditions = pairConditions();
-  if (!storages.length || !conditions.length) {
-    box.appendChild(el('p', { class: 'muted small', text: 'Add the storage sizes and tick the conditions above: a box for each pair shows here.' }));
+  if (groups.length < 2) { box.appendChild(el('p', { class: 'muted small', text: 'Tick at least two groups above, for example Storage and Colour.' })); return; }
+  const lists = groups.map((g) => groupChoices(g));
+  const empty = groups.filter((g, i) => !lists[i].length);
+  if (empty.length) {
+    box.appendChild(el('p', { class: 'muted small', text: 'Add the ' + empty.map((g) => PRICE_GROUPS.find((x) => x[0] === g)[1].toLowerCase()).join(' and ') + ' choices above: a box for each mix shows here.' }));
     return;
   }
-  const head = el('tr', {}, [el('th', { text: '' })].concat(conditions.map((c) => el('th', { text: conditionText(c) }))));
-  const rows = storages.map((s) => el('tr', {}, [el('th', { text: s })].concat(conditions.map((c) => el('td', {}, [
-    el('input', { class: 'pair-price', inputmode: 'decimal', maxlength: '12', placeholder: 'Not sold', value: pairValues[pairKey(s, c)] || '',
-      'data-storage': s, 'data-condition': c, 'aria-label': 'Price of ' + s + ' ' + conditionText(c) + ' in KSh' }),
-  ])))));
-  box.appendChild(el('table', {}, [el('thead', {}, [head]), el('tbody', {}, rows)]));
+  // the last group ticked is the columns; every mix of the others is a row
+  const colGroup = groups[groups.length - 1], cols = lists[lists.length - 1];
+  let rows = [{}];
+  groups.slice(0, -1).forEach((g, i) => { rows = rows.flatMap((r) => lists[i].map((label) => Object.assign({}, r, { [g]: label }))); });
+  if (rows.length * cols.length > MAX_PRICE_ROWS) {
+    box.appendChild(el('p', { class: 'msg err', text: 'That is ' + rows.length * cols.length + ' prices: at most ' + MAX_PRICE_ROWS + '. Untick a group or remove some choices.' }));
+    return;
+  }
+  const head = el('tr', {}, [el('th', { text: '' })].concat(cols.map((c) => el('th', { text: choiceText(colGroup, c) }))));
+  const body = rows.map((r) => {
+    const rowWords = groups.slice(0, -1).map((g) => choiceText(g, r[g])).join(' · ');
+    return el('tr', {}, [el('th', { text: rowWords })].concat(cols.map((c) => {
+      const combo = Object.assign({}, r, { [colGroup]: c });
+      const words = groups.map((g) => choiceText(g, combo[g])).join(' ');
+      return el('td', {}, [el('input', { class: 'pair-price', inputmode: 'decimal', maxlength: '12', placeholder: 'Not sold', value: pairValue(combo, groups),
+        'data-key': pairKey(combo, groups), 'data-combo': JSON.stringify(combo), 'data-words': words, 'aria-label': 'Price of ' + words + ' in KSh' })]);
+    })));
+  });
+  box.appendChild(el('table', {}, [el('thead', {}, [head]), el('tbody', {}, body)]));
 }
 
-/** Typing in the editor: keep the pair prices typed, and redraw the table when sizes or conditions change. */
+/** Turning the table on with no group ticked: tick the groups that have two or more choices (at least storage + condition). */
+function pairTableTurnedOn() {
+  if (!document.getElementById('pairPricesOn').checked || pairGroups().length) return;
+  let pick = PRICE_GROUPS.map((x) => x[0]).filter((g) => groupChoices(g).length >= 2);
+  if (pick.length < 2) pick = ['storage', 'condition'];
+  for (const c of document.querySelectorAll('#pairGroups .pair-group')) c.checked = pick.includes(c.dataset.group);
+}
+
+/** Typing in the editor: keep the prices typed, and redraw the table when the choices change. */
 function productEdited(event) {
   const t = event.target;
-  if (t.classList && t.classList.contains('pair-price')) pairValues[pairKey(t.dataset.storage, t.dataset.condition)] = t.value;
-  else if (t.id === 'pairPricesOn' || (t.classList && t.classList.contains('cond-on')) || (t.closest && t.closest('#optStorage') && t.classList.contains('opt-label'))) drawPairPrices();
+  if (t.classList && t.classList.contains('pair-price')) pairValues[t.dataset.key] = t.value;
+  else if (t.id === 'pairPricesOn' || (t.classList && (t.classList.contains('cond-on') || t.classList.contains('pair-group') || t.classList.contains('opt-label')))) {
+    if (t.id === 'pairPricesOn') pairTableTurnedOn();
+    drawPairPrices();
+  }
   const colourRow = t.closest && t.closest('.colour-row');
   if (colourRow) paintColour(colourRow);
   saveDraft();
 }
 
-/** The pairs typed: [{storage, condition, price_cents}], or the problem in words; null when the table is off. */
+/** The prices typed: [{combo, price_cents}], or the problem in words; null when the table is off. */
 function readPairPrices() {
   if (!document.getElementById('pairPricesOn').checked) return null;
+  if (pairGroups().length < 2) return 'Tick at least two groups for the price table (for example Storage and Colour), or untick the table.';
+  const inputs = document.querySelectorAll('#pairPrices .pair-price');
+  if (!inputs.length) return 'The price table is not complete: add the choices of the groups you ticked, or untick the table.';
   const out = [];
-  for (const input of document.querySelectorAll('#pairPrices .pair-price')) {
+  for (const input of inputs) {
     const t = input.value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
     if (t === '') continue;
-    if (!/^\d+(\.\d{1,2})?$/.test(t) || Number(t) <= 0) return input.dataset.storage + ' ' + conditionText(input.dataset.condition) + ': write the price in shillings, for example 30000, or leave it empty if you do not sell it.';
-    out.push({ storage: input.dataset.storage, condition: input.dataset.condition, price_cents: Math.round(Number(t) * 100) });
+    if (!/^\d+(\.\d{1,2})?$/.test(t) || Number(t) <= 0) return input.dataset.words + ': write the price in shillings, for example 30000, or leave it empty if you do not sell it.';
+    out.push({ combo: JSON.parse(input.dataset.combo), price_cents: Math.round(Number(t) * 100) });
   }
-  if (!out.length) return 'Write at least one price in the storage and condition table, or untick it.';
+  if (!out.length) return 'Write at least one price in the price table, or untick it.';
   return out;
 }
 
@@ -1097,7 +1145,7 @@ function saveDraft() {
     label: row.querySelector('.cond-on').dataset.label, on: row.querySelector('.cond-on').checked, extra: row.querySelector('.opt-extra').value,
   }));
   const draft = { saved_at: Date.now(), updated_at: editing.updatedAt || '', fields, typed, conditions,
-    pairs_on: document.getElementById('pairPricesOn').checked, pairs: Object.assign({}, pairValues), images: editing.images.slice() };
+    pairs_on: document.getElementById('pairPricesOn').checked, pair_groups: pairGroups(), pairs: Object.assign({}, pairValues), images: editing.images.slice() };
   try { localStorage.setItem(draftKey(editing.id), JSON.stringify(draft)); } catch (e) { /* storage full or off: no draft */ }
 }
 
@@ -1126,7 +1174,14 @@ function restoreDraft(p) {
     check.checked = !!c.on;
     check.closest('.cond-row').querySelector('.opt-extra').value = String(c.extra || '');
   }
-  pairValues = d.pairs && typeof d.pairs === 'object' ? Object.assign({}, d.pairs) : {};
+  // (a draft from before 2026-12-28 kept "128GB\u001F80%" for storage + condition)
+  const oldDraft = !Array.isArray(d.pair_groups);
+  pairValues = {};
+  for (const [k, v] of Object.entries(d.pairs && typeof d.pairs === 'object' ? d.pairs : {})) {
+    const parts = k.split('\u001F');
+    pairValues[oldDraft && parts.length === 2 && !k.includes('=') ? 'storage=' + parts[0] + '\u001Fcondition=' + parts[1] : k] = String(v);
+  }
+  setPairGroups(oldDraft ? (d.pairs_on ? ['storage', 'condition'] : []) : d.pair_groups);
   document.getElementById('pairPricesOn').checked = !!d.pairs_on;
   drawPairPrices();
   document.getElementById('draftText').textContent = 'Not saved yet: this is what you typed ' + when(new Date(d.saved_at).toISOString().slice(0, 19).replace('T', ' ')) + '. Save it to put it in the shop.'
@@ -1175,11 +1230,18 @@ function drawOptions(options) {
   }
 }
 
-/** The pair prices of a product as typed prices (its usual price plus each pair's difference). */
+function setPairGroups(groups) {
+  for (const c of document.querySelectorAll('#pairGroups .pair-group')) c.checked = groups.includes(c.dataset.group);
+}
+
+/** The price table of a product as typed prices (its usual price plus each mix's difference). */
 function loadPairPrices(options, priceCents) {
   pairValues = {};
-  for (const pair of options.prices || []) pairValues[pairKey(pair.storage, pair.condition)] = String((priceCents + pair.extra_cents) / 100);
-  document.getElementById('pairPricesOn').checked = !!(options.prices && options.prices.length);
+  const rows = options.prices || [];
+  const groups = rows.length ? PRICE_GROUPS.map((x) => x[0]).filter((g) => g in rows[0]) : [];
+  for (const row of rows) pairValues[pairKey(row, groups)] = String((priceCents + row.extra_cents) / 100);
+  setPairGroups(groups);
+  document.getElementById('pairPricesOn').checked = !!rows.length;
   drawPairPrices();
 }
 

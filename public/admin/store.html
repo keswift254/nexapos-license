@@ -98,7 +98,9 @@
   .pre { white-space: pre-wrap; }
   .opt-rows .opt-row { display: grid; grid-template-columns: 1fr 160px auto; gap: 8px; align-items: center; margin-bottom: 6px; }
   .opt-rows .opt-row input { margin: 0; }
-  .pairs-on #optStorage .opt-extra, .pairs-on #optCondition .opt-extra { visibility: hidden; }
+  .pg-storage #optStorage .opt-extra, .pg-ram #optRam .opt-extra, .pg-version #optVersion .opt-extra, .pg-colour #optColour .opt-extra, .pg-condition #optCondition .opt-extra { visibility: hidden; }
+  .pair-groups { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 2px 0 6px; }
+  .pair-groups .check { margin: 0; }
   .pair-grid { overflow-x: auto; }
   .pair-grid table { border-collapse: collapse; }
   .pair-grid th { font-size: 13px; font-weight: 600; text-align: left; padding: 4px 6px; white-space: nowrap; }
@@ -499,9 +501,17 @@
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
     <label>Condition (tick the ones you sell)</label>
     <div id="optCondition" class="opt-rows"></div>
-    <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each storage and condition (for example 128GB 80% new, 128GB 95% new and 256GB 95% new each have their own price)</label>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each mix of choices (for example 512GB only in Natural Titanium, or 128GB 80% new and 256GB 95% new each with its own price)</label>
     <div id="pairPricesBox" hidden>
-      <p class="muted small" style="margin:4px 0 6px">Write the full price of each storage size in each condition. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; RAM, version and colour differences are still added, and a discount takes the same shillings off each.</p>
+      <p class="muted small" style="margin:4px 0 2px">A price for each mix of:</p>
+      <div id="pairGroups" class="pair-groups">
+        <label class="check"><input type="checkbox" class="pair-group" data-group="storage"> Storage</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="ram"> RAM</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="version"> Version</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="colour"> Colour</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="condition"> Condition</label>
+      </div>
+      <p class="muted small" style="margin:4px 0 6px">Write the full price of each mix. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; the differences of groups not ticked here are still added, and a discount takes the same shillings off each.</p>
       <div id="pairPrices" class="pair-grid"></div>
     </div>
     <label for="productDeliveryKind">Last-mile delivery fee it pays (set the fees in the Delivery tab)</label>
@@ -524,6 +534,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261228.3"></script>
+<script src="store.js?v=20261228.4"></script>
 </body>
 </html>

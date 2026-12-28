@@ -580,7 +580,7 @@ apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"stat
 
 echo "=== (2026-12-21) a price for each storage + condition pair; "80% new" ==="
 PT_OPTS='"storage":[{"label":"128GB","extra_cents":0},{"label":"256GB","extra_cents":0}],"condition":[{"label":"80%","extra_cents":0},{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":0}]'
-r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{\"condition\":[{\"label\":\"80%\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price table without storage sizes: refused" "$r" "need at least one storage size and one condition"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{\"condition\":[{\"label\":\"80%\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price table without storage sizes: refused" "$r" "has no storage choices"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"512GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price for a storage size it does not have: refused" "$r" "does not have"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0},{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":5}]}}"); check "a pair priced twice: refused" "$r" "128GB 80% new has two prices"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":\"x\"}]}}"); check "a price that is not a number: refused" "$r" "could not be read"
@@ -610,6 +610,40 @@ apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"stat
 r=$(apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"sale_price_cents\":null,\"options\":{$PT_OPTS2}}"); check "the price table can be turned off" "$(jget "$r" success)" "true"
 r=$(get store_product "id=$PP"); check "...the pairs are gone" "$(jget "$r" product.options.prices)" ""
 apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"status\":\"hidden\"}" >/dev/null
+
+echo "=== (owner 2026-12-28) a price for each mix of any groups: storage + colour (512GB only in Natural Titanium) ==="
+CO_OPTS='"storage":[{"label":"256GB","extra_cents":0},{"label":"512GB","extra_cents":0}],"colour":[{"label":"Black Titanium","extra_cents":0},{"label":"Natural Titanium","extra_cents":0}],"condition":[{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":0}]'
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"extra_cents\":0}]}}"); check "a table for one group only: refused" "$r" "at least two groups"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{\"storage\":[{\"label\":\"256GB\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Blue\",\"extra_cents\":0}]}}"); check "a table for colour without colours: refused" "$r" "has no colour choices"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"condition\":\"Good\",\"extra_cents\":0}]}}"); check "rows for different groups: refused" "$r" "choice the product does not have"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"Good\",\"extra_cents\":0}]}}"); check "a row with a group more: refused" "$r" "same groups"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Gold\",\"extra_cents\":0}]}}"); check "a colour it does not have: refused" "$r" "choice the product does not have"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"extra_cents\":1}]}}"); check "a mix priced twice: refused" "$r" "512GB Natural Titanium has two prices"
+# 256GB: both colours 90,000 / 92,000; 512GB: Natural Titanium only, 110,000; Good condition is 3,000 less (its own difference: not in the table)
+CO_OPTS2='"storage":[{"label":"256GB","extra_cents":0},{"label":"512GB","extra_cents":700000}],"colour":[{"label":"Black Titanium","extra_cents":500000},{"label":"Natural Titanium","extra_cents":0}],"condition":[{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":-300000}]'
+CO_PRICES='[{"storage":"256GB","colour":"Black Titanium","extra_cents":0},{"storage":"256GB","colour":"Natural Titanium","extra_cents":200000},{"storage":"512GB","colour":"Natural Titanium","extra_cents":2000000}]'
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS2,\"prices\":$CO_PRICES}}"); CP=$(jget "$r" id); check "a product with a price for each storage + colour is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$CP")
+check "the shop is given the storage + colour prices" "$(jget "$r" product.options.prices.2.colour)" "Natural Titanium"
+check "...without a condition in the rows" "$(jget "$r" product.options.prices.2.condition)" ""
+check "...the storage choice adds nothing itself" "$(jget "$r" product.options.storage.1.extra_cents)" "0"
+check "...nor the colour choice" "$(jget "$r" product.options.colour.0.extra_cents)" "0"
+check "...the condition keeps its own difference" "$(jget "$r" product.options.condition.1.extra_cents)" "-300000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Black Titanium\",\"condition\":\"95%\"}}],$DEL}"); check "512GB in Black Titanium (not sold): refused" "$r" "is no longer sold in 512GB Black Titanium"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}},{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"condition\":\"Good\"}},{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}}],$DEL}")
+check "512GB Natural Titanium costs its own price" "$(jget "$r" order.items.0.unit_price_cents)" "11000000"
+check "...worded with its choices" "$(jget "$r" order.items.0.name)" "Combo Phone (512GB, Natural Titanium, 95% new)"
+check "256GB Black Titanium Good: its price less the condition's 3,000" "$(jget "$r" order.items.1.unit_price_cents)" "8700000"
+check "256GB Natural Titanium: its own price" "$(jget "$r" order.items.2.unit_price_cents)" "9200000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+# three groups: storage + colour + condition
+CO_PRICES3='[{"storage":"512GB","colour":"Natural Titanium","condition":"95%","extra_cents":2500000},{"storage":"256GB","colour":"Black Titanium","condition":"Good","extra_cents":0}]'
+r=$(apost store_admin_save_product "{\"id\":$CP,\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS2,\"prices\":$CO_PRICES3}}"); check "a table for storage + colour + condition is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$CP"); check "...the condition no longer adds its own difference" "$(jget "$r" product.options.condition.1.extra_cents)" "0"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"Good\"}}],$DEL}"); check "a mix of three not in the table: refused" "$r" "is no longer sold in 512GB Natural Titanium Good condition"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}}],$DEL}"); check "a mix of three in the table: its price" "$(jget "$r" order.items.0.unit_price_cents)" "11500000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+apost store_admin_save_product "{\"id\":$CP,\"name\":\"Combo Phone\",\"price_cents\":9000000,\"status\":\"hidden\"}" >/dev/null
 
 echo "=== (owner 2026-12-28) version choices ==="
 r=$(apost store_admin_save_product '{"name":"Version Phone","price_cents":3000000,"stock":3,"options":{"colour":[{"label":"Blue","extra_cents":0}],"version":[{"label":"UK version","extra_cents":0},{"label":"Dual SIM","extra_cents":250000}],"storage":[{"label":"128GB","extra_cents":0}]}}'); VP=$(jget "$r" id); check "a product with version choices is saved" "$(jget "$r" success)" "true"

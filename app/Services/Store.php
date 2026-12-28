@@ -821,15 +821,40 @@ final class Store
     }
 
     /**
-     * (owner 2026-12-21) A price for each storage + condition pair: options.prices = [{"storage":"128GB","condition":"80%",
-     * "extra_cents":N}, ...], each on top of the product's price (the storage and condition groups then add nothing themselves).
-     * A pair not in the list is not sold. The extra of a pair, or null when it is not sold.
+     * (owner 2026-12-21) A price for each storage + condition pair; (owner 2026-12-28) for each mix of any groups, e.g.
+     * storage + colour ("512GB comes only in Natural Titanium"): options.prices = [{"storage":"512GB","colour":"Natural Titanium",
+     * "extra_cents":N}, ...], each on top of the product's price (the groups in the table then add nothing themselves).
+     * Every row names the same groups (at least two); a mix not in the list is not sold.
      */
-    private static function pairExtra(array $options, ?string $storage, ?string $condition): ?int
+    private const MAX_PRICE_ROWS = 400;
+
+    /** The groups a price table is for, in OPTION_GROUPS order (from its first row; [] for none). */
+    private static function priceGroups(array $rows): array
     {
-        foreach ($options['prices'] ?? [] as $pair) {
-            if ($pair['storage'] === $storage && $pair['condition'] === $condition) {
-                return $pair['extra_cents'];
+        $first = $rows[0] ?? null;
+        return is_array($first) ? array_values(array_filter(array_keys(self::OPTION_GROUPS), static fn (string $g): bool => array_key_exists($g, $first))) : [];
+    }
+
+    /** "512GB Natural Titanium 80% new": a row of the price table in words. */
+    private static function comboWords(array $row, array $groups): string
+    {
+        return implode(' ', array_map(static fn (string $g): string => $g === 'condition' ? self::conditionWords((string) ($row[$g] ?? '')) : (string) ($row[$g] ?? ''), $groups));
+    }
+
+    /** The extra of the chosen mix, or null when it is not sold. */
+    private static function comboExtra(array $options, array $chosen): ?int
+    {
+        $groups = self::priceGroups($options['prices'] ?? []);
+        foreach ($options['prices'] ?? [] as $row) {
+            $match = true;
+            foreach ($groups as $g) {
+                if (($chosen[$g] ?? null) !== $row[$g]) {
+                    $match = false;
+                    break;
+                }
+            }
+            if ($match) {
+                return $row['extra_cents'];
             }
         }
         return null;
@@ -864,8 +889,17 @@ final class Store
                     + (isset($c['image_id']) && is_int($c['image_id']) ? ['image_id' => $c['image_id']] : []), $data[$group]));
             }
         }
-        if (is_array($data['prices'] ?? null) && $data['prices'] !== [] && isset($out['storage'], $out['condition'])) {
-            $out['prices'] = array_values(array_map(static fn (array $p): array => ['storage' => (string) $p['storage'], 'condition' => (string) $p['condition'], 'extra_cents' => (int) $p['extra_cents']], $data['prices']));
+        if (is_array($data['prices'] ?? null) && $data['prices'] !== []) {
+            $groups = self::priceGroups($data['prices']);
+            if (count($groups) >= 2 && array_diff($groups, array_keys($out)) === []) {
+                $out['prices'] = array_values(array_map(static function (array $p) use ($groups): array {
+                    $row = [];
+                    foreach ($groups as $g) {
+                        $row[$g] = (string) ($p[$g] ?? '');
+                    }
+                    return $row + ['extra_cents' => (int) $p['extra_cents']];
+                }, $data['prices']));
+            }
         }
         return $out;
     }
@@ -922,34 +956,50 @@ final class Store
             }
             $out[$group] = $list;
         }
-        // (owner 2026-12-21) a price for each storage + condition pair
+        // (owner 2026-12-21) a price for each storage + condition pair; (owner 2026-12-28) for each mix of any groups
         if ($pairs !== null && $pairs !== []) {
-            if (!isset($out['storage'], $out['condition'])) {
-                return [null, 'Prices for each storage and condition need at least one storage size and one condition.'];
+            if (!is_array($pairs) || !self::isList($pairs) || count($pairs) > self::MAX_PRICE_ROWS) {
+                return [null, 'The price table could not be read (at most ' . self::MAX_PRICE_ROWS . ' prices).'];
             }
-            if (!is_array($pairs) || !self::isList($pairs) || count($pairs) > self::MAX_CHOICES * self::MAX_CHOICES) {
-                return [null, 'The prices for each storage and condition could not be read.'];
+            $groups = self::priceGroups($pairs);
+            if (count($groups) < 2) {
+                return [null, 'The price table needs at least two groups, for example storage and colour.'];
             }
-            $storages = array_column($out['storage'], 'label');
-            $conditions = array_column($out['condition'], 'label');
+            foreach ($groups as $g) {
+                if (!isset($out[$g])) {
+                    return [null, 'The price table is for ' . strtolower(self::OPTION_GROUPS[$g]) . ' but the product has no ' . strtolower(self::OPTION_GROUPS[$g]) . ' choices.'];
+                }
+            }
+            $labels = [];
+            foreach ($groups as $g) {
+                $labels[$g] = array_column($out[$g], 'label');
+            }
             $list = [];
             foreach ($pairs as $pair) {
-                $s = is_array($pair) ? ($pair['storage'] ?? null) : null;
-                $c = is_array($pair) ? ($pair['condition'] ?? null) : null;
-                $extra = is_array($pair) ? ($pair['extra_cents'] ?? null) : null;
-                if (!is_string($s) || !is_string($c) || !in_array($s, $storages, true) || !in_array($c, $conditions, true)) {
-                    return [null, 'A price is for a storage size or condition the product does not have. Check the price table.'];
+                if (!is_array($pair) || count(array_intersect(array_keys($pair), array_keys(self::OPTION_GROUPS))) !== count($groups)) {
+                    return [null, 'Every price in the table must be for the same groups. Check the price table.'];
                 }
-                if (isset($list[$s . "\x1F" . $c])) {
-                    return [null, $s . ' ' . self::conditionWords($c) . ' has two prices.'];
+                $row = [];
+                foreach ($groups as $g) {
+                    $v = $pair[$g] ?? null;
+                    if (!is_string($v) || !in_array($v, $labels[$g], true)) {
+                        return [null, 'A price is for a choice the product does not have. Check the price table.'];
+                    }
+                    $row[$g] = $v;
                 }
+                $key = implode("\x1F", $row);
+                $words = self::comboWords($row, $groups);
+                if (isset($list[$key])) {
+                    return [null, $words . ' has two prices.'];
+                }
+                $extra = $pair['extra_cents'] ?? null;
                 if (!is_int($extra) || abs($extra) > self::MAX_PRICE_CENTS) {
-                    return [null, 'The price of ' . $s . ' ' . self::conditionWords($c) . ' could not be read.'];
+                    return [null, 'The price of ' . $words . ' could not be read.'];
                 }
-                $list[$s . "\x1F" . $c] = ['storage' => $s, 'condition' => $c, 'extra_cents' => $extra];
+                $list[$key] = $row + ['extra_cents' => $extra];
             }
-            // the pair's price is the whole difference: the storage and condition choices add nothing on their own
-            foreach (['storage', 'condition'] as $group) {
+            // the row's price is the whole difference: the choices of the groups in the table add nothing on their own
+            foreach ($groups as $group) {
                 foreach ($out[$group] as $i => $choice) {
                     $out[$group][$i]['extra_cents'] = 0;
                 }
@@ -1002,9 +1052,9 @@ final class Store
             };
         }
         if (isset($productOptions['prices'])) {
-            $pair = self::pairExtra($productOptions, $chosen['storage'] ?? null, $chosen['condition'] ?? null);
+            $pair = self::comboExtra($productOptions, $chosen);
             if ($pair === null) {
-                return [null, $productName . ' is no longer sold in ' . ($chosen['storage'] ?? '') . ' ' . self::conditionWords((string) ($chosen['condition'] ?? '')) . ': remove it from your cart and choose again.'];
+                return [null, $productName . ' is no longer sold in ' . self::comboWords($chosen, self::priceGroups($productOptions['prices'])) . ': remove it from your cart and choose again.'];
             }
             $extra += $pair;
         }
