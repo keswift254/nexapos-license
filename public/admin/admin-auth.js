@@ -99,12 +99,44 @@
     return [el('p', { class: 'nx-note', text: 'Your backup codes. Each signs in once instead of the app code - for when your phone is lost. Keep them somewhere safe, NOT on the phone. They are shown only now.' }), list, copy];
   }
 
+  // (owner 2026-12-28) the key without spaces, a Copy button, and a QR code to scan (drawn here by qrcode.js: nothing is sent anywhere)
+  function keyQr(uri) {
+    if (typeof window.qrcode !== 'function') return null;
+    try {
+      const q = window.qrcode(0, 'M');
+      q.addData(uri);
+      q.make();
+      return el('img', { class: 'nx-qr', src: q.createDataURL(5, 4), alt: 'QR code to scan with your authenticator app',
+        style: 'display:block;width:200px;height:200px;image-rendering:pixelated;background:#fff;border-radius:12px;margin:6px 0 10px' });
+    } catch (e) { return null; }
+  }
   function keyBox(data) {
+    const key = String(data.key || data.key_words || '').replace(/\s+/g, '');
+    const qr = keyQr(data.uri);
+    const keyNode = el('div', { class: 'nx-key', text: key });
+    const copy = el('button', { type: 'button', class: 'secondary-btn ghost', text: 'Copy the key', style: 'margin-top:6px', onclick: function () {
+      function done() { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy the key'; }, 2000); }
+      function fallback() {   // older or locked-down browsers: select the key and copy the selection
+        const range = document.createRange();
+        range.selectNodeContents(keyNode);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        if (ok) done(); else copy.textContent = 'The key is selected: press Ctrl+C';
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(key).then(done, fallback);
+      else fallback();
+    } });
     return [
-      el('p', { class: 'nx-note', text: 'In your authenticator app (Google Authenticator, Microsoft Authenticator, Authy...) choose "Enter a setup key" and type this key (time based):' }),
-      el('div', { class: 'nx-key', text: data.key_words }),
+      el('p', { class: 'nx-note', text: qr ? 'Scan this QR code with the authenticator app on your phone (Google Authenticator, Microsoft Authenticator...):' : 'Add this key to your authenticator app:' }),
+      qr,
+      el('p', { class: 'nx-note', text: 'Or paste this key (time based) - in the phone app choose "Enter a setup key"; on your PC, "Add a key" in NexaPOS Authenticator:' }),
+      keyNode,
+      copy,
       el('p', { class: 'nx-note' }, ['On the phone itself you can also ', el('a', { href: data.uri, text: 'open the app with this link' }), '.']),
-    ];
+    ].filter(Boolean);
   }
 
   // ---- the sign-in box ------------------------------------------------------------------------------------------------
