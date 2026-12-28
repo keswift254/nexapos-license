@@ -229,6 +229,14 @@ check "stock still taken once" "$(stock_of $P1)" "2"
 r=$(cget store_my_orders); check "the delivered printer can be reviewed" "$(jget "$r" reviewable.0.product_id)" "$P1"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":6}"); check "6 stars: refused" "$r" "1 to 5 stars"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":4,\"body\":\"Prints well <b>fast</b>\"}"); check "a review" "$(jget "$r" success)" "true"
+# (owner 2026-12-28 "allow posting of emojis") typed straight in, and as JSON escapes the way browsers may send them
+EMO_FILE="$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)/store_emoji_$TS.json"   # (raw UTF-8 from a file: a Windows command line turns emojis into "?")
+printf '{"product_id":%s,"rating":5,"body":"Love it 😍👍🏽 sana 🇰🇪"}' "$P1" > "$EMO_FILE"
+r=$(command curl -m 60 -s -X POST "$LI?action=store_save_review" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @"$EMO_FILE"); rm -f "$EMO_FILE"
+check "a review with emojis is posted" "$(jget "$r" success)" "true"
+check "...and kept exactly" "$(jget "$(cget store_my_orders)" reviewable.0.body)" "Love it 😍👍🏽 sana 🇰🇪"
+check "...and shown in the shop" "$(jget "$(get store_product "id=$P1")" product.review_list.0.body)" "Love it 😍👍🏽 sana 🇰🇪"
+r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":5,\"body\":\"Nzuri \\ud83d\\ude0a\"}"); check "...escaped emojis too" "$(jget "$(cget store_my_orders)" reviewable.0.body)" "Nzuri 😊"
 r=$(cpost store_upload_review_image "{\"data\":\"$PNG\"}"); RP1=$(jget "$r" id); check "a customer adds a photo for a review" "$(jget "$r" success)" "true"
 RP2=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id)
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "a customer's photo not yet on a review is not public (no picture hosting)" "$code" "404"
