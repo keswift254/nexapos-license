@@ -1094,14 +1094,21 @@ function optionRow(group, label, extra, imageId) {
 
 // ---- colour dots (owner 2026-12-21): the colour typed, shown as a dot, next to the photo chosen for it ----------------------
 // (the same words the shop's colour dots know; other names are tried as CSS colours: "Blue", "Midnight green" -> green)
-const COLOUR_WORDS = { mint: '#98e0c2', cream: '#efe6d2', graphite: '#4a4b52', midnight: '#1f2937', starlight: '#f2ead9', titanium: '#8a8a8f',
-  champagne: '#e9d8b4', bronze: '#a97142', burgundy: '#7f1d2d', rosegold: '#e8b7a6', spacegrey: '#5b5d63', spacegray: '#5b5d63', phantomblack: '#1c1c1e', pinkgold: '#e8c4b8' };
+// (2026-12-28) "titanium", "metallic"... only name the finish: "Black Titanium" is black, "Blue Titanium" blue; alone they are grey
+const COLOUR_WORDS = { mint: '#98e0c2', cream: '#efe6d2', graphite: '#4a4b52', midnight: '#1f2937', starlight: '#f2ead9',
+  champagne: '#e9d8b4', bronze: '#a97142', burgundy: '#7f1d2d', rosegold: '#e8b7a6', spacegrey: '#5b5d63', spacegray: '#5b5d63', phantomblack: '#1c1c1e', pinkgold: '#e8c4b8',
+  naturaltitanium: '#a8a296', deserttitanium: '#bfa48f', whitetitanium: '#ecebe6', blacktitanium: '#3b3b3d', bluetitanium: '#3f4b5c', natural: '#a8a296' };
+const FINISH_WORDS = { titanium: '#8a8a8f', metallic: '#8a8a8f', steel: '#8a8a8f', aluminium: '#b8bcc2', aluminum: '#b8bcc2', matte: null, glossy: null };
 function swatchColour(label) {
-  const words = String(label || '').toLowerCase().replace(/[^a-z ]/g, ' ').split(/\s+/).filter(Boolean);
-  const joined = words.join('');
+  const all = String(label || '').toLowerCase().replace(/[^a-z ]/g, ' ').split(/\s+/).filter(Boolean);
+  const joined = all.join('');
   if (COLOUR_WORDS[joined]) return COLOUR_WORDS[joined];
+  const words = all.filter((w) => !(w in FINISH_WORDS));
+  const plain = words.join('');
+  if (plain && COLOUR_WORDS[plain]) return COLOUR_WORDS[plain];
   for (const w of words) if (COLOUR_WORDS[w]) return COLOUR_WORDS[w];
-  for (const t of [joined].concat(words.slice().reverse())) if (window.CSS && CSS.supports && CSS.supports('color', t)) return t;
+  for (const t of (plain ? [plain] : []).concat(words.slice().reverse())) if (window.CSS && CSS.supports && CSS.supports('color', t)) return t;
+  for (const w of all) if (FINISH_WORDS[w]) return FINISH_WORDS[w];
   return null;
 }
 function paintColour(row) {
