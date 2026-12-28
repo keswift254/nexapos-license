@@ -754,6 +754,19 @@ r=$(apost store_admin_resend_review "{\"number\":\"$NRS\"}"); check "...sent aga
 check "...one more email" "$(mail_count resend.buyer@example.com)" "$((RC + 1))"; check "...the new look" "$(jget "$(mail_last resend.buyer@example.com)" html)" "Write your review</a>"
 check "...the order says when" "$(jget "$r" order.review_mail_at)" "20"
 r=$(curl -s -X POST "$LI?action=store_admin_resend_review" -H "Content-Type: application/json" -d "{\"number\":\"$NRS\"}"); check "...only the owner" "$r" "admin secret"
+echo "--- the review emails sent: waiting or reviewed (owner 2026-12-28)"
+rr_of() { "$PHP" -r '$d=json_decode($argv[1],true); foreach($d["requests"]??[] as $r){ if($r["number"]===$argv[2]){ echo $r["state"].":".implode(",",array_map(fn($i)=>$i["state"],$r["items"])).":".($r["order"]["number"]??""); exit; } } echo "missing";' "$1" "$2"; }
+r=$(curl -s "$LI?action=store_admin_review_requests"); check "the review emails list: only the owner" "$r" "admin secret"
+r=$(aget store_admin_review_requests); check "the review emails list loads" "$(jget "$r" success)" "true"
+check "...a buyer who has not reviewed yet is waiting" "$(rr_of "$r" "$NRS")" "waiting:waiting:$NRS"
+check "...a buyer who reviewed everything is reviewed" "$(rr_of "$r" "$NP")" "reviewed:written:$NP"
+check "...waiting + reviewed = every email sent" "$(( $(jget "$r" waiting) + $(jget "$r" reviewed) ))" "$(sql "SELECT COUNT(*) FROM $DB.store_orders WHERE review_mail_at IS NOT NULL AND customer_id IS NOT NULL")"
+check_not "...a sale never emailed is not listed" "$r" "\"number\":\"$NRW\""
+NPC=$(sql "SELECT customer_id FROM $DB.store_orders WHERE number = '$NP'")
+sql "UPDATE $DB.store_reviews SET auto = 1 WHERE customer_id = $NPC"
+check "...only the automatic stars: still waiting (they can write one)" "$(rr_of "$(aget store_admin_review_requests)" "$NP")" "waiting:auto:"
+sql "UPDATE $DB.store_reviews SET auto = 0 WHERE customer_id = $NPC"
+check "...newest email first" "$(jget "$(aget store_admin_review_requests)" requests.0.number)" "$NRS"
 echo "--- moving a past sale to the account the buyer made"
 r=$(apost store_admin_record_past_sale "{\"email\":\"typo.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NL=$(jget "$r" order.number)
 B5="browser5-$TS-abcdefgh"

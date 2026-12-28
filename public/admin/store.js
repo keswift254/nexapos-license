@@ -161,7 +161,7 @@ function showTab(name) {
   else if (name === 'delivery') loadDelivery();
   else if (name === 'coupons') loadCoupons();
   else if (name === 'products') loadProducts();
-  else if (name === 'reviews') loadReviews();
+  else if (name === 'reviews') { if (reviewView === 'reviews') loadReviews(); loadReviewRequests(); }
   else if (name === 'mpesa') loadMpesa();
   else loadCustomers();
 }
@@ -208,7 +208,7 @@ async function loadOrders() {
 }
 
 function openOrder(number) {
-  const order = (document.getElementById('ordersList')._orders || []).concat(customerOrders).find((o) => o.number === number);
+  const order = (document.getElementById('ordersList')._orders || []).concat(customerOrders, requestOrders).find((o) => o.number === number);
   if (!order) return;
   drawOrder(order);
   say('orderMsg', '', '');
@@ -1156,6 +1156,73 @@ async function loadReviews() {
   filterList('reviewsList', 'reviewsSearch');
 }
 
+// ---- the review emails sent (owner 2026-12-28: "If I have sent review request show them so that I can see pending ones
+// and completed ones") ------------------------------------------------------------------------------------------------------
+let reviewView = 'reviews';
+let requestOrders = [];
+
+function showReviewView(name) {
+  reviewView = name;
+  for (const button of document.querySelectorAll('#reviewViews button')) button.classList.toggle('on', button.dataset.reviewView === name);
+  document.getElementById('reviewsList').hidden = name !== 'reviews';
+  document.getElementById('reviewRequestsList').hidden = name === 'reviews';
+  document.getElementById('reviewsSearch').placeholder = name === 'reviews' ? 'Search reviews (product, customer, words...)' : 'Search (order, customer, email, product...)';
+  say('reviewsMsg', '', '');
+  if (name === 'reviews') loadReviews();
+  loadReviewRequests();
+}
+
+/** One item of a request, as the owner reads it. */
+function requestItemWords(i) {
+  if (i.state === 'written') return ['✓', 'written', i.name + ' - ' + '★'.repeat(i.rating) + '☆'.repeat(5 - i.rating) + ' on ' + when(i.reviewed_at)];
+  if (i.state === 'auto') return ['…', 'auto', i.name + ' - not written yet (5 automatic stars after 5 days; they can still write one)'];
+  if (i.state === 'gone') return ['–', 'gone', i.name + ' - deleted from the shop, cannot be reviewed'];
+  return ['…', 'waiting', i.name + ' - not reviewed yet'];
+}
+
+async function loadReviewRequests() {
+  const data = await api('store_admin_review_requests');
+  if (data.success) {
+    document.getElementById('rvWaitingCount').textContent = data.waiting ? String(data.waiting) : '';
+    document.getElementById('rvReviewedCount').textContent = data.reviewed ? String(data.reviewed) : '';
+    requestOrders = data.requests.map((r) => r.order);
+  }
+  if (reviewView === 'reviews') return;   // (on the Reviews view only the counts on the buttons are wanted)
+  const list = clear(document.getElementById('reviewRequestsList'));
+  if (!data.success) { say('reviewsMsg', 'err', data.message || 'The review emails could not be loaded.'); return; }
+  const rows = data.requests.filter((r) => r.state === reviewView);
+  if (rows.length === 0) {
+    list.appendChild(el('div', { class: 'empty', text: reviewView === 'waiting'
+      ? (data.requests.length ? 'Nothing waiting: every buyer you emailed has reviewed what they bought.' : 'No review emails sent yet. They go when you mark an order Delivered, or record a past sale.')
+      : 'No buyer has reviewed everything from a review email yet.' }));
+    return;
+  }
+  const body = el('tbody');
+  for (const r of rows) {
+    const o = r.order;
+    const buyer = (o.customer && o.customer.name) || (o.delivery && o.delivery.name) || '';
+    const email = (o.customer && o.customer.email) || '';
+    const sentAgo = (Date.now() - new Date(String(r.sent_at).replace(' ', 'T') + 'Z').getTime()) / 60000;
+    body.appendChild(el('tr', { class: 'click', 'data-order': r.number, tabindex: '0', title: 'Open order ' + r.number }, [
+      el('td', {}, [el('strong', { text: r.number }), el('div', { class: 'muted small', text: 'Emailed ' + when(r.sent_at) })]),
+      el('td', {}, [el('div', { text: buyer || email }), buyer && email ? el('div', { class: 'muted small', text: email }) : null]),
+      el('td', {}, [el('ul', { class: 'rv-items' }, r.items.map((i) => {
+        const w = requestItemWords(i);
+        return el('li', {}, [el('span', { class: 'rv-mark ' + w[1], 'aria-hidden': 'true', text: w[0] }), el('span', { class: 'small', text: w[2] })]);
+      }))]),
+      el('td', {}, [r.state === 'waiting'
+        ? pill('requested', r.written ? r.waiting + ' of ' + (r.waiting + r.written) + ' waiting' : 'Waiting')
+        : pill('delivered', 'Reviewed')]),
+      el('td', {}, [r.state === 'waiting' && o.status === 'delivered'
+        ? el('button', { type: 'button', class: 'small ghost', 'data-resend-review': r.number, disabled: sentAgo < 10 ? 'disabled' : null,
+          title: sentAgo < 10 ? 'Sent less than 10 minutes ago' : 'Email the buyer the review request again', text: 'Send again' })
+        : null]),
+    ]));
+  }
+  list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Order', 'Buyer', 'Items', 'Review', ''].map((h) => el('th', { text: h })))]), body]));
+  filterList('reviewRequestsList', 'reviewsSearch');
+}
+
 async function reviewAction(id, what) {
   if (what === 'delete' && !confirm('Delete this review for good?')) return;
   const data = await api('store_admin_review', { id, do: what });
@@ -1256,14 +1323,16 @@ async function deleteRecordedSale(number) {
 /** (owner 2026-12-21) The review email again, for a delivered order. */
 async function resendReview(number, button) {
   if (!confirm('Email the buyer of ' + number + ' the review request again?')) return;
-  const where = document.getElementById('orderDialog').open && currentOrder && currentOrder.number === number ? 'orderMsg' : 'customerMsg';
+  const where = document.getElementById('orderDialog').open && currentOrder && currentOrder.number === number ? 'orderMsg'
+    : (document.getElementById('customerDialog').open ? 'customerMsg' : 'reviewsMsg');
   button.disabled = true;
   const data = await api('store_admin_resend_review', { number });
   button.disabled = false;
   if (!data.success) { say(where, 'err', data.message || 'It could not be sent.'); return; }
   if (where === 'orderMsg') drawOrder(data.order);
-  say(where, 'ok', data.message);
   if (document.getElementById('customerDialog').open) loadCustomerOrders();
+  if (tab === 'reviews' && reviewView !== 'reviews') await loadReviewRequests();
+  say(where, 'ok', data.message);
 }
 
 // ---- search in the lists (owner 2026-12-21: "add search in store html") ------------------------------------------------
@@ -1707,7 +1776,7 @@ async function checkMpesa() {
   on('orderDialogClose', 'click', function (event) { document.getElementById('orderDialog').close(); });
   on('customerDialogClose', 'click', function (event) { document.getElementById('customerDialog').close(); });
   on('productsSearch', 'input', function (event) { filterList('productsList', 'productsSearch'); });
-  on('reviewsSearch', 'input', function (event) { filterList('reviewsList', 'reviewsSearch'); });
+  on('reviewsSearch', 'input', function (event) { filterList(reviewView === 'reviews' ? 'reviewsList' : 'reviewRequestsList', 'reviewsSearch'); });
   on('customersSearch', 'input', function (event) { filterList('customersList', 'customersSearch'); });
   on('orderStatus', 'change', function (event) { stageChanged(); });
   on('orderSaveBtn', 'click', function (event) { saveOrder(); });
@@ -1790,6 +1859,8 @@ async function checkMpesa() {
       loadCoupons(couponFor.dataset.couponFor); return; }
     const customerRow = event.target.closest('tr[data-customer]');
     if (customerRow) { openCustomer(Number(customerRow.dataset.customer)); return; }
+    const view = event.target.closest('[data-review-view]');
+    if (view) { showReviewView(view.dataset.reviewView); return; }
     const review = event.target.closest('[data-review]');
     if (review) reviewAction(Number(review.dataset.review), review.dataset.do);
   });

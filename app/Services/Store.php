@@ -4717,6 +4717,64 @@ final class Store
         ], $rows)], 200];
     }
 
+    /**
+     * (owner 2026-12-28: "If I have sent review request show them so that I can see pending ones and completed ones") Every
+     * order the review email went out for (newest first): each item's state for that buyer - written (their own review),
+     * auto (only the automatic 5 stars, they can still write one), waiting (nothing yet) or gone (the product was deleted,
+     * so it cannot be reviewed) - and the whole request: reviewed once no item is waiting or auto, else waiting.
+     * @return array{0: array, 1: int}
+     */
+    public function adminReviewRequests(): array
+    {
+        $orders = $this->pdo->query(
+            'SELECT * FROM store_orders WHERE review_mail_at IS NOT NULL AND customer_id IS NOT NULL ORDER BY review_mail_at DESC, id DESC LIMIT 300'
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $items = $this->pdo->prepare(
+            'SELECT i.product_id, i.name, p.id AS live_id, r.rating, r.auto, r.updated_at AS reviewed_at
+             FROM store_order_items i
+             LEFT JOIN store_products p ON p.id = i.product_id AND p.deleted_at IS NULL
+             LEFT JOIN store_reviews r ON r.product_id = i.product_id AND r.customer_id = ?
+             WHERE i.order_id = ? ORDER BY i.id'
+        );
+        $requests = [];
+        $waitingCount = 0;
+        foreach ($orders as $order) {
+            $items->execute([(int) $order['customer_id'], (int) $order['id']]);
+            $seen = [];
+            $list = [];
+            $waiting = 0;
+            $written = 0;
+            foreach ($items->fetchAll(PDO::FETCH_ASSOC) as $i) {
+                $key = $i['product_id'] === null ? 'n' . count($list) : 'p' . (int) $i['product_id'];
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
+                if ($i['live_id'] === null) {
+                    $state = 'gone';
+                } elseif ($i['rating'] === null) {
+                    $state = 'waiting';
+                } else {
+                    $state = (int) $i['auto'] === 1 ? 'auto' : 'written';
+                }
+                if ($state === 'waiting' || $state === 'auto') {
+                    $waiting++;
+                } elseif ($state === 'written') {
+                    $written++;
+                }
+                $list[] = ['name' => (string) $i['name'], 'product_id' => $i['product_id'] === null ? null : (int) $i['product_id'], 'state' => $state,
+                    'rating' => $i['rating'] === null ? null : (int) $i['rating'], 'reviewed_at' => $state === 'written' ? (string) $i['reviewed_at'] : null];
+            }
+            if ($waiting > 0) {
+                $waitingCount++;
+            }
+            $requests[] = ['number' => (string) $order['number'], 'sent_at' => (string) $order['review_mail_at'],
+                'state' => $waiting > 0 ? 'waiting' : 'reviewed', 'waiting' => $waiting, 'written' => $written, 'items' => $list,
+                'order' => $this->orderView($order, true)];
+        }
+        return [['success' => true, 'requests' => $requests, 'waiting' => $waitingCount, 'reviewed' => count($requests) - $waitingCount], 200];
+    }
+
     /** Show, hide or delete a review. */
     public function adminReview(array $body): array
     {

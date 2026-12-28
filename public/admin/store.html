@@ -146,6 +146,15 @@
   body.signed-in #setupCard { display: none; }
   #setupCard { max-width: 460px; }
   .list-search { margin: 4px 0 8px; max-width: 460px; }
+  .review-views { margin: 2px 0 10px; }
+  .rv-count:empty { display: none; }
+  .rv-count { display: inline-block; min-width: 20px; padding: 0 6px; margin-left: 4px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-soft-text); font-size: 12px; line-height: 18px; text-align: center; }
+  .rv-items { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+  .rv-items li { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+  .rv-mark { font-weight: 700; flex: none; }
+  .rv-mark.written { color: var(--success-text); }
+  .rv-mark.waiting, .rv-mark.auto { color: var(--warn-text); }
+  .rv-mark.gone { color: var(--muted); }
   /* (2026-12-21) a customer's page: counts, then one card per order */
   .cust-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-top: 12px; }
   .cust-stat { border: 1px solid var(--row-border); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
@@ -185,6 +194,13 @@
     #customersList td:nth-child(1) { grid-column: 1 / 3; overflow-wrap: anywhere; }
     #customersList td:nth-child(3)::before { content: 'Orders: '; color: var(--muted); }
     #customersList td:nth-child(4) { text-align: right; }
+    /* (owner 2026-12-28) review emails: one card each (order and buyer, then the items, then the state and Send again) */
+    #reviewRequestsList thead { display: none; }
+    #reviewRequestsList table, #reviewRequestsList tbody { display: block; width: 100%; }
+    #reviewRequestsList tr { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; padding: 12px 0; border-bottom: 1px solid var(--row-border); }
+    #reviewRequestsList td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+    #reviewRequestsList td:nth-child(3) { grid-column: 1 / 3; }
+    #reviewRequestsList td:nth-child(5) { text-align: right; }
     #customersList td:nth-child(4)::before { content: 'Paid: '; color: var(--muted); }
     #customersList td:nth-child(6) { grid-column: 1 / 3; }
     dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
@@ -249,9 +265,16 @@
 
     <section class="card" id="reviewsPanel" hidden>
       <h2>Reviews</h2>
+      <!-- (owner 2026-12-28) the review emails sent: waiting for the buyer, or reviewed -->
+      <div class="tabs review-views" id="reviewViews" role="group" aria-label="Show">
+        <button type="button" data-review-view="reviews" class="on">Reviews</button>
+        <button type="button" data-review-view="waiting">Waiting for a review <span class="rv-count" id="rvWaitingCount"></span></button>
+        <button type="button" data-review-view="reviewed">Reviewed <span class="rv-count" id="rvReviewedCount"></span></button>
+      </div>
       <input id="reviewsSearch" class="list-search" type="search" placeholder="Search reviews (product, customer, words...)" aria-label="Search reviews">
       <div class="msg" id="reviewsMsg"></div>
       <div id="reviewsList"></div>
+      <div id="reviewRequestsList" hidden></div>
     </section>
 
     <section class="card" id="customersPanel" hidden>
@@ -484,6 +507,6 @@
 </dialog>
 
 <script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.10"></script>
+<script src="store.js?v=20261228.1"></script>
 </body>
 </html>
