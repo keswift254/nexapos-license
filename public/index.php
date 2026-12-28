@@ -1662,6 +1662,11 @@ if (str_starts_with($action, 'store_')) {
         [$payload, $status] = $store->products();
         jsonResponse($payload, $status, 30);
     }
+    // (owner 2026-12-28) what a receipt's QR code opens: is it a real receipt, and what does it say
+    if ($action === 'store_receipt_check' && $method === 'GET') {
+        [$payload, $status] = $store->receiptCheck($_GET['r'] ?? null, $_GET['c'] ?? null);
+        jsonResponse($payload, $status);
+    }
     if ($action === 'store_product' && $method === 'GET') {
         [$payload, $status] = $store->product((int) ($_GET['id'] ?? 0));
         jsonResponse($payload, $status, 30);

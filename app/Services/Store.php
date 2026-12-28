@@ -1512,14 +1512,20 @@ final class Store
         throw new \RuntimeException('No free username.');
     }
 
-    /** "wa•••21": enough to tell reviewers apart, not enough to find them. */
+    /** "w•••1": only the first and last letters (owner 2026-12-28: "only show the first and last letters"). */
     public static function maskedUsername(?string $username): string
     {
         $u = (string) $username;
         if ($u === '') {
             return 'A customer';
         }
-        return strlen($u) <= 4 ? substr($u, 0, 1) . '•••' : substr($u, 0, 2) . '•••' . substr($u, -2);
+        return strlen($u) <= 2 ? substr($u, 0, 1) . '•••' : substr($u, 0, 1) . '•••' . substr($u, -1);
+    }
+
+    /** (owner 2026-12-28 "I dont want the users email displayed anywhere") a name that is really an email is not shown. */
+    private static function notEmail(string $name): string
+    {
+        return str_contains($name, '@') ? '' : $name;
     }
 
     /** @return array{0: array, 1: int} */
@@ -1814,7 +1820,7 @@ final class Store
             'delivery_fee_pending' => ($order['delivery_region'] ?? null) !== null && ($order['delivery_fee_cents'] ?? null) === null,
             'currency' => (string) $order['currency'],
             'delivery' => [
-                'name' => (string) $order['delivery_name'], 'phone' => (string) $order['delivery_phone'],
+                'name' => $forOwner ? (string) $order['delivery_name'] : self::notEmail((string) $order['delivery_name']), 'phone' => (string) $order['delivery_phone'],
                 'address' => (string) $order['delivery_address'], 'town' => (string) $order['delivery_town'], 'notes' => (string) $order['delivery_notes'],
             ],
             'payment_details' => $order['payment_details'] === null ? null : (string) $order['payment_details'],
@@ -1838,6 +1844,9 @@ final class Store
             'mpesa_prompt' => $this->lastPrompt((int) $order['id']),
             'receipt' => $this->receiptInfo($order),
         ];
+        if ($view['receipt'] !== null) {
+            $view['receipt']['check_url'] = $this->siteBase() . '/account/#check=' . $view['receipt']['number'] . '.' . $this->receiptCheckCode($view['receipt']['number']);
+        }
         if ($forOwner) {
             $c = $this->pdo->prepare('SELECT email, name, phone FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
@@ -2913,6 +2922,52 @@ final class Store
         return ['number' => 'R-' . $order['number'], 'paid_at' => (string) $order['paid_at'], 'method' => $method, 'reference' => $reference, 'amount_cents' => $amount];
     }
 
+    // ---- (owner 2026-12-28 "add a qr code to it" ... "when the qr code is scanned it just shows the reciet is authentic .. it
+    // checks against nexapos servers") the QR code on a receipt opens a check of it on this server: genuine or not, with the
+    // receipt number, day and amount to compare - no items, no buyer. The code in the link is a keyed hash of the receipt
+    // number, so a receipt cannot be looked up from an order number alone.
+    private function receiptCheckCode(string $receiptNumber): string
+    {
+        $key = $this->setting('receipt_check_key');
+        if ($key === null || strlen($key) < 64) {
+            // made once; INSERT IGNORE so two first receipts at the same moment agree on one key
+            $this->pdo->prepare('INSERT IGNORE INTO store_settings (name, value) VALUES (?, ?)')->execute(['receipt_check_key', bin2hex(random_bytes(32))]);
+            $key = (string) $this->setting('receipt_check_key');
+        }
+        return substr(hash_hmac('sha256', $receiptNumber, $key), 0, 16);
+    }
+
+    /** @return array{0: array, 1: int} */
+    public function receiptCheck(mixed $receipt, mixed $code): array
+    {
+        $number = is_string($receipt) ? strtoupper(trim($receipt)) : '';
+        $code = is_string($code) ? strtolower(trim($code)) : '';
+        if (preg_match('/^R-(NX[0-9]{6}-[A-Z0-9]{2,10})$/', $number, $m) !== 1 || preg_match('/^[0-9a-f]{16}$/', $code) !== 1
+            || !hash_equals($this->receiptCheckCode($number), $code)) {
+            return self::fail('This receipt could not be checked. Scan the code on the receipt again, or ask the shop.', 404);
+        }
+        $find = $this->pdo->prepare('SELECT * FROM store_orders WHERE number = ?');
+        $find->execute([$m[1]]);
+        $order = $find->fetch(PDO::FETCH_ASSOC);
+        $info = $order ? $this->receiptInfo($order) : null;
+        if ($info === null) {
+            return self::fail('No payment is on record for this receipt now: the order may have been cancelled or refunded. Ask the shop.', 404);
+        }
+        return [['success' => true, 'authentic' => true, 'receipt' => [
+            'number' => (string) $info['number'], 'order_number' => (string) $order['number'], 'paid_at' => (string) $info['paid_at'],
+            'amount_cents' => (int) $info['amount_cents'], 'balance_cents' => (int) ($info['balance_cents'] ?? 0), 'total_cents' => (int) $order['total_cents'],
+        ]], 200];
+    }
+
+    /** The buyer as receipts show them: their partly hidden username, never the email (owner 2026-12-28). */
+    private function receiptCustomer(array $order): string
+    {
+        $c = $this->pdo->prepare('SELECT * FROM store_customers WHERE id = ?');
+        $c->execute([$order['customer_id']]);
+        $customer = $c->fetch(PDO::FETCH_ASSOC);
+        return self::maskedUsername($customer ? $this->usernameFor($customer) : null);
+    }
+
     /** Emails the customer the receipt of a paid order. */
     private function sendReceipt(int $orderId, string $email, string $ownerNote = ''): void
     {
@@ -2947,7 +3002,7 @@ final class Store
             . ((int) ($order['discount_cents'] ?? 0) > 0 ? 'Coupon ' . $order['coupon_code'] . ': -' . self::money((int) $order['discount_cents']) . "\n" : '')
             . "\nTotal: " . self::money((int) $order['total_cents'])
             . $paidLines
-            . "\n\nDeliver to: " . $order['delivery_name'] . ', ' . $order['delivery_phone'] . "\n" . $order['delivery_address'] . ', ' . $order['delivery_town']
+            . "\n\nDeliver to: " . trim(self::notEmail((string) $order['delivery_name']) . ', ' . $order['delivery_phone'], ', ') . "\n" . trim($order['delivery_address'] . ', ' . $order['delivery_town'], ', ')
             . ($ownerNote !== '' ? "\n\n" . $ownerNote : '')
             . "\n\nWe will let you know when it is on the way. Print this receipt or follow your order on " . $this->siteBase() . '/account/';
         // (owner 2026-12-21 "the receipts ... too plain") the same receipt as an HTML email (ShopReceiptMail)
@@ -2968,13 +3023,13 @@ final class Store
         $html = ShopReceiptMail::html([
             'receipt_number' => (string) $receipt['number'], 'order_number' => (string) $order['number'],
             'date' => $kenya(isset($receipt['payments']) ? $receipt['payments'][count($receipt['payments']) - 1]['at'] : (string) $receipt['paid_at']) . ' (Kenya time)',
-            'customer' => (string) $order['delivery_name'],
+            'customer' => $this->receiptCustomer($order),
             'items' => array_map(static fn (array $i): array => ['name' => (string) $i['name'], 'quantity' => (int) $i['quantity'],
                 'unit' => self::money((int) $i['unit_price_cents']), 'total' => self::money((int) $i['line_total_cents'])], $itemRows),
             'extra' => $extra, 'total' => self::money((int) $order['total_cents']), 'payments' => $payments,
             'paid' => self::money((int) $receipt['amount_cents']),
             'left' => isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? self::money((int) $receipt['balance_cents']) : null,
-            'deliver_to' => trim(implode("\n", array_filter([trim($order['delivery_name'] . ', ' . $order['delivery_phone'], ', '), trim($order['delivery_address'] . ', ' . $order['delivery_town'], ', ')]))),
+            'deliver_to' => trim(implode("\n", array_filter([trim(self::notEmail((string) $order['delivery_name']) . ', ' . $order['delivery_phone'], ', '), trim($order['delivery_address'] . ', ' . $order['delivery_town'], ', ')]))),
             'note' => $ownerNote, 'follow_url' => $this->siteBase() . '/account/',
         ]);
         $this->mail($email, 'Receipt for your NexaPOS order ' . $order['number'] . (isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? ' (part payment)' : ''), $text, $html);
@@ -3001,7 +3056,7 @@ final class Store
             . "\n\nPay it on your order (M-Pesa) at " . $url . ($details !== '' ? "\n\nOr pay with:\n" . $details : '')
             . ($note !== '' ? "\n\n" . $note : '');
         $html = ShopReceiptMail::invoiceHtml([
-            'order_number' => (string) $order['number'], 'customer' => (string) $order['delivery_name'],
+            'order_number' => (string) $order['number'], 'customer' => $this->receiptCustomer($order),
             'items_paid' => self::money($paid), 'delivery_label' => 'Last-mile delivery' . $where, 'delivery' => self::money($fee),
             'to_pay' => self::money(self::balanceOf($order)), 'details' => $details, 'pay_url' => $url,
         ]);
