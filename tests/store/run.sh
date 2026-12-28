@@ -611,6 +611,17 @@ r=$(apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_
 r=$(get store_product "id=$PP"); check "...the pairs are gone" "$(jget "$r" product.options.prices)" ""
 apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"status\":\"hidden\"}" >/dev/null
 
+echo "=== (owner 2026-12-28) version choices ==="
+r=$(apost store_admin_save_product '{"name":"Version Phone","price_cents":3000000,"stock":3,"options":{"colour":[{"label":"Blue","extra_cents":0}],"version":[{"label":"UK version","extra_cents":0},{"label":"Dual SIM","extra_cents":250000}],"storage":[{"label":"128GB","extra_cents":0}]}}'); VP=$(jget "$r" id); check "a product with version choices is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$VP"); check "the shop shows the version choices" "$(jget "$r" product.options.version.1.label)" "Dual SIM"
+check "...with their price difference" "$(jget "$r" product.options.version.1.extra_cents)" "250000"
+r=$(apost store_admin_save_product '{"name":"Bad Version","price_cents":100,"stock":1,"options":{"version":[{"label":"UK","extra_cents":0},{"label":"uk","extra_cents":0}]}}'); check "...the same version twice: refused" "$r" 'Version: \"uk\" is there twice'
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$VP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"colour\":\"Blue\"}}],$DEL}"); check "ordering without the version: refused" "$r" "Choose the version of Version Phone"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$VP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"version\":\"Dual SIM\",\"colour\":\"Blue\"}}],$DEL}")
+check "the version is named after storage, before the colour, as typed" "$(jget "$r" order.items.0.name)" "Version Phone (128GB, Dual SIM, Blue)"
+check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cents)" "3250000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+
 echo "=== (2026-12-20) discounts ==="
 TOMORROW_D=$("$PHP" -r 'echo (new DateTime("tomorrow", new DateTimeZone("Africa/Nairobi")))->format("Y-m-d");')
 r=$(apost store_admin_save_product '{"name":"Sale Phone","price_cents":2000000,"stock":5,"sale_price_cents":2000000}'); check "a discount not below the usual price: refused" "$r" "below the usual price"
@@ -701,7 +712,8 @@ check "...in the shop's indigo" "$H" "#4f46e5"; check "...with the stars" "$H" "
 check "...greeting them by first name" "$H" "Hello Otieno,"
 check "...the order is marked as emailed" "$(sql "SELECT review_mail_at IS NOT NULL FROM $DB.store_orders WHERE number = '$NP'")" "1"
 aget store_admin_reviews >/dev/null
-check "a past sale gets no automatic rating" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com'")" "0"
+check "a past sale delivered 40 days ago: no automatic rating at once (owner 2026-12-28: the buyer gets 5 days)" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com'")" "0"
+check "...its 5 days start now" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NP'")" "0:1"
 B3="browser3-$TS-abcdefgh"
 post store_sign_in_code "{\"email\":\"oldbuyer@example.com\",\"browser_id\":\"$B3\"}" >/dev/null
 TOKEN=$(jget "$(post store_sign_in "{\"email\":\"oldbuyer@example.com\",\"browser_id\":\"$B3\",\"code\":\"$(ecode oldbuyer@example.com)\"}")" token)
@@ -804,6 +816,34 @@ check "...told why it is there" "$r" "Added to your account"
 r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":4,\"body\":\"Bought it at the shop\"}"); check "...reviews it" "$(jget "$r" success)" "true"
 r=$(get store_product "id=$PH"); check "...a verified purchase with the real delivery day (not the day it was moved)" "$r" "\"delivered_at\":\"$PAST 12:00:00\""
 check_not "...the old email's account keeps nothing" "$(sql "SELECT COUNT(*) FROM $DB.store_orders o JOIN $DB.store_customers c ON c.id = o.customer_id WHERE c.email = 'typo.buyer@example.com'")" "1"
+echo "--- sales recorded outside the shop get the automatic rating too (owner 2026-12-28)"
+r=$(apost store_admin_record_past_sale "{\"email\":\"clock.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NCK=$(jget "$r" order.number)
+aget store_admin_reviews >/dev/null
+check "recorded today: no automatic rating yet" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "0"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 4 DAY) WHERE o.number = '$NCK'"
+aget store_admin_reviews >/dev/null
+check "...4 days after: still none" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "0"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 6 DAY) WHERE o.number = '$NCK'"
+r=$(aget store_admin_reviews)
+check "...6 days after it was recorded: the automatic 5 stars" "$(sql "SELECT CONCAT(r.rating, '/', r.auto) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "5/1"
+check "...the item is done" "$(sql "SELECT i.auto_review_done FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCK'")" "1"
+r=$(apost store_admin_record_past_sale "{\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NCL=$(jget "$r" order.number)
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 9 DAY) WHERE o.number = '$NCL'"
+aget store_admin_reviews >/dev/null
+check "a sale on no account gets no rating" "$(sql "SELECT i.auto_review_done FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0"
+apost store_admin_link_order "{\"number\":\"$NCL\",\"email\":\"clock.buyer@example.com\"}" >/dev/null
+aget store_admin_reviews >/dev/null
+check "...moved to the buyer's account: their 5 days start again" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0:1"
+echo "--- the sales already recorded before this change get it once (the column is added on the live server)"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.auto_review_done = 1 WHERE o.number = '$NCL'"
+ONLINE_DONE=$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.auto_review_done = 1")
+sql "ALTER TABLE $DB.store_order_items DROP COLUMN review_clock_at"
+rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v17_*
+aget store_admin_reviews >/dev/null
+check "the column comes back" "$(sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$DB' AND table_name = 'store_order_items' AND column_name = 'review_clock_at'")" "1"
+check "...a recorded sale counts its 5 days from today" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0:1"
+check "...shop orders are not touched" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.auto_review_done = 1")" "$ONLINE_DONE"
+check "...nor their clock" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.review_clock_at IS NOT NULL")" "0"
 echo "--- a hand-recorded order still on the way, with no account yet (2026-12-20)"
 SENT=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
 r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "delivered or on the way"

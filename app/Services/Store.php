@@ -201,7 +201,7 @@ final class Store
         if (self::$tablesChecked) {
             return;
         }
-        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v16_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
+        $note = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'nexapos_license_store_tables_v17_' . sha1((string) $pdo->query('SELECT DATABASE()')->fetchColumn());
         $noteTime = @filemtime($note);
         if ($noteTime !== false && (time() - $noteTime) < 6 * 3600) {
             self::$tablesChecked = true;
@@ -288,6 +288,7 @@ final class Store
                 quantity INT NOT NULL,
                 line_total_cents INT NOT NULL,
                 auto_review_done TINYINT(1) NOT NULL DEFAULT 0,
+                review_clock_at DATETIME NULL,
                 INDEX (order_id),
                 INDEX (product_id)
             )',
@@ -520,6 +521,15 @@ final class Store
         $column->execute(['store_order_items', 'auto_review_done']);
         if ($column->fetchColumn() === false) {
             $pdo->exec('ALTER TABLE store_order_items ADD COLUMN auto_review_done TINYINT(1) NOT NULL DEFAULT 0');
+        }
+        // (owner 2026-12-28: "also do it for sales recorded outside the shop") the automatic rating for the sales the owner
+        // records too, 5 days after the buyer could first review them (recorded, or moved to their account). The sales already
+        // recorded (none had a rating made for them) get their 5 days from today; done once, when the column is added.
+        $column->execute(['store_order_items', 'review_clock_at']);
+        if ($column->fetchColumn() === false) {
+            $pdo->exec('ALTER TABLE store_order_items ADD COLUMN review_clock_at DATETIME NULL AFTER auto_review_done');
+            $pdo->exec("UPDATE store_order_items i JOIN store_orders o ON o.id = i.order_id SET i.auto_review_done = 0, i.review_clock_at = UTC_TIMESTAMP()
+                        WHERE o.payment_method = 'manual' AND i.auto_review_done = 1");
         }
         // (2026-12-20) a password (optional: the emailed code always works) and the authenticator app (optional)
         $column->execute(['store_customers', 'password_hash']);
@@ -777,7 +787,9 @@ final class Store
     // ---- product options (2026-12-19): storage, colour, condition ------------------------------------------------------
     // Stored as {"storage":[{"label":"256GB","extra_cents":0},...],"colour":[...],"condition":[...]}; a group with no choices is
     // left out. The customer picks one choice of each group; the item's price is the product's price plus the choices' extras.
-    public const OPTION_GROUPS = ['storage' => 'Storage', 'ram' => 'RAM', 'colour' => 'Colour', 'condition' => 'Condition'];   // (2026-12-20 owner: + RAM)
+    // (2026-12-20 owner: + RAM; 2026-12-28 owner: + version, e.g. "UK version", "Dual SIM", named as typed). The same order as
+    // GROUPS in the website's store.js: an item is named "256GB, 8GB RAM, UK version, Blue, 90% new" on both.
+    public const OPTION_GROUPS = ['storage' => 'Storage', 'ram' => 'RAM', 'version' => 'Version', 'colour' => 'Colour', 'condition' => 'Condition'];
     public const CONDITIONS = ['80%', '85%', '90%', '95%', '99%', 'Used', 'Good', 'Very good', 'Excellent'];   // (2026-12-20 owner: + Used, Good, Very good, Excellent)
     private const MAX_CHOICES = 12;
 
@@ -3553,7 +3565,8 @@ final class Store
     /**
      * The owner records a sale made by hand before the online shop: a delivered order for that email (the buyer's account is
      * made if they have none), so the buyer can sign in with the email and review what they bought, with photos. The stock is
-     * not touched (the item left long ago) and no automatic rating is given (the owner wants the buyer's own words).
+     * not touched (the item left long ago). (owner 2026-12-28) Not reviewed within 5 days of being recorded (or of being
+     * delivered, for one recorded on the way), it gets the automatic 5-star rating like a shop order.
      * (2026-12-20) Also an order that is still on the way ("shipped"; the owner marks it delivered later as usual), and the
      * email is optional: with none the sale is on no account until the owner moves it to the buyer's (store_admin_link_order).
      */
@@ -3661,7 +3674,7 @@ final class Store
                  VALUES (?, ?, ?, 'manual', ?, ?, ?, '', ?, '', 0, ?, ?, UTC_TIMESTAMP())"
             )->execute([$number, $customerId, $status, $total, $name !== '' ? $name : ($email !== '' ? $email : 'Buyer'), $phone, $town, $at, $at]);
             $orderId = (int) $this->pdo->lastInsertId();
-            $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents, auto_review_done) VALUES (?, ?, ?, ?, ?, ?, 1)');
+            $insert = $this->pdo->prepare('INSERT INTO store_order_items (order_id, product_id, name, unit_price_cents, quantity, line_total_cents, auto_review_done, review_clock_at) VALUES (?, ?, ?, ?, ?, ?, 0, UTC_TIMESTAMP())');
             $attach = $this->pdo->prepare('UPDATE store_images SET order_item_id = ?, position = ? WHERE id = ? AND product_id IS NULL AND customer_id IS NULL AND review_id IS NULL AND order_item_id IS NULL');
             foreach ($lines as $l) {
                 $insert->execute([$orderId, $l['product_id'], $l['name'], $l['unit'], $l['qty'], $l['total']]);
@@ -4419,6 +4432,8 @@ final class Store
      * An item delivered 5 days ago or more that its customer has not reviewed gets an automatic 5-star rating, marked as
      * automatic wherever it shows (never passed off as the customer's words). Each item is considered once: a customer who
      * deletes it does not get it again; a customer who reviews replaces it. Shop pages run this at most once an hour.
+     * (owner 2026-12-28) Sales the owner recorded too: their 5 days start no earlier than review_clock_at (when the sale
+     * was recorded or moved to the buyer's account), since a sale delivered long ago is recorded with that old day.
      */
     public function autoReviews(bool $force = false): int
     {
@@ -4432,6 +4447,7 @@ final class Store
             "SELECT i.id, i.product_id, o.customer_id FROM store_order_items i JOIN store_orders o ON o.id = i.order_id
              WHERE o.status = 'delivered' AND i.auto_review_done = 0 AND i.product_id IS NOT NULL AND o.customer_id IS NOT NULL
                AND (SELECT MAX(e.created_at) FROM store_order_events e WHERE e.order_id = o.id AND e.status = 'delivered') < DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . self::AUTO_REVIEW_DAYS . " DAY)
+               AND (i.review_clock_at IS NULL OR i.review_clock_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . self::AUTO_REVIEW_DAYS . " DAY))
              LIMIT 500"
         )->fetchAll(PDO::FETCH_ASSOC);
         $made = 0;
@@ -5149,6 +5165,8 @@ final class Store
             return self::fail('This sale is already on that account.');
         }
         $this->pdo->prepare('UPDATE store_orders SET customer_id = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND payment_method = \'manual\'')->execute([$customer['id'], $order['id']]);
+        // the buyer gets their own 5 days to write a review before the automatic rating (owner 2026-12-28)
+        $this->pdo->prepare('UPDATE store_order_items SET review_clock_at = UTC_TIMESTAMP() WHERE order_id = ? AND auto_review_done = 0')->execute([$order['id']]);
         // dated like the sale's last update, so "Verified purchase - delivered <date>" keeps the real delivery day
         $this->pdo->prepare("INSERT INTO store_order_events (order_id, status, note, by_owner, created_at)
                              SELECT ?, ?, ?, 1, MAX(created_at) FROM store_order_events WHERE order_id = ?")
