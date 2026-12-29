@@ -1662,6 +1662,11 @@ if (str_starts_with($action, 'store_')) {
         [$payload, $status] = $store->products();
         jsonResponse($payload, $status, 30);
     }
+    // (owner 2026-12-28) what a receipt's QR code opens: is it a real receipt, and what does it say
+    if ($action === 'store_receipt_check' && $method === 'GET') {
+        [$payload, $status] = $store->receiptCheck($_GET['r'] ?? null, $_GET['c'] ?? null);
+        jsonResponse($payload, $status);
+    }
     if ($action === 'store_product' && $method === 'GET') {
         [$payload, $status] = $store->product((int) ($_GET['id'] ?? 0));
         jsonResponse($payload, $status, 30);
@@ -1694,6 +1699,7 @@ if (str_starts_with($action, 'store_')) {
         'store_upload_review_image' => 'POST', 'store_mpesa_prompt' => 'POST', 'store_order_qr' => 'POST',
         'store_change_password' => 'POST', 'store_totp_begin' => 'POST', 'store_totp_enable' => 'POST', 'store_totp_disable' => 'POST',
         'store_backup_codes' => 'POST', 'store_sign_out_others' => 'POST', 'store_my_coupons' => 'GET', 'store_check_coupon' => 'POST',
+        'store_agreement' => 'GET', 'store_sign_agreement' => 'POST',
     ];
     if (isset($customerActions[$action]) && $customerActions[$action] === $method) {
         $customer = $store->customerFor(headerValue('Authorization'));
@@ -1722,6 +1728,9 @@ if (str_starts_with($action, 'store_')) {
             'store_totp_disable' => $store->totpDisable($customer, $body),
             'store_backup_codes' => $store->newBackupCodes($customer, $body),
             'store_sign_out_others' => $store->signOutOthers($customer, headerValue('Authorization')),
+            // (owner 2026-12-28) the sale and delivery agreement, signed on the website
+            'store_agreement' => $store->agreement($customer, $_GET['number'] ?? null),
+            'store_sign_agreement' => $store->signAgreement($customer, $body, callerIp(), (string) ($_SERVER['HTTP_USER_AGENT'] ?? '')),
         };
         jsonResponse($payload, $status);
     }
@@ -1732,10 +1741,12 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_upload_image' => 'POST', 'store_admin_reviews' => 'GET', 'store_admin_review' => 'POST',
         'store_admin_customers' => 'GET', 'store_admin_mpesa_settings' => 'GET', 'store_admin_save_mpesa_settings' => 'POST',
         'store_admin_check_mpesa' => 'POST', 'store_admin_use_mpesa' => 'POST', 'store_admin_record_past_sale' => 'POST',
-        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST', 'store_admin_delete_recorded_sale' => 'POST', 'store_admin_resend_review' => 'POST',
+        'store_admin_save_daraja' => 'POST', 'store_admin_daraja_test' => 'POST', 'store_admin_daraja_test_check' => 'POST', 'store_admin_link_order' => 'POST', 'store_admin_delete_recorded_sale' => 'POST', 'store_admin_resend_review' => 'POST', 'store_admin_review_requests' => 'GET',
         'store_admin_till_phones' => 'GET', 'store_admin_add_till_phone' => 'POST', 'store_admin_remove_till_phone' => 'POST',
         'store_admin_daraja_qr_test' => 'POST', 'store_admin_delivery_fees' => 'GET', 'store_admin_save_delivery_fees' => 'POST',
         'store_admin_coupons' => 'GET', 'store_admin_send_coupon' => 'POST', 'store_admin_delete_coupon' => 'POST',
+        'store_admin_signature' => 'GET', 'store_admin_save_signature' => 'POST', 'store_admin_agreement' => 'GET',
+        'store_admin_send_invoice' => 'POST', 'store_admin_record_payment' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1755,12 +1766,15 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_check_mpesa' => $store->adminCheckMpesa(),
             'store_admin_use_mpesa' => $store->adminUseMpesa($body),
             'store_admin_record_past_sale' => $store->adminRecordPastSale($body),
+            'store_admin_send_invoice' => $store->adminSendInvoice($body),
+            'store_admin_record_payment' => $store->adminRecordPayment($body),
             'store_admin_save_daraja' => $store->adminSaveDaraja($body),
             'store_admin_daraja_test' => $store->adminDarajaTest($body),
             'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),
             'store_admin_link_order' => $store->adminLinkOrder($body),
             'store_admin_delete_recorded_sale' => $store->adminDeleteRecordedSale($body),
             'store_admin_resend_review' => $store->adminResendReview($body),
+            'store_admin_review_requests' => $store->adminReviewRequests(),
             'store_admin_till_phones' => $store->adminTillPhones($_GET),
             'store_admin_add_till_phone' => $store->adminAddTillPhone($body),
             'store_admin_remove_till_phone' => $store->adminRemoveTillPhone($body),
@@ -1770,6 +1784,9 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_coupons' => $store->adminCoupons(),
             'store_admin_send_coupon' => $store->adminSendCoupon($body),
             'store_admin_delete_coupon' => $store->adminDeleteCoupon($body),
+            'store_admin_signature' => $store->adminSignature(),
+            'store_admin_save_signature' => $store->adminSaveSignature($body),
+            'store_admin_agreement' => $store->adminAgreement($_GET['number'] ?? null),
         };
         jsonResponse($payload, $status);
     }

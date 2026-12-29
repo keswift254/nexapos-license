@@ -98,7 +98,9 @@
   .pre { white-space: pre-wrap; }
   .opt-rows .opt-row { display: grid; grid-template-columns: 1fr 160px auto; gap: 8px; align-items: center; margin-bottom: 6px; }
   .opt-rows .opt-row input { margin: 0; }
-  .pairs-on #optStorage .opt-extra, .pairs-on #optCondition .opt-extra { visibility: hidden; }
+  .pg-storage #optStorage .opt-extra, .pg-ram #optRam .opt-extra, .pg-version #optVersion .opt-extra, .pg-colour #optColour .opt-extra, .pg-condition #optCondition .opt-extra { visibility: hidden; }
+  .pair-groups { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 2px 0 6px; }
+  .pair-groups .check { margin: 0; }
   .pair-grid { overflow-x: auto; }
   .pair-grid table { border-collapse: collapse; }
   .pair-grid th { font-size: 13px; font-weight: 600; text-align: left; padding: 4px 6px; white-space: nowrap; }
@@ -107,6 +109,10 @@
   .dl-row { display: grid; grid-template-columns: 1fr 170px 170px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 760px; }
   .dl-row input { margin: 0; }
   .dl-head { margin-bottom: 2px; }
+  .sig-head { display: flex; justify-content: space-between; align-items: center; max-width: 560px; margin-top: 12px; }
+  .sig-pad { display: block; width: 100%; max-width: 560px; height: 160px; margin-top: 6px; background: #fff; border: 1px dashed #9ca3af; border-radius: 12px; touch-action: none; cursor: crosshair; }
+  .sig-now img, .ag-sigs img { display: block; max-width: 100%; max-height: 80px; margin-top: 6px; background: #fff; border-radius: 8px; }
+  .ag-sigs { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-top: 8px; }
   @media (max-width: 600px) { .dl-row { grid-template-columns: 1fr 1fr; } .dl-head { display: none; } }
   .part-row { display: grid; grid-template-columns: 90px 180px auto; gap: 8px; align-items: center; margin-bottom: 6px; max-width: 480px; }
   .part-row button { justify-self: start; }
@@ -146,6 +152,15 @@
   body.signed-in #setupCard { display: none; }
   #setupCard { max-width: 460px; }
   .list-search { margin: 4px 0 8px; max-width: 460px; }
+  .review-views { margin: 2px 0 10px; }
+  .rv-count:empty { display: none; }
+  .rv-count { display: inline-block; min-width: 20px; padding: 0 6px; margin-left: 4px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-soft-text); font-size: 12px; line-height: 18px; text-align: center; }
+  .rv-items { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+  .rv-items li { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+  .rv-mark { font-weight: 700; flex: none; }
+  .rv-mark.written { color: var(--success-text); }
+  .rv-mark.waiting, .rv-mark.auto { color: var(--warn-text); }
+  .rv-mark.gone { color: var(--muted); }
   /* (2026-12-21) a customer's page: counts, then one card per order */
   .cust-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-top: 12px; }
   .cust-stat { border: 1px solid var(--row-border); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
@@ -185,6 +200,13 @@
     #customersList td:nth-child(1) { grid-column: 1 / 3; overflow-wrap: anywhere; }
     #customersList td:nth-child(3)::before { content: 'Orders: '; color: var(--muted); }
     #customersList td:nth-child(4) { text-align: right; }
+    /* (owner 2026-12-28) review emails: one card each (order and buyer, then the items, then the state and Send again) */
+    #reviewRequestsList thead { display: none; }
+    #reviewRequestsList table, #reviewRequestsList tbody { display: block; width: 100%; }
+    #reviewRequestsList tr { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; padding: 12px 0; border-bottom: 1px solid var(--row-border); }
+    #reviewRequestsList td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+    #reviewRequestsList td:nth-child(3) { grid-column: 1 / 3; }
+    #reviewRequestsList td:nth-child(5) { text-align: right; }
     #customersList td:nth-child(4)::before { content: 'Paid: '; color: var(--muted); }
     #customersList td:nth-child(6) { grid-column: 1 / 3; }
     dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; }
@@ -249,9 +271,16 @@
 
     <section class="card" id="reviewsPanel" hidden>
       <h2>Reviews</h2>
+      <!-- (owner 2026-12-28) the review emails sent: waiting for the buyer, or reviewed -->
+      <div class="tabs review-views" id="reviewViews" role="group" aria-label="Show">
+        <button type="button" data-review-view="reviews" class="on">Reviews</button>
+        <button type="button" data-review-view="waiting">Waiting for a review <span class="rv-count" id="rvWaitingCount"></span></button>
+        <button type="button" data-review-view="reviewed">Reviewed <span class="rv-count" id="rvReviewedCount"></span></button>
+      </div>
       <input id="reviewsSearch" class="list-search" type="search" placeholder="Search reviews (product, customer, words...)" aria-label="Search reviews">
       <div class="msg" id="reviewsMsg"></div>
       <div id="reviewsList"></div>
+      <div id="reviewRequestsList" hidden></div>
     </section>
 
     <section class="card" id="customersPanel" hidden>
@@ -269,6 +298,16 @@
       <div id="deliveryRows"></div>
       <div class="row" style="margin-top:8px"><button id="addDeliveryBtn" type="button" class="ghost">+ Add a place</button><button id="deliverySaveBtn" type="button">Save</button></div>
       <div class="msg" id="deliveryMsg"></div>
+      <!-- (owner 2026-12-28 "I the admin will just do a one time signature then buyer will just sign there on the website") -->
+      <h2 style="margin-top:28px">Your signature on delivery agreements</h2>
+      <p class="muted small">Sign once here. Your name and this signature go on every buyer's sale and delivery agreement when the buyer signs it on the website (their Account page, the order's "Delivery agreement" button). Until you save a signature, buyers cannot sign on the website. If you sign again later, agreements already signed keep the signature they were signed with.</p>
+      <div id="sigCurrent" class="sig-now"></div>
+      <label for="sigName">Your name, as it goes beside your signature</label>
+      <input id="sigName" type="text" maxlength="120" autocomplete="name" style="max-width:560px">
+      <div class="sig-head"><span class="muted small">Sign in the box with your finger, a pen or the mouse</span><button id="sigClearBtn" type="button" class="ghost">Clear</button></div>
+      <canvas id="sigPad" class="sig-pad" role="img" aria-label="Sign here"></canvas>
+      <div class="row" style="margin-top:8px"><button id="sigSaveBtn" type="button">Save my signature</button></div>
+      <div class="msg" id="sigMsg"></div>
     </section>
 
     <section class="card" id="couponsPanel" hidden>
@@ -347,6 +386,26 @@
         <button id="linkBtn" type="button" class="ghost">Move the sale</button></div>
       <div class="msg" id="linkMsg"></div>
     </div>
+    <div id="balanceBox" hidden>
+      <h2 style="margin-top:18px">Balance</h2>
+      <p class="small" id="balanceState" style="margin-top:0"></p>
+      <div id="invoiceForm">
+        <label for="invoiceAmount">Send an invoice - amount to pay now (KSh)</label>
+        <div class="row"><input id="invoiceAmount" inputmode="decimal" maxlength="12" style="max-width:200px" autocomplete="off"><button id="invoiceBtn" type="button">Send the invoice</button></div>
+        <label for="invoiceNote">Note on the invoice (optional)</label>
+        <input id="invoiceNote" maxlength="500" placeholder="For example: Second payment for the iPhone 15 Pro." autocomplete="off">
+        <p class="muted small" style="margin-top:4px">The buyer is emailed the invoice and pays it on their order with the M-Pesa PIN prompt; the receipt updates by itself. A new invoice replaces the open one.</p>
+      </div>
+      <label for="payAmount">Record a payment you received (cash, bank, or M-Pesa you checked)</label>
+      <div class="row">
+        <input id="payAmount" inputmode="decimal" maxlength="12" placeholder="KSh" style="max-width:150px" autocomplete="off">
+        <select id="payMethod" style="max-width:170px" aria-label="How they paid"><option>Cash</option><option>M-Pesa</option><option>Bank transfer</option><option>Card</option><option>Other</option></select>
+        <input id="payRef" class="grow" maxlength="60" placeholder="Code or reference (optional)" aria-label="Code or reference (optional)" autocomplete="off">
+        <button id="payBtn" type="button" class="ghost">Record the payment</button>
+      </div>
+      <p class="muted small" style="margin-top:4px">Added to what is paid (and taken off the open invoice); the buyer gets the updated receipt by email.</p>
+      <div class="msg" id="balanceMsg"></div>
+    </div>
     <h2 style="margin-top:18px">Update this order</h2>
     <label for="orderTemplate">Ready-made update (fills in the status and the message; change them if you like)</label>
     <select id="orderTemplate"></select>
@@ -403,7 +462,11 @@
   <div class="dlg-body">
     <p class="muted small" style="margin-top:0">For buyers you sold to by hand: already delivered, or still on the way (mark it delivered later as usual). The stock is not changed. You can add up to 4 photos of each item (the button, paste with Ctrl+V while typing in the item, or drag them onto it): only you and the buyer see them, on the order. With an email, the buyer signs in on nexapos.cc to follow the order and review it once delivered ("Verified purchase" with the delivery date). No email yet? Leave it empty and attach the order to their account later, after they sign up.</p>
     <label for="pastStatus">Where the order is now</label>
-    <select id="pastStatus"><option value="delivered">Delivered</option><option value="shipped">On the way</option></select>
+    <div class="two">
+      <div><select id="pastStatus" aria-label="Where the order is now"><option value="delivered">Delivered</option><option value="shipped">On the way</option><option value="processing">Order in preparation</option><option value="paid">Paid - not prepared yet</option></select></div>
+      <div><input id="pastStatusLabel" maxlength="60" autocomplete="off" placeholder="Your own words for the buyer (optional), e.g. Waiting for stock from Dubai" aria-label="Status the buyer sees, in your own words (optional)"></div>
+    </div>
+    <div class="muted small">Move it along later from the order, like any order. Your own words show to the buyer instead of the standard status.</div>
     <label for="pastAccount">Buyer who already has an account (or leave this and type the email below)</label>
     <select id="pastAccount"></select>
     <div class="two">
@@ -419,6 +482,18 @@
     <button id="addPastItemBtn" type="button" class="ghost small-btn">+ Another item</button>
     <label for="pastNote">Note (optional, shown on their order)</label>
     <input id="pastNote" maxlength="300" placeholder="For example: Paid cash at the shop.">
+    <label for="pastPaid">What they paid</label>
+    <select id="pastPaid"><option value="all">Paid in full</option><option value="part">Paid only part of it - a balance is left</option></select>
+    <div id="pastPartBox" hidden>
+      <div class="two">
+        <div><label for="pastPaidAmount">Paid so far (KSh)</label><input id="pastPaidAmount" inputmode="decimal" maxlength="12" placeholder="For example 20000" autocomplete="off"></div>
+        <div><label for="pastPaidMethod">How they paid it</label><select id="pastPaidMethod"><option>Cash</option><option>M-Pesa</option><option>Bank transfer</option><option>Card</option><option>Other</option></select></div>
+      </div>
+      <label for="pastPaidRef">M-Pesa code or reference (optional, shown on their receipt)</label>
+      <input id="pastPaidRef" maxlength="60" autocomplete="off">
+      <p class="small" id="pastBalance" style="margin:6px 0 0"></p>
+      <p class="muted small" style="margin:4px 0 0">The buyer sees on their order what is paid, what is left, and that an invoice for the balance will be sent soon. When it is due, open the order and press "Send the invoice": they pay it there with the M-Pesa PIN prompt.</p>
+    </div>
     <label class="check"><input type="checkbox" id="pastInvite" checked><span id="pastInviteText"> Email the buyer an invitation to review (only if you typed an email)</span></label>
     <div class="row" style="margin-top:12px"><button id="pastSaveBtn" type="button">Save the sale</button></div>
     <div class="msg" id="pastMsg"></div>
@@ -454,14 +529,25 @@
     <label>RAM</label>
     <div id="optRam" class="opt-rows"></div>
     <button id="addRamBtn" type="button" class="ghost small-btn">+ Add a RAM size</button>
+    <label>Version (for example UK version, US version, Dual SIM, eSIM)</label>
+    <div id="optVersion" class="opt-rows"></div>
+    <button id="addVersionBtn" type="button" class="ghost small-btn">+ Add a version</button>
     <label>Colour (choose a photo to show it when the customer picks that colour)</label>
     <div id="optColour" class="opt-rows"></div>
     <button id="addColourBtn" type="button" class="ghost small-btn">+ Add a colour</button>
     <label>Condition (tick the ones you sell)</label>
     <div id="optCondition" class="opt-rows"></div>
-    <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each storage and condition (for example 128GB 80% new, 128GB 95% new and 256GB 95% new each have their own price)</label>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="pairPricesOn"> Different prices for each mix of choices (for example 512GB only in Natural Titanium, or 128GB 80% new and 256GB 95% new each with its own price)</label>
     <div id="pairPricesBox" hidden>
-      <p class="muted small" style="margin:4px 0 6px">Write the full price of each storage size in each condition. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; RAM and colour differences are still added, and a discount takes the same shillings off each.</p>
+      <p class="muted small" style="margin:4px 0 2px">A price for each mix of:</p>
+      <div id="pairGroups" class="pair-groups">
+        <label class="check"><input type="checkbox" class="pair-group" data-group="storage"> Storage</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="ram"> RAM</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="version"> Version</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="colour"> Colour</label>
+        <label class="check"><input type="checkbox" class="pair-group" data-group="condition"> Condition</label>
+      </div>
+      <p class="muted small" style="margin:4px 0 6px">Write the full price of each mix. Leave a box empty for one you do not sell: customers cannot choose it. The price at the top becomes the cheapest of these; the differences of groups not ticked here are still added, and a discount takes the same shillings off each.</p>
       <div id="pairPrices" class="pair-grid"></div>
     </div>
     <label for="productDeliveryKind">Last-mile delivery fee it pays (set the fees in the Delivery tab)</label>
@@ -483,7 +569,8 @@
   </div>
 </dialog>
 
-<script src="admin-auth.js?v=20261220"></script>
-<script src="store.js?v=20261221.10"></script>
+<script src="qrcode.js?v=1"></script>
+<script src="admin-auth.js?v=20261228"></script>
+<script src="store.js?v=20261229"></script>
 </body>
 </html>

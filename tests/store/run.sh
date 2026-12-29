@@ -229,6 +229,14 @@ check "stock still taken once" "$(stock_of $P1)" "2"
 r=$(cget store_my_orders); check "the delivered printer can be reviewed" "$(jget "$r" reviewable.0.product_id)" "$P1"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":6}"); check "6 stars: refused" "$r" "1 to 5 stars"
 r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":4,\"body\":\"Prints well <b>fast</b>\"}"); check "a review" "$(jget "$r" success)" "true"
+# (owner 2026-12-28 "allow posting of emojis") typed straight in, and as JSON escapes the way browsers may send them
+EMO_FILE="$(cygpath -u "$TEMP" 2>/dev/null || echo /tmp)/store_emoji_$TS.json"   # (raw UTF-8 from a file: a Windows command line turns emojis into "?")
+printf '{"product_id":%s,"rating":5,"body":"Love it 😍👍🏽 sana 🇰🇪"}' "$P1" > "$EMO_FILE"
+r=$(command curl -m 60 -s -X POST "$LI?action=store_save_review" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @"$EMO_FILE"); rm -f "$EMO_FILE"
+check "a review with emojis is posted" "$(jget "$r" success)" "true"
+check "...and kept exactly" "$(jget "$(cget store_my_orders)" reviewable.0.body)" "Love it 😍👍🏽 sana 🇰🇪"
+check "...and shown in the shop" "$(jget "$(get store_product "id=$P1")" product.review_list.0.body)" "Love it 😍👍🏽 sana 🇰🇪"
+r=$(cpost store_save_review "{\"product_id\":$P1,\"rating\":5,\"body\":\"Nzuri \\ud83d\\ude0a\"}"); check "...escaped emojis too" "$(jget "$(cget store_my_orders)" reviewable.0.body)" "Nzuri 😊"
 r=$(cpost store_upload_review_image "{\"data\":\"$PNG\"}"); RP1=$(jget "$r" id); check "a customer adds a photo for a review" "$(jget "$r" success)" "true"
 RP2=$(jget "$(cpost store_upload_review_image "{\"data\":\"$PNG\"}")" id)
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "a customer's photo not yet on a review is not public (no picture hosting)" "$code" "404"
@@ -247,7 +255,7 @@ r=$(get store_product "id=$P1"); check "the product shows the rating" "$(jget "$
 check "...the review's photos, in order" "$(jget "$r" product.review_list.0.images)" "[$RP2,$RP1]"
 check "...how many gave 5 stars" "$(jget "$r" product.rating_counts.5)" "1"
 UN=$(jget "$(cget store_me)" customer.username); check "the customer has a username (made at sign-in, from the email before a name was given)" "$(echo "$UN" | grep -cE '^buyer[0-9]{4}$')" "1"
-check "...the review shows it partly hidden" "$(jget "$r" product.review_list.0.name)" "bu•••${UN: -2}"
+check "...the review shows only its first and last letters" "$(jget "$r" product.review_list.0.name)" "b•••${UN: -1}"; check_not "...no more than that" "$(jget "$r" product.review_list.0.name)" "bu"
 check_not "...never the email" "$r" "buyer@example.com"; check_not "...nor the name" "$r" "Wanjiru"; check_not "...nor the whole username" "$r" "$UN"
 code=$(curl -s -o /dev/null -w "%{http_code}" "$LI?action=store_image&id=$RP1"); check "the review photo is served" "$code" "200"
 h=$(curl -s -D - -o /dev/null "$LI?action=store_image&id=$RP1"); check "...kept for an hour only" "$h" "max-age=3600"
@@ -337,6 +345,17 @@ check "...and the items" "$(jget "$M" text)" "1 x Barcode scanner"
 check "the owner is told" "$(jget "$(mail_last owner@nexapos.test)" subject)" "Shop payment received: $NM1"
 r=$(cget store_my_orders); check "the account shows the receipt" "$(jget "$r" orders.0.receipt.number)" "R-$NM1"
 check "...paid by M-Pesa" "$(jget "$r" orders.0.receipt.method)" "M-Pesa"; check "...with the code" "$(jget "$r" orders.0.receipt.reference)" "QAB1CDE2FG"
+# (owner 2026-12-28 "add a qr code" ... "it just shows the reciet is authentic .. it checks against nexapos servers")
+CU=$(jget "$r" orders.0.receipt.check_url); check "the receipt has the link its QR code opens" "$CU" "/account/#check=R-$NM1."
+RC=${CU##*.}; check "...with a 16-character code" "$(echo "$RC" | grep -cE '^[0-9a-f]{16}$')" "1"
+r=$(get store_receipt_check "r=R-$NM1&c=$RC"); check "scanned: the server says the receipt is authentic" "$(jget "$r" authentic)" "true"
+check "...with the receipt number and amount to compare" "$(jget "$r" receipt.number) $(jget "$r" receipt.amount_cents)" "R-$NM1 250050"
+check_not "...and nothing about the buyer" "$r" "second@example.com"; check_not "...or the phone" "$r" "0712"; check_not "...or the items" "$r" "Barcode"
+r=$(get store_receipt_check "r=r-${NM1,,}&c=${RC^^}"); check "...the same in small letters" "$(jget "$r" authentic)" "true"
+r=$(get store_receipt_check "r=R-$NM1&c=0000000000000000"); check "a made-up code is not authentic" "$(jget "$r" success) $(jget "$r" authentic)" "false "
+r=$(get store_receipt_check "r=R-$NM1"); check "...nor no code" "$(jget "$r" success)" "false"
+r=$(get store_receipt_check "r=R-NX000101-ZZZZ&c=$RC"); check "...nor this code on another receipt number" "$(jget "$r" success)" "false"
+check "the receipt email names the buyer by the hidden username" "$(jget "$M" html)" "•••"; check_not "...never the email" "$(jget "$M" html)" ">second@example.com<"
 r=$(aget store_admin_orders "q=$NM1"); check "the owner sees the M-Pesa payment on the order" "$(jget "$r" orders.0.mpesa.0.code)" "QAB1CDE2FG"
 check "...matched automatically" "$(jget "$r" orders.0.mpesa.0.how)" "auto"
 r=$(apost store_admin_check_mpesa '{}'); check "checking again pays nothing twice" "$(jget "$r" matched)" "0"
@@ -561,7 +580,7 @@ apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"stat
 
 echo "=== (2026-12-21) a price for each storage + condition pair; "80% new" ==="
 PT_OPTS='"storage":[{"label":"128GB","extra_cents":0},{"label":"256GB","extra_cents":0}],"condition":[{"label":"80%","extra_cents":0},{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":0}]'
-r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{\"condition\":[{\"label\":\"80%\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price table without storage sizes: refused" "$r" "need at least one storage size and one condition"
+r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{\"condition\":[{\"label\":\"80%\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price table without storage sizes: refused" "$r" "has no storage choices"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"512GB\",\"condition\":\"80%\",\"extra_cents\":0}]}}"); check "a price for a storage size it does not have: refused" "$r" "does not have"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":0},{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":5}]}}"); check "a pair priced twice: refused" "$r" "128GB 80% new has two prices"
 r=$(apost store_admin_save_product "{\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"options\":{$PT_OPTS,\"prices\":[{\"storage\":\"128GB\",\"condition\":\"80%\",\"extra_cents\":\"x\"}]}}"); check "a price that is not a number: refused" "$r" "could not be read"
@@ -591,6 +610,51 @@ apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"stat
 r=$(apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"stock\":9,\"sale_price_cents\":null,\"options\":{$PT_OPTS2}}"); check "the price table can be turned off" "$(jget "$r" success)" "true"
 r=$(get store_product "id=$PP"); check "...the pairs are gone" "$(jget "$r" product.options.prices)" ""
 apost store_admin_save_product "{\"id\":$PP,\"name\":\"Pair Phone\",\"price_cents\":3000000,\"status\":\"hidden\"}" >/dev/null
+
+echo "=== (owner 2026-12-28) a price for each mix of any groups: storage + colour (512GB only in Natural Titanium) ==="
+CO_OPTS='"storage":[{"label":"256GB","extra_cents":0},{"label":"512GB","extra_cents":0}],"colour":[{"label":"Black Titanium","extra_cents":0},{"label":"Natural Titanium","extra_cents":0}],"condition":[{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":0}]'
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"extra_cents\":0}]}}"); check "a table for one group only: refused" "$r" "at least two groups"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{\"storage\":[{\"label\":\"256GB\",\"extra_cents\":0}],\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Blue\",\"extra_cents\":0}]}}"); check "a table for colour without colours: refused" "$r" "has no colour choices"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"condition\":\"Good\",\"extra_cents\":0}]}}"); check "rows for different groups: refused" "$r" "choice the product does not have"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"Good\",\"extra_cents\":0}]}}"); check "a row with a group more: refused" "$r" "same groups"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"256GB\",\"colour\":\"Gold\",\"extra_cents\":0}]}}"); check "a colour it does not have: refused" "$r" "choice the product does not have"
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS,\"prices\":[{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"extra_cents\":0},{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"extra_cents\":1}]}}"); check "a mix priced twice: refused" "$r" "512GB Natural Titanium has two prices"
+# 256GB: both colours 90,000 / 92,000; 512GB: Natural Titanium only, 110,000; Good condition is 3,000 less (its own difference: not in the table)
+CO_OPTS2='"storage":[{"label":"256GB","extra_cents":0},{"label":"512GB","extra_cents":700000}],"colour":[{"label":"Black Titanium","extra_cents":500000},{"label":"Natural Titanium","extra_cents":0}],"condition":[{"label":"95%","extra_cents":0},{"label":"Good","extra_cents":-300000}]'
+CO_PRICES='[{"storage":"256GB","colour":"Black Titanium","extra_cents":0},{"storage":"256GB","colour":"Natural Titanium","extra_cents":200000},{"storage":"512GB","colour":"Natural Titanium","extra_cents":2000000}]'
+r=$(apost store_admin_save_product "{\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS2,\"prices\":$CO_PRICES}}"); CP=$(jget "$r" id); check "a product with a price for each storage + colour is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$CP")
+check "the shop is given the storage + colour prices" "$(jget "$r" product.options.prices.2.colour)" "Natural Titanium"
+check "...without a condition in the rows" "$(jget "$r" product.options.prices.2.condition)" ""
+check "...the storage choice adds nothing itself" "$(jget "$r" product.options.storage.1.extra_cents)" "0"
+check "...nor the colour choice" "$(jget "$r" product.options.colour.0.extra_cents)" "0"
+check "...the condition keeps its own difference" "$(jget "$r" product.options.condition.1.extra_cents)" "-300000"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Black Titanium\",\"condition\":\"95%\"}}],$DEL}"); check "512GB in Black Titanium (not sold): refused" "$r" "is no longer sold in 512GB Black Titanium"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}},{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Black Titanium\",\"condition\":\"Good\"}},{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"256GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}}],$DEL}")
+check "512GB Natural Titanium costs its own price" "$(jget "$r" order.items.0.unit_price_cents)" "11000000"
+check "...worded with its choices" "$(jget "$r" order.items.0.name)" "Combo Phone (512GB, Natural Titanium, 95% new)"
+check "256GB Black Titanium Good: its price less the condition's 3,000" "$(jget "$r" order.items.1.unit_price_cents)" "8700000"
+check "256GB Natural Titanium: its own price" "$(jget "$r" order.items.2.unit_price_cents)" "9200000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+# three groups: storage + colour + condition
+CO_PRICES3='[{"storage":"512GB","colour":"Natural Titanium","condition":"95%","extra_cents":2500000},{"storage":"256GB","colour":"Black Titanium","condition":"Good","extra_cents":0}]'
+r=$(apost store_admin_save_product "{\"id\":$CP,\"name\":\"Combo Phone\",\"price_cents\":9000000,\"stock\":5,\"options\":{$CO_OPTS2,\"prices\":$CO_PRICES3}}"); check "a table for storage + colour + condition is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$CP"); check "...the condition no longer adds its own difference" "$(jget "$r" product.options.condition.1.extra_cents)" "0"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"Good\"}}],$DEL}"); check "a mix of three not in the table: refused" "$r" "is no longer sold in 512GB Natural Titanium Good condition"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$CP,\"quantity\":1,\"options\":{\"storage\":\"512GB\",\"colour\":\"Natural Titanium\",\"condition\":\"95%\"}}],$DEL}"); check "a mix of three in the table: its price" "$(jget "$r" order.items.0.unit_price_cents)" "11500000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
+apost store_admin_save_product "{\"id\":$CP,\"name\":\"Combo Phone\",\"price_cents\":9000000,\"status\":\"hidden\"}" >/dev/null
+
+echo "=== (owner 2026-12-28) version choices ==="
+r=$(apost store_admin_save_product '{"name":"Version Phone","price_cents":3000000,"stock":3,"options":{"colour":[{"label":"Blue","extra_cents":0}],"version":[{"label":"UK version","extra_cents":0},{"label":"Dual SIM","extra_cents":250000}],"storage":[{"label":"128GB","extra_cents":0}]}}'); VP=$(jget "$r" id); check "a product with version choices is saved" "$(jget "$r" success)" "true"
+r=$(get store_product "id=$VP"); check "the shop shows the version choices" "$(jget "$r" product.options.version.1.label)" "Dual SIM"
+check "...with their price difference" "$(jget "$r" product.options.version.1.extra_cents)" "250000"
+r=$(apost store_admin_save_product '{"name":"Bad Version","price_cents":100,"stock":1,"options":{"version":[{"label":"UK","extra_cents":0},{"label":"uk","extra_cents":0}]}}'); check "...the same version twice: refused" "$r" 'Version: \"uk\" is there twice'
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$VP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"colour\":\"Blue\"}}],$DEL}"); check "ordering without the version: refused" "$r" "Choose the version of Version Phone"
+r=$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$VP,\"quantity\":1,\"options\":{\"storage\":\"128GB\",\"version\":\"Dual SIM\",\"colour\":\"Blue\"}}],$DEL}")
+check "the version is named after storage, before the colour, as typed" "$(jget "$r" order.items.0.name)" "Version Phone (128GB, Dual SIM, Blue)"
+check "...priced with its difference" "$(jget "$r" order.items.0.unit_price_cents)" "3250000"
+apost store_admin_update_order "{\"number\":\"$(jget "$r" order.number)\",\"status\":\"cancelled\"}" >/dev/null
 
 echo "=== (2026-12-20) discounts ==="
 TOMORROW_D=$("$PHP" -r 'echo (new DateTime("tomorrow", new DateTimeZone("Africa/Nairobi")))->format("Y-m-d");')
@@ -682,7 +746,8 @@ check "...in the shop's indigo" "$H" "#4f46e5"; check "...with the stars" "$H" "
 check "...greeting them by first name" "$H" "Hello Otieno,"
 check "...the order is marked as emailed" "$(sql "SELECT review_mail_at IS NOT NULL FROM $DB.store_orders WHERE number = '$NP'")" "1"
 aget store_admin_reviews >/dev/null
-check "a past sale gets no automatic rating" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com'")" "0"
+check "a past sale delivered 40 days ago: no automatic rating at once (owner 2026-12-28: the buyer gets 5 days)" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'oldbuyer@example.com'")" "0"
+check "...its 5 days start now" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NP'")" "0:1"
 B3="browser3-$TS-abcdefgh"
 post store_sign_in_code "{\"email\":\"oldbuyer@example.com\",\"browser_id\":\"$B3\"}" >/dev/null
 TOKEN=$(jget "$(post store_sign_in "{\"email\":\"oldbuyer@example.com\",\"browser_id\":\"$B3\",\"code\":\"$(ecode oldbuyer@example.com)\"}")" token)
@@ -693,7 +758,7 @@ r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":5,\"body\":\"Still w
 r=$(get store_product "id=$PH"); check "the review is a verified purchase" "$(jget "$r" product.review_list.0.verified)" "true"
 check "...with the delivery day" "$(jget "$r" product.review_list.0.delivered_at)" "$PAST 12:00:00"
 check "...and the photo" "$(jget "$r" product.review_list.0.images)" "[$RP3]"
-check "...the username from the name given" "$(jget "$r" product.review_list.0.name)" "ot•••"
+check "...the username from the name given" "$(jget "$r" product.review_list.0.name)" "o•••"
 # (owner 2026-12-21: "I emailed a client twice the same review request and now store.html records that as 2 orders")
 r=$(apost store_admin_record_past_sale "{\"email\":\"oldbuyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); check "the same sale recorded again: refused" "$r" "already recorded as order $NP"
 check "...names it" "$(jget "$r" duplicate_of)" "$NP"; check "...tells how to email the buyer again" "$r" "Send the review email again"
@@ -754,6 +819,19 @@ r=$(apost store_admin_resend_review "{\"number\":\"$NRS\"}"); check "...sent aga
 check "...one more email" "$(mail_count resend.buyer@example.com)" "$((RC + 1))"; check "...the new look" "$(jget "$(mail_last resend.buyer@example.com)" html)" "Write your review</a>"
 check "...the order says when" "$(jget "$r" order.review_mail_at)" "20"
 r=$(curl -s -X POST "$LI?action=store_admin_resend_review" -H "Content-Type: application/json" -d "{\"number\":\"$NRS\"}"); check "...only the owner" "$r" "admin secret"
+echo "--- the review emails sent: waiting or reviewed (owner 2026-12-28)"
+rr_of() { "$PHP" -r '$d=json_decode($argv[1],true); foreach($d["requests"]??[] as $r){ if($r["number"]===$argv[2]){ echo $r["state"].":".implode(",",array_map(fn($i)=>$i["state"],$r["items"])).":".($r["order"]["number"]??""); exit; } } echo "missing";' "$1" "$2"; }
+r=$(curl -s "$LI?action=store_admin_review_requests"); check "the review emails list: only the owner" "$r" "admin secret"
+r=$(aget store_admin_review_requests); check "the review emails list loads" "$(jget "$r" success)" "true"
+check "...a buyer who has not reviewed yet is waiting" "$(rr_of "$r" "$NRS")" "waiting:waiting:$NRS"
+check "...a buyer who reviewed everything is reviewed" "$(rr_of "$r" "$NP")" "reviewed:written:$NP"
+check "...waiting + reviewed = every email sent" "$(( $(jget "$r" waiting) + $(jget "$r" reviewed) ))" "$(sql "SELECT COUNT(*) FROM $DB.store_orders WHERE review_mail_at IS NOT NULL AND customer_id IS NOT NULL")"
+check_not "...a sale never emailed is not listed" "$r" "\"number\":\"$NRW\""
+NPC=$(sql "SELECT customer_id FROM $DB.store_orders WHERE number = '$NP'")
+sql "UPDATE $DB.store_reviews SET auto = 1 WHERE customer_id = $NPC"
+check "...only the automatic stars: still waiting (they can write one)" "$(rr_of "$(aget store_admin_review_requests)" "$NP")" "waiting:auto:"
+sql "UPDATE $DB.store_reviews SET auto = 0 WHERE customer_id = $NPC"
+check "...newest email first" "$(jget "$(aget store_admin_review_requests)" requests.0.number)" "$NRS"
 echo "--- moving a past sale to the account the buyer made"
 r=$(apost store_admin_record_past_sale "{\"email\":\"typo.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NL=$(jget "$r" order.number)
 B5="browser5-$TS-abcdefgh"
@@ -772,9 +850,37 @@ check "...told why it is there" "$r" "Added to your account"
 r=$(cpost store_save_review "{\"product_id\":$PH,\"rating\":4,\"body\":\"Bought it at the shop\"}"); check "...reviews it" "$(jget "$r" success)" "true"
 r=$(get store_product "id=$PH"); check "...a verified purchase with the real delivery day (not the day it was moved)" "$r" "\"delivered_at\":\"$PAST 12:00:00\""
 check_not "...the old email's account keeps nothing" "$(sql "SELECT COUNT(*) FROM $DB.store_orders o JOIN $DB.store_customers c ON c.id = o.customer_id WHERE c.email = 'typo.buyer@example.com'")" "1"
+echo "--- sales recorded outside the shop get the automatic rating too (owner 2026-12-28)"
+r=$(apost store_admin_record_past_sale "{\"email\":\"clock.buyer@example.com\",\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NCK=$(jget "$r" order.number)
+aget store_admin_reviews >/dev/null
+check "recorded today: no automatic rating yet" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "0"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 4 DAY) WHERE o.number = '$NCK'"
+aget store_admin_reviews >/dev/null
+check "...4 days after: still none" "$(sql "SELECT COUNT(*) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "0"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 6 DAY) WHERE o.number = '$NCK'"
+r=$(aget store_admin_reviews)
+check "...6 days after it was recorded: the automatic 5 stars" "$(sql "SELECT CONCAT(r.rating, '/', r.auto) FROM $DB.store_reviews r JOIN $DB.store_customers c ON c.id = r.customer_id WHERE c.email = 'clock.buyer@example.com'")" "5/1"
+check "...the item is done" "$(sql "SELECT i.auto_review_done FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCK'")" "1"
+r=$(apost store_admin_record_past_sale "{\"delivered_on\":\"$PAST\",\"invite\":false,\"items\":$PITEMS}"); NCL=$(jget "$r" order.number)
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.review_clock_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 9 DAY) WHERE o.number = '$NCL'"
+aget store_admin_reviews >/dev/null
+check "a sale on no account gets no rating" "$(sql "SELECT i.auto_review_done FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0"
+apost store_admin_link_order "{\"number\":\"$NCL\",\"email\":\"clock.buyer@example.com\"}" >/dev/null
+aget store_admin_reviews >/dev/null
+check "...moved to the buyer's account: their 5 days start again" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0:1"
+echo "--- the sales already recorded before this change get it once (the column is added on the live server)"
+sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.auto_review_done = 1 WHERE o.number = '$NCL'"
+ONLINE_DONE=$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.auto_review_done = 1")
+sql "ALTER TABLE $DB.store_order_items DROP COLUMN review_clock_at"
+rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v18_*
+aget store_admin_reviews >/dev/null
+check "the column comes back" "$(sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$DB' AND table_name = 'store_order_items' AND column_name = 'review_clock_at'")" "1"
+check "...a recorded sale counts its 5 days from today" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0:1"
+check "...shop orders are not touched" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.auto_review_done = 1")" "$ONLINE_DONE"
+check "...nor their clock" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.review_clock_at IS NOT NULL")" "0"
 echo "--- a hand-recorded order still on the way, with no account yet (2026-12-20)"
 SENT=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
-r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "delivered or on the way"
+r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "on the way or delivered"
 r=$(apost store_admin_record_past_sale "{\"status\":\"shipped\",\"delivered_on\":\"$FUTURE\",\"items\":$PITEMS}"); check "a sent day still to come: refused" "$r" "the day it was sent"
 r=$(apost store_admin_record_past_sale "{\"email\":\"half@\",\"status\":\"shipped\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "a typed but broken email: refused" "$r" "leave it empty"
 STOCK_W=$(stock_of $PH)
@@ -1239,7 +1345,180 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$F1&s=t
 code=$(curl -s -o /dev/null -w "%{http_code}" "$GD?action=store_image&id=$RP1&s=t"); check "a hidden review's photo: still not public as a small copy" "$code" "404"
 sql "UPDATE $DB.store_images SET thumb = NULL WHERE id = $BIGID"
 r=$(curl -s -o /dev/null -w "%{http_code} %{size_download}" "$LI?action=store_image&id=$BIGID&s=t"); check "a server that cannot draw pictures sends the full photo" "$r" "200 $FULL"
+echo "=== (owner 2026-12-28) the sale and delivery agreement, signed on the website ==="
+sigpng() { "$PHP" -d extension=gd -r '$i=imagecreatetruecolor(400,120); imagefill($i,0,0,imagecolorallocate($i,255,255,255)); if($argv[1]!=="blank"){ imagesetthickness($i,4); $k=imagecolorallocate($i,10,10,40); imageline($i,20,90,120,30,$k); imageline($i,120,30,220,95,$k); imageline($i,220,95,380,$argv[1]==="ink2"?100:40,$k); } ob_start(); imagepng($i); echo "data:image/png;base64,".base64_encode(ob_get_clean());' "$1"; }
+INK=$(sigpng ink); BLANK=$(sigpng blank)
+gcget() { curl -s "$GD?action=$1${2:+&$2}" -H "Authorization: Bearer $TOKEN"; }
+gcpostf() { echo "$2" > /tmp/store_sig.json; curl -s -X POST "$GD?action=$1" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @/tmp/store_sig.json; }
+gapostf() { echo "$2" > /tmp/store_sig.json; curl -s -X POST "$GD?action=$1" -H "Content-Type: application/json" -H "X-Admin-Secret: $SECRET" --data-binary @/tmp/store_sig.json; }
+B10="browser10-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"agree.buyer@example.com\",\"browser_id\":\"$B10\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"agree.buyer@example.com\",\"browser_id\":\"$B10\",\"code\":\"$(ecode agree.buyer@example.com)\"}")" token)
+check "a buyer signs in to sign an agreement" "${#TOKEN}" "64"
+AG_TOKEN=$TOKEN
+AG1=$(order_confirmed)
+AG_REQ=$(jget "$(cpost store_place_order "{\"payment\":\"request\",\"items\":[{\"product_id\":$P2,\"quantity\":1}],$DEL}")" order.number)
+r=$(aget store_admin_signature); check "no owner signature at first" "$(jget "$r" signature)" "null"
+r=$(gcget store_agreement "number=$AG1"); check "the agreement: not signed, cannot be signed before the owner signs" "$(jget "$r" agreement.signed) $(jget "$r" agreement.can_sign) $(jget "$r" agreement.terms_version)" "false false 2026-12-29"
+SIGN_BODY() { echo "{\"number\":\"$1\",\"terms_version\":\"2026-12-29\",\"agree\":true,\"buyer_name\":\"$2\",\"buyer_id_no\":\"12345678\",\"buyer_signature\":\"$3\"${4:+,$4}}"; }
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK")"); check "...signing is refused until the owner signs" "$(jget "$r" message)" "seller has not signed yet"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$BLANK\"}"); check "the owner: an empty box is not a signature" "$(jget "$r" success) $(jget "$r" message)" "false Sign in the box"
+r=$(gapostf store_admin_save_signature "{\"name\":\"\",\"signature\":\"$INK\"}"); check "...a name is needed" "$(jget "$r" message)" "Write the name"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"data:image/jpeg;base64,$PNG\"}"); check "...only a drawn PNG" "$(jget "$r" success)" "false"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$INK\"}"); check "...signs once" "$(jget "$r" success) $(jget "$r" signature.name)" "true Felix Owner"
+check "...the signature is kept as a picture" "$(jget "$r" signature.signature | cut -c1-22)" "data:image/png;base64,"
+OWNER_SIG1=$(jget "$r" signature.signature)
+r=$(curl -s "$GD?action=store_admin_signature"); check "...nobody else can see it" "$(jget "$r" success)" "false"
+r=$(gcget store_agreement "number=$AG1"); check "the buyer can now sign; the owner's name and signature are on it" "$(jget "$r" agreement.can_sign) $(jget "$r" agreement.seller.name)" "true Felix Owner"
+r=$(gcget store_agreement "number=$AG_REQ"); check "...an order not confirmed yet cannot be signed" "$(jget "$r" agreement.can_sign)" "false"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG_REQ 'Wanjiru Kamau' "$INK")"); check "...and signing it is refused" "$(jget "$r" message)" "cannot be signed now"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" | sed 's/"agree":true/"agree":false/')"); check "the buyer must tick that they agree" "$(jget "$r" message)" "Tick the box"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" | sed 's/"terms_version":"2026-12-29"/"terms_version":"2020-01-01"/')"); check "...old words cannot be signed" "$(jget "$r" message)" "agreement has changed"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$BLANK")"); check "...an empty box is not a signature" "$(jget "$r" message)" "Sign in your box"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'w@example.com' "$INK")"); check "...an email is not a name" "$(jget "$r" message)" "full name"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK" "\"witness_name\":\"Otieno Witness\"")"); check "...a witness who gave a name must sign too" "$(jget "$r" message)" "witness signs in their box"
+B11="browser11-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"other.signer@example.com\",\"browser_id\":\"$B11\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"other.signer@example.com\",\"browser_id\":\"$B11\",\"code\":\"$(ecode other.signer@example.com)\"}")" token)
+check "another customer signs in" "${#TOKEN}" "64"
+r=$(gcget store_agreement "number=$AG1"); check "another customer cannot see the agreement" "$(jget "$r" message)" "Order not found"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau' "$INK")"); check "...nor sign it" "$(jget "$r" message)" "Order not found"
+TOKEN=$AG_TOKEN
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Wanjiru Kamau 😊' "$INK" "\"witness_name\":\"Otieno Witness\",\"witness_id_no\":\"87654321\",\"witness_phone\":\"0711000111\",\"witness_signature\":\"$INK\"")")
+check "the buyer signs, with a witness" "$(jget "$r" success) $(jget "$r" agreement.signed) $(jget "$r" agreement.witness.name)" "true true Otieno Witness"
+check "...the buyer's name and ID as written" "$(jget "$r" agreement.buyer.name) / $(jget "$r" agreement.buyer.id_no)" "Wanjiru Kamau 😊 / 12345678"
+check "...a 16-character fingerprint" "$(jget "$r" agreement.fingerprint | grep -cE '^[0-9a-f]{16}$')" "1"
+check "...the owner's signature is on it" "$(jget "$r" agreement.seller.signature)" "$OWNER_SIG1"
+check "...what was agreed is kept (the goods, the total)" "$(jget "$r" agreement.snapshot.number) $(jget "$r" agreement.snapshot.total_cents)" "$AG1 "
+check_not "...with no email in it" "$(jget "$r" agreement.snapshot)" "@"
+r=$(gcpostf store_sign_agreement "$(SIGN_BODY $AG1 'Someone Else' "$INK")"); check "it cannot be signed twice" "$(jget "$r" message)" "already signed"
+check "...kept once, the emoji too" "$(sql "SELECT COUNT(*), MAX(HEX(buyer_name)) FROM $DB.store_agreements WHERE order_id = (SELECT id FROM $DB.store_orders WHERE number = '$AG1')")" "1	$("$PHP" -r 'echo strtoupper(bin2hex("Wanjiru Kamau \u{1F60A}"));')"
+r=$(cget store_my_orders); check "the buyer's orders say it is signed" "$("$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o) if($o["number"]===$argv[2]) echo $o["agreement_signed_at"]===null?"no":"signed";' "$r" "$AG1")" "signed"
+check "...and the unsigned one is not" "$("$PHP" -r '$d=json_decode($argv[1],true); foreach($d["orders"] as $o) if($o["number"]===$argv[2]) echo $o["agreement_signed_at"]===null?"no":"signed";' "$r" "$AG_REQ")" "no"
+r=$(aget store_admin_agreement "number=$AG1"); check "the owner sees the signed agreement, with where it was signed from" "$(jget "$r" agreement.signed) $(jget "$r" agreement.ip)" "true 127.0.0.1"
+r=$(gapostf store_admin_save_signature "{\"name\":\"Felix New\",\"signature\":\"$(sigpng ink2)\"}"); check "the owner can sign again" "$(jget "$r" signature.name) $( [ "$(jget "$r" signature.signature)" != "$OWNER_SIG1" ] && echo new)" "Felix New new"
+r2=$(gcget store_agreement "number=$AG1"); check "a new owner signature leaves a signed agreement as it was signed" "$(jget "$r2" agreement.seller.name) $( [ "$(jget "$r2" agreement.seller.signature)" = "$OWNER_SIG1" ] && echo same)" "Felix Owner same"
+apost store_admin_save_signature "{\"name\":\"Felix Owner\",\"signature\":\"$INK\"}" >/dev/null
+AG2=$(order_confirmed)
+echo "$(SIGN_BODY $AG2 'Wanjiru Kamau' "$INK")" > /tmp/store_sig.json
+r=$(curl -s -X POST "$LI?action=store_sign_agreement" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @/tmp/store_sig.json); check "a server that cannot draw pictures still takes a PNG signature" "$(jget "$r" agreement.signed)" "true"
+rm -f /tmp/store_sig.json
 kill_port $GD_PORT; rm -f /tmp/store_big.json /tmp/store_small.jpg
+
+echo "=== (owner 2026-12-29) a sale recorded with only part paid: the balance is invoiced by the owner ==="
+apost store_admin_save_daraja '{"enabled":true,"qr_enabled":false}' >/dev/null
+r=$(apost store_admin_save_product '{"name":"Balance phone","price_cents":3900000,"stock":4,"category":"Phones"}'); PBL=$(jget "$r" id)
+BSTOCK=$(stock_of $PBL)
+BITEMS="[{\"product_id\":$PBL,\"details\":\"512GB\",\"quantity\":1,\"price_cents\":3900000}]"
+BDAY=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":3900000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "paid as much as the total: refused (that is paid in full)" "$r" "less than the total (KSh 39,000)"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":50,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "paid less than KSh 1: refused" "$r" "at least KSh 1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":\"1500000\",\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "an amount as text: refused" "$r" "at least KSh 1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1500000,\"paid_method\":\"Gold\",\"items\":$BITEMS}"); check "an unknown way of paying: refused" "$r" "Choose how they paid"
+check "...nothing saved by the refusals" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items WHERE product_id = $PBL")" "0"
+r=$(apost store_admin_record_past_sale "{\"email\":\"Balance.Buyer@example.com\",\"name\":\"Mary Wambui\",\"phone\":\"0722000999\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1500000,\"paid_method\":\"M-Pesa\",\"paid_reference\":\"TBL1PAID01\",\"items\":$BITEMS}")
+NB=$(jget "$r" order.number); check "a sale with only part paid is saved" "$(jget "$r" order.status)" "delivered"
+check "...KSh 15,000 paid" "$(jget "$r" order.paid_cents)" "1500000"; check "...KSh 24,000 left" "$(jget "$r" order.balance_cents)" "2400000"
+check "...the balance is invoiced by the owner, none sent yet" "$(jget "$r" order.invoice.amount_cents)" "0"
+check "...nothing due until then" "$(jget "$r" order.due_now_cents)" "0"
+check "...not counted as fully paid" "$(sql "SELECT IFNULL(paid_at,'none') FROM $DB.store_orders WHERE number='$NB'")" "none"
+check "...the payment is on the order, recorded by the owner, on the sale's day" "$(sql "SELECT CONCAT(amount_cents, '/', method, '/', reference, '/', p.by_owner, '/', DATE(p.created_at)) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NB'")" "1500000/M-Pesa/TBL1PAID01/1/$BDAY"
+check "...the stock is not touched" "$(stock_of $PBL)" "$BSTOCK"
+check "...the update says partial payment, not the balance" "$(jget "$r" order.history.0.note)" "Partial payment: KSh 15,000 (M-Pesa TBL1PAID01). An invoice for the balance will be sent."
+check "...the owner's list shows the balance" "$(jget "$(aget store_admin_orders "status=balance")" orders.0.number)" "$NB"
+M=$(mail_last balance.buyer@example.com); check "the buyer is emailed (review invitation)" "$(jget "$M" subject)" "How is your Balance phone"
+check "...told it is a partial payment" "$(jget "$M" text)" "Partial payment received."; check_not "...never the balance" "$(jget "$M" text)" "24,000"; check_not "...nor left to pay" "$(jget "$M" text)" "Left to pay"
+check "...and that the invoice comes" "$(jget "$M" text)" "We will send you an invoice for the balance soon"
+BB="browserB-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"balance.buyer@example.com\",\"browser_id\":\"$BB\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"balance.buyer@example.com\",\"browser_id\":\"$BB\",\"code\":\"$(ecode balance.buyer@example.com)\"}")" token)
+check "the buyer signs in" "${#TOKEN}" "64"
+check "...sees the order, delivered" "$(part_info $NB status)" "delivered"
+check "...with its updates" "$(part_info $NB history)" "Partial payment: KSh 15,000"
+check "...a partial payment, the balance hidden" "$(part_info $NB paid_cents)/$(part_info $NB balance_cents)/$(part_info $NB part_payment)" "1500000/0/true"
+check_not "...the balance is nowhere in what the buyer gets" "$(cget store_my_orders)" "2400000"; check_not "...nor in words" "$(cget store_my_orders)" "24,000"
+check "...no invoice yet" "$(part_info $NB invoice.amount_cents)" "0"
+check "...a receipt for the part paid, no balance on it" "$(part_info $NB receipt.balance_cents)/$(part_info $NB receipt.part_payment)" "0/true"
+check "...cannot pay before the invoice (no prompt, no till box, no Paystack)" "$(part_info $NB can_prompt_mpesa)/$(part_info $NB can_pay_mpesa)/$(part_info $NB can_pay_online)" "false/false/false"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NB\",\"phone\":\"0722000999\"}"); check "...a prompt is refused" "$r" "not waiting for a payment"
+check "...it is still reviewable (it was delivered)" "$(cget store_my_orders)" "\"product_id\":$PBL"
+r=$(apost store_admin_update_order "{\"number\":\"$NB\",\"status\":\"delivered\",\"parts\":[2000000,1900000]}"); check "the owner cannot split its balance into parts" "$r" "paid by invoice"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NQ2\",\"amount_cents\":100000}"); check "an invoice for an order paid in parts the usual way: refused" "$r" "recorded with only part paid"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":2400100}"); check "an invoice for more than the balance: refused" "$r" "from KSh 1 to the balance (KSh 24,000)"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1000050}"); check "an invoice in part shillings: refused" "$r" "whole shillings"
+r=$(curl -s -X POST "$LI?action=store_admin_send_invoice" -H "Content-Type: application/json" -d "{\"number\":\"$NB\",\"amount_cents\":1000000}"); check "sending an invoice needs the admin secret" "$r" "admin secret"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1000000,\"note\":\"Second payment for the phone.\"}")
+check "the owner sends an invoice for KSh 10,000" "$(jget "$r" order.invoice.amount_cents)" "1000000"; check "...due now" "$(jget "$r" order.due_now_cents)" "1000000"
+check "...the order stays delivered" "$(jget "$r" order.status)" "delivered"
+M=$(mail_last balance.buyer@example.com); check "the buyer gets the invoice" "$(jget "$M" subject)" "Invoice: NexaPOS order $NB (KSh 10,000 to pay)"
+check "...what to pay now" "$(jget "$M" text)" "To pay now: KSh 10,000"; check_not "...not the balance" "$(jget "$M" text)$(jget "$M" html)" "24,000"; check_not "...nor the rest" "$(jget "$M" text)$(jget "$M" html)" "14,000"
+check "...the HTML invoice" "$(jget "$M" html)" ">Pay with M-Pesa</a>"; check "...with the owner's note" "$(jget "$M" html)" "Second payment for the phone."
+check "...titled for the balance" "$(jget "$M" html)" "Your invoice"
+check "the buyer's order shows the invoice" "$(part_info $NB invoice.amount_cents)" "1000000"
+check "...the prompt is offered" "$(part_info $NB can_prompt_mpesa)" "true"
+check "...the update says so" "$(part_info $NB history)" "Invoice sent: KSh 10,000 to pay. Second payment for the phone."
+check "...the buyer's balance is the invoice only" "$(part_info $NB balance_cents)" "1000000"; check_not "...not the balance" "$(cget store_my_orders)" "24,000"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NB\",\"phone\":\"0722000999\"}"); check "the buyer asks for the M-Pesa prompt" "$(jget "$r" success)" "true"
+check "...for the invoice (KSh 10,000)" "$(da_last body.Amount)" "10000"
+CB1=$(da_last checkout); da_set "$CB1" paid
+PN="{\"Body\":{\"stkCallback\":{\"MerchantRequestID\":\"m\",\"CheckoutRequestID\":\"$CB1\",\"ResultCode\":0,\"ResultDesc\":\"ok\",\"CallbackMetadata\":{\"Item\":[{\"Name\":\"Amount\",\"Value\":10000},{\"Name\":\"MpesaReceiptNumber\",\"Value\":\"TBL2INVO02\"}]}}}}"
+curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$PN" >/dev/null
+check "the invoice is paid: KSh 25,000 paid in all" "$(sql "SELECT paid_cents FROM $DB.store_orders WHERE number='$NB'")" "2500000"
+check "...the invoice is closed" "$(sql "SELECT IFNULL(invoice_cents,'none') FROM $DB.store_orders WHERE number='$NB'")" "none"
+check "...still delivered" "$(status_of $NB)" "delivered"
+check "...nothing due until the next invoice" "$(part_info $NB invoice.amount_cents)/$(part_info $NB can_prompt_mpesa)" "0/false"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "the buyer gets the receipt" "$M" "Payment 2: KSh 10,000 by M-Pesa (TBL2INVO02)"
+check "...with the first payment" "$M" "Payment 1: KSh 15,000 by M-Pesa (TBL1PAID01)"; check "...a partial payment, invoice to follow" "$M" "Partial payment - an invoice for the balance will be sent to you."
+check_not "...not what is left" "$M" "14,000"; MH=$(jget "$(mail_last balance.buyer@example.com)" html); check "...the HTML receipt says PART PAID" "$MH" "PART PAID"; check_not "...without the balance" "$MH" "Left to pay"
+check "the update the buyer sees says what is paid, not what is left" "$(sql "SELECT note FROM $DB.store_order_events e JOIN $DB.store_orders o ON o.id = e.order_id WHERE o.number='$NB' ORDER BY e.id DESC LIMIT 1")" "Paid so far: KSh 25,000."
+check_not "...no balance in it" "$(sql "SELECT note FROM $DB.store_order_events e JOIN $DB.store_orders o ON o.id = e.order_id WHERE o.number='$NB' ORDER BY e.id DESC LIMIT 1")" "14,000"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1400000,\"notify\":false}"); check "the owner invoices the rest" "$(jget "$r" order.invoice.amount_cents)" "1400000"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":1400100,\"method\":\"Cash\"}"); check "a payment of more than the balance: refused" "$r" "up to what is left (KSh 14,000)"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Gold\"}"); check "a payment with an unknown way of paying: refused" "$r" "Choose how they paid"
+r=$(curl -s -X POST "$LI?action=store_admin_record_payment" -H "Content-Type: application/json" -d "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\"}"); check "recording a payment needs the admin secret" "$r" "admin secret"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\",\"reference\":\"RCPT-7\"}")
+check "the owner records KSh 4,000 cash" "$(jget "$r" order.paid_cents)" "2900000"; check "...taken off the open invoice" "$(jget "$r" order.invoice.amount_cents)" "1000000"
+check "...recorded by the owner" "$(sql "SELECT CONCAT(method, '/', by_owner) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NB' ORDER BY p.id DESC LIMIT 1")" "Cash/1"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "...the buyer gets the receipt" "$M" "Payment 3: KSh 4,000 by Cash (RCPT-7)"; check "...pointing at the open invoice" "$M" "your invoice of KSh 10,000 is on your order"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\",\"reference\":\"RCPT-7\"}"); check "the same reference twice: refused" "$r" "already recorded on this order"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":1000000,\"method\":\"Bank transfer\",\"reference\":\"FT2612\"}")
+check "the rest is recorded: fully paid" "$(jget "$r" order.balance_cents)" "0"; check "...no invoice left" "$(jget "$r" order.invoice.amount_cents)" "0"
+check "...counted as fully paid now" "$(sql "SELECT paid_at IS NOT NULL FROM $DB.store_orders WHERE number='$NB'")" "1"
+check "...still delivered" "$(status_of $NB)" "delivered"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "...the receipt says fully paid" "$M" "Fully paid - thank you."
+check_not "...gone from the owner's balances" "$(aget store_admin_orders "status=balance")" "\"number\":\"$NB\""
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":100000}"); check "no invoice once nothing is left" "$r" "Nothing is left to pay"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":100000,\"method\":\"Cash\"}"); check "...nor a payment" "$r" "Nothing is left to pay"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NB\"}"); check "a sale paid through the shop (the prompt) cannot be deleted" "$r" "has a payment"
+echo "--- on the way, and with no account yet"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.onway@example.com\",\"status\":\"shipped\",\"delivered_on\":\"$BDAY\",\"paid_cents\":900000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NBW=$(jget "$r" order.number)
+check "a sale on the way with a balance" "$(jget "$r" order.status)/$(jget "$r" order.balance_cents)" "shipped/3000000"
+M=$(jget "$(mail_last balance.onway@example.com)" text); check "...the on-the-way email says partial payment, invoice soon" "$M" "Partial payment received. We will send you an invoice for the balance soon"; check_not "...not the balance" "$M" "30,000"
+r=$(apost store_admin_update_order "{\"number\":\"$NBW\",\"status\":\"delivered\",\"note\":\"Delivered by rider.\"}"); check "marked delivered with the balance open" "$(jget "$r" order.status)" "delivered"
+M=$(mail_last balance.onway@example.com); check "...the buyer gets the delivered (review) email" "$(jget "$M" subject)" "Your NexaPOS order $NBW was delivered"
+check "...which says an invoice comes" "$(jget "$M" text)" "We will send you an invoice for the balance soon"; check_not "...not the balance" "$(jget "$M" text)" "30,000"
+r=$(apost store_admin_record_past_sale "{\"delivered_on\":\"$BDAY\",\"invite\":false,\"paid_cents\":500000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NBN=$(jget "$r" order.number)
+r=$(apost store_admin_send_invoice "{\"number\":\"$NBN\",\"amount_cents\":100000}"); check "no invoice for a sale on no account" "$r" "on no account yet"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NBN\"}"); check "a sale recorded by mistake with only the owner's payment can be deleted" "$(jget "$r" success)" "true"
+check "...its payment goes with it" "$(sql "SELECT COUNT(*) FROM $DB.store_order_payments p LEFT JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.id IS NULL")" "0"
+echo "--- (owner 2026-12-29) any stage when recording, with the owner's own words"
+r=$(apost store_admin_record_past_sale "{\"status\":\"paid\",\"delivered_on\":\"$FUTURE\",\"items\":$BITEMS}"); check "a sale day still to come: refused" "$r" "the day it was sold"
+r=$(apost store_admin_record_past_sale "{\"email\":\"stage.buyer@example.com\",\"status\":\"processing\",\"status_label\":\"Waiting for stock from Dubai\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1000000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NST=$(jget "$r" order.number)
+check "a sale recorded in preparation" "$(jget "$r" order.status)" "processing"
+check "...with the owner's own words" "$(jget "$r" order.status_words)" "Waiting for stock from Dubai"; check "...on its first update too" "$(jget "$r" order.history.0.status_words)" "Waiting for stock from Dubai"
+check "...not called on the way" "$(jget "$r" order.history.0.note)" "Ordered outside the online shop; recorded by NexaPOS."
+M=$(mail_last stage.buyer@example.com); check "...the buyer is emailed with those words" "$(jget "$M" subject)" "Your NexaPOS order $NST: Waiting for stock from Dubai"
+check "...the status and day in the email" "$(jget "$M" text)" "Status: Waiting for stock from Dubai"; check "...and partial payment" "$(jget "$M" text)" "Partial payment received."; check_not "...not the balance" "$(jget "$M" text)" "29,000"
+r=$(apost store_admin_update_order "{\"number\":\"$NST\",\"status\":\"shipped\",\"notify\":false}"); check "moved on later like any order (the own words go)" "$(jget "$r" order.status)/$(jget "$r" order.status_words)" "shipped/On the way"
+r=$(apost store_admin_record_past_sale "{\"status\":\"paid\",\"delivered_on\":\"$BDAY\",\"invite\":false,\"items\":$BITEMS}"); check "a sale recorded as paid (not prepared yet)" "$(jget "$r" order.status)/$(jget "$r" order.status_words)" "paid/Paid"
+r=$(apost store_admin_record_past_sale "{\"status\":\"cancelled\",\"delivered_on\":\"$BDAY\",\"items\":$BITEMS}"); check "a cancelled sale cannot be recorded" "$r" "Choose where the order is now"
+echo "--- the columns are added on the live server"
+sql "ALTER TABLE $DB.store_orders DROP COLUMN by_invoice, DROP COLUMN invoice_cents; ALTER TABLE $DB.store_order_payments DROP COLUMN by_owner"
+rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v18_*
+aget store_admin_overview >/dev/null
+check "the columns come back" "$(sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$DB' AND ((table_name = 'store_orders' AND column_name IN ('by_invoice', 'invoice_cents')) OR (table_name = 'store_order_payments' AND column_name = 'by_owner'))")" "3"
+check "...orders from before are not invoiced ones" "$(sql "SELECT COUNT(*) FROM $DB.store_orders WHERE by_invoice <> 0 OR invoice_cents IS NOT NULL")" "0"
+TOKEN=$OLD_TOKEN
 
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"
