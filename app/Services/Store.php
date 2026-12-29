@@ -174,11 +174,12 @@ final class Store
         $order = $this->orderById((int) $order['id']);
         $total = (int) $order['total_cents'];
         $paid = self::paidSoFar($order);
-        $words = $note . ' Paid so far: ' . self::money($paid) . ' of ' . self::money($total) . '.';
+        // (owner 2026-12-29) the buyer sees these updates: an invoiced balance is not written in them
+        $words = $note . ' Paid so far: ' . self::money($paid) . (self::byInvoice($order) ? '' : ' of ' . self::money($total)) . '.';
         $cancelled = $order['status'] === 'cancelled' ? ' The order was cancelled - refund the customer or open the order again.' : '';
         if ($paid < $total) {
-            $open = self::byInvoice($order) ? (self::dueNow($order) > 0 ? ' Invoice still open: ' . self::money(self::dueNow($order)) . '.' : ' No invoice open: send one for the balance when it is due.') : '';
-            $this->event((int) $order['id'], (string) $order['status'], $words . ' Left to pay: ' . self::money($total - $paid) . '.' . $open . $cancelled, $byOwner);
+            $left = self::byInvoice($order) ? (self::dueNow($order) > 0 ? ' Invoice still open: ' . self::money(self::dueNow($order)) . '.' : '') : ' Left to pay: ' . self::money($total - $paid) . '.';
+            $this->event((int) $order['id'], (string) $order['status'], $words . $left . $cancelled, $byOwner);
             return $order;
         }
         $words .= $paid > $total ? ' That is ' . self::money($paid - $total) . ' more than the total.' : ' Fully paid.';
@@ -200,16 +201,17 @@ final class Store
         return (int) ($order['by_invoice'] ?? 0) === 1 && self::partsOf($order) !== null;
     }
 
-    /** What the buyer reads about the balance of such a sale (emails and notes). */
+    /** What the buyer reads about the balance of such a sale (emails and notes) - never the balance itself. */
     private function invoiceWords(array $order): string
     {
         if (self::balanceOf($order) <= 0) {
             return 'Fully paid - thank you.';
         }
-        $words = 'Paid so far: ' . self::money(self::paidSoFar($order)) . ' of ' . self::money((int) $order['total_cents']) . '. Left to pay: ' . self::money(self::balanceOf($order)) . '.';
-        return $words . (self::dueNow($order) > 0
-            ? ' Invoice: ' . self::money(self::dueNow($order)) . ' to pay now - pay it with M-Pesa on your order at ' . $this->siteBase() . '/account/'
-            : ' We will send you an invoice for the balance soon; you pay it on your order with M-Pesa.');
+        // (owner 2026-12-29 "the remaining balance ... not seen in users dashboard ... they just see partial payment and an
+        // invoice will be sent soon") the buyer never sees the balance: only the invoice to pay now, when there is one
+        return self::dueNow($order) > 0
+            ? 'Invoice: ' . self::money(self::dueNow($order)) . ' to pay now - pay it with M-Pesa on your order at ' . $this->siteBase() . '/account/'
+            : 'Partial payment received. We will send you an invoice for the balance soon; you pay it on your order with M-Pesa.';
     }
 
     /** "Part 1 of 2: KSh 20,000 now, then KSh 25,000." - the parts in words (for notes and emails). */
@@ -1989,6 +1991,19 @@ final class Store
         if ($view['receipt'] !== null) {
             $view['receipt']['check_url'] = $this->siteBase() . '/account/#check=' . $view['receipt']['number'] . '.' . $this->receiptCheckCode($view['receipt']['number']);
         }
+        if (!$forOwner && self::byInvoice($order)) {
+            // (owner 2026-12-29 "the remaining balance ... not seen in users dashboard ... they just see partial payment and an
+            // invoice will be sent soon") the buyer gets no balance: balance_cents = only what is invoiced now (0 = no invoice)
+            $open = self::balanceOf($order) > 0 && $status !== 'cancelled';
+            $view['part_payment'] = $open;
+            $view['balance_cents'] = $open ? self::dueNow($order) : 0;
+            $view['parts']['list'] = [];
+            $view['parts']['part_now'] = 0;
+            if ($view['receipt'] !== null) {
+                $view['receipt']['balance_cents'] = 0;
+                $view['receipt']['part_payment'] = $open;
+            }
+        }
         if ($forOwner) {
             $c = $this->pdo->prepare('SELECT email, name, phone FROM store_customers WHERE id = ?');
             $c->execute([$order['customer_id']]);
@@ -3097,7 +3112,9 @@ final class Store
         }
         return [['success' => true, 'authentic' => true, 'receipt' => [
             'number' => (string) $info['number'], 'order_number' => (string) $order['number'], 'paid_at' => (string) $info['paid_at'],
-            'amount_cents' => (int) $info['amount_cents'], 'balance_cents' => (int) ($info['balance_cents'] ?? 0), 'total_cents' => (int) $order['total_cents'],
+            // (owner 2026-12-29) an invoiced balance is not shown to whoever scans the receipt either
+            'amount_cents' => (int) $info['amount_cents'], 'balance_cents' => self::byInvoice($order) ? 0 : (int) ($info['balance_cents'] ?? 0), 'total_cents' => (int) $order['total_cents'],
+            'part_payment' => self::byInvoice($order) && self::balanceOf($order) > 0,
         ]], 200];
     }
 
@@ -3113,7 +3130,7 @@ final class Store
     // ---- (owner 2026-12-28) the sale and delivery agreement, signed on the website: the owner signs once (Delivery tab of
     // the shop admin), the buyer signs each order's agreement on their account page, a witness may sign beside them.
     // The words of the agreement live on the account page under AGREEMENT_TERMS; the server keeps which words were signed.
-    private const AGREEMENT_TERMS = '2026-12-28';
+    private const AGREEMENT_TERMS = '2026-12-29';
     private const SIGNATURE_MAX_BYTES = 300 * 1024;
 
     /** A signature drawn on the page (a PNG data URL) as PNG bytes on white; null when it is not one, or is empty. */
@@ -3371,6 +3388,10 @@ final class Store
         foreach ($itemRows as $i) {
             $lines .= $i['quantity'] . ' x ' . $i['name'] . ' @ ' . self::money((int) $i['unit_price_cents']) . ' = ' . self::money((int) $i['line_total_cents']) . "\n";
         }
+        // (owner 2026-12-29) a recorded sale with an invoiced balance: the receipt says part paid, not how much is left
+        $hidden = self::byInvoice($order) && self::balanceOf($order) > 0
+            ? (self::dueNow($order) > 0 ? 'Partial payment - your invoice of ' . self::money(self::dueNow($order)) . ' is on your order.' : 'Partial payment - an invoice for the balance will be sent to you.')
+            : null;
         $paidLines = "\nPaid: " . self::money((int) $receipt['amount_cents']) . ' by ' . $receipt['method'] . ($receipt['reference'] !== '' ? ' (' . $receipt['reference'] . ')' : '');
         if (isset($receipt['payments'])) {
             // (2026-12-21) paid in parts: each payment, what is paid and what is left
@@ -3379,9 +3400,10 @@ final class Store
                 $paidLines .= "\nPayment " . ($i + 1) . ': ' . self::money($pay['amount_cents']) . ' by ' . $pay['method'] . ($pay['reference'] !== '' ? ' (' . $pay['reference'] . ')' : '')
                     . ', ' . gmdate('j M Y', (int) strtotime($pay['at'] . ' UTC') + 3 * 3600);
             }
-            $paidLines .= "\nPaid so far: " . self::money((int) $receipt['amount_cents']) . ($receipt['balance_cents'] > 0 ? "\nLeft to pay: " . self::money((int) $receipt['balance_cents']) : "\nFully paid - thank you.");
+            $paidLines .= "\nPaid so far: " . self::money((int) $receipt['amount_cents'])
+                . ($hidden !== null ? "\n" . $hidden : ($receipt['balance_cents'] > 0 ? "\nLeft to pay: " . self::money((int) $receipt['balance_cents']) : "\nFully paid - thank you."));
         }
-        $text = ($receipt['balance_cents'] ?? 0) > 0 ? "Thank you - your payment was received. The rest is shown below.\n\n" : "Thank you - your payment was received.\n\n";
+        $text = ($receipt['balance_cents'] ?? 0) > 0 && $hidden === null ? "Thank you - your payment was received. The rest is shown below.\n\n" : "Thank you - your payment was received.\n\n";
         $text .= "RECEIPT " . $receipt['number'] . "\nNexaPOS - nexapos.cc\n"
             . 'Date: ' . gmdate('j M Y, H:i', (isset($receipt['payments']) ? (int) strtotime($receipt['payments'][count($receipt['payments']) - 1]['at'] . ' UTC') : (int) strtotime($receipt['paid_at'] . ' UTC')) + 3 * 3600) . " (Kenya time)\nOrder: " . $order['number'] . "\n\n"
             . $lines . (self::deliveryLine($order) !== '' ? self::deliveryLine($order) . "\n" : '')
@@ -3414,7 +3436,8 @@ final class Store
                 'unit' => self::money((int) $i['unit_price_cents']), 'total' => self::money((int) $i['line_total_cents'])], $itemRows),
             'extra' => $extra, 'total' => self::money((int) $order['total_cents']), 'payments' => $payments,
             'paid' => self::money((int) $receipt['amount_cents']),
-            'left' => isset($receipt['payments']) && $receipt['balance_cents'] > 0 ? self::money((int) $receipt['balance_cents']) : null,
+            'left' => isset($receipt['payments']) && $receipt['balance_cents'] > 0 && $hidden === null ? self::money((int) $receipt['balance_cents']) : null,
+            'part_note' => $hidden,
             'deliver_to' => trim(implode("\n", array_filter([trim(self::notEmail((string) $order['delivery_name']) . ', ' . $order['delivery_phone'], ', '), trim($order['delivery_address'] . ', ' . $order['delivery_town'], ', ')]))),
             'note' => $ownerNote, 'follow_url' => $this->siteBase() . '/account/',
         ]);
@@ -3812,8 +3835,7 @@ final class Store
             }
             $note = ($delivered ? 'Bought before the online shop; recorded by NexaPOS.' : ($status === 'shipped' ? 'Ordered outside the online shop and on the way; recorded by NexaPOS.' : 'Ordered outside the online shop; recorded by NexaPOS.'))
                 . (self::line($body['note'] ?? '', 300) !== '' ? ' ' . self::line($body['note'], 300) : '')
-                . ($paidPart === null ? '' : ' Paid ' . self::money($paidPart) . ' (' . $paidMethod . ($paidReference !== '' ? ' ' . $paidReference : '') . ') of '
-                    . self::money($total) . '. Left to pay: ' . self::money($total - $paidPart) . ' - an invoice for it will be sent.');
+                . ($paidPart === null ? '' : ' Partial payment: ' . self::money($paidPart) . ' (' . $paidMethod . ($paidReference !== '' ? ' ' . $paidReference : '') . '). An invoice for the balance will be sent.');
             $this->pdo->prepare('INSERT INTO store_order_events (order_id, status, label, note, by_owner, created_at) VALUES (?, ?, ?, ?, 1, ?)')->execute([$orderId, $status, $statusLabel, $note, $at]);
             $this->pdo->commit();
         } catch (\Throwable $e) {
@@ -3868,8 +3890,7 @@ final class Store
         $note = self::text($body['note'] ?? '', 500);
         $this->pdo->prepare('UPDATE store_orders SET invoice_cents = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$amount, $order['id']]);
         $order = $this->orderById((int) $order['id']);
-        $this->event((int) $order['id'], (string) $order['status'], 'Invoice sent: ' . self::money($amount) . ' to pay'
-            . ($amount < $balance ? ' (' . self::money($balance) . ' is left in all).' : ' (the balance).') . ($note !== '' ? ' ' . $note : ''), true, $order['status_label'] ?? null);
+        $this->event((int) $order['id'], (string) $order['status'], 'Invoice sent: ' . self::money($amount) . ' to pay.' . ($note !== '' ? ' ' . $note : ''), true, $order['status_label'] ?? null);
         if (($body['notify'] ?? true) !== false) {
             $this->sendBalanceInvoice($order, $note);
         }
@@ -3939,17 +3960,16 @@ final class Store
         $due = self::dueNow($order);
         $balance = self::balanceOf($order);
         $url = $this->siteBase() . '/account/';
+        // (owner 2026-12-29) the buyer sees what to pay now, never the balance left
         $text = 'INVOICE' . "\nOrder: " . $order['number'] . "\n\n"
-            . 'Order total: ' . self::money((int) $order['total_cents']) . "\n"
-            . 'Paid so far: ' . self::money(self::paidSoFar($order)) . " - thank you.\n"
-            . 'Left to pay: ' . self::money($balance) . "\n\n"
-            . 'To pay now: ' . self::money($due) . ($due < $balance ? ' (the rest, ' . self::money($balance - $due) . ', later)' : '')
+            . 'Paid so far: ' . self::money(self::paidSoFar($order)) . " - thank you.\n\n"
+            . 'To pay now: ' . self::money($due)
             . "\n\nPay it on your order with M-Pesa (you get the PIN prompt on your phone): " . $url
             . ($note !== '' ? "\n\n" . $note : '');
         $html = ShopReceiptMail::invoiceHtml([
             'order_number' => (string) $order['number'], 'customer' => $this->receiptCustomer($order),
             'title' => 'Your invoice', 'subtitle' => 'For the balance of your order. Thank you for what you paid already.',
-            'lines' => [['Order total', self::money((int) $order['total_cents']), false], ['Paid so far', self::money(self::paidSoFar($order)), true], ['Left to pay', self::money($balance), false]],
+            'lines' => [['Paid so far', self::money(self::paidSoFar($order)), true]],
             'to_pay' => self::money($due), 'details' => $note, 'details_label' => 'Note', 'pay_url' => $url, 'button' => 'Pay with M-Pesa',
             'hint' => 'Open your order and press Pay: you get the M-Pesa PIN prompt on your phone. Your receipt is updated when it is paid.',
         ]);

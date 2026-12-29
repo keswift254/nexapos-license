@@ -25,7 +25,9 @@ final class ShopReceiptMail
     public static function html(array $m): string
     {
         $e = static fn (string $v): string => htmlspecialchars($v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $part = $m['left'] !== null;
+        // (owner 2026-12-29) a recorded sale with an invoiced balance: PART PAID, but the balance itself is not shown
+        $partNote = $m['part_note'] ?? null;
+        $part = $m['left'] !== null || $partNote !== null;
         $badge = $part
             ? '<span style="display:inline-block;background:#fef3c7;color:#92400e;font-size:12px;font-weight:700;letter-spacing:1px;padding:4px 10px;border-radius:999px;">PART PAID</span>'
             : '<span style="display:inline-block;background:#dcfce7;color:#166534;font-size:12px;font-weight:700;letter-spacing:1px;padding:4px 10px;border-radius:999px;">PAID</span>';
@@ -60,7 +62,9 @@ final class ShopReceiptMail
         }
         $pay .= '<tr><td style="padding:6px 6px 2px 0;color:#14141f;font-size:14px;font-weight:700;">' . ($part ? 'Paid so far' : 'Paid') . '</td>'
             . '<td style="padding:6px 0 2px;color:#166534;font-size:14px;font-weight:700;text-align:right;white-space:nowrap;">' . $e($m['paid']) . '</td></tr>';
-        if ($part) {
+        if ($partNote !== null) {
+            $pay .= '<tr><td colspan="2" style="padding:4px 0 2px;color:#92400e;font-size:13px;font-weight:700;">' . $e($partNote) . '</td></tr>';
+        } elseif ($part) {
             $pay .= '<tr><td style="padding:2px 6px 2px 0;color:#92400e;font-size:14px;font-weight:700;">Left to pay</td>'
                 . '<td style="padding:2px 0;color:#92400e;font-size:14px;font-weight:700;text-align:right;white-space:nowrap;">' . $e((string) $m['left']) . '</td></tr>';
         }
@@ -72,7 +76,7 @@ final class ShopReceiptMail
             ? '<div style="margin:16px 0 0;color:#3b3b52;font-size:13px;line-height:1.5;"><b style="color:#14141f;">Deliver to</b><br>' . nl2br($e($m['deliver_to'])) . '</div>'
             : '';
         $title = $part ? 'Payment received - thank you!' : 'Thank you for your order!';
-        $lead = $part ? 'We received your payment. What is paid and what is left are below.' : 'Your payment was received. Here is your receipt.';
+        $lead = $partNote !== null ? 'We received your payment. ' . $partNote : ($part ? 'We received your payment. What is paid and what is left are below.' : 'Your payment was received. Here is your receipt.');
         $href = $e($m['follow_url']);
         $whatsapp = $e(Receipt::WHATSAPP_URL);
 
