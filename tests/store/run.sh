@@ -872,7 +872,7 @@ echo "--- the sales already recorded before this change get it once (the column 
 sql "UPDATE $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id SET i.auto_review_done = 1 WHERE o.number = '$NCL'"
 ONLINE_DONE=$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.auto_review_done = 1")
 sql "ALTER TABLE $DB.store_order_items DROP COLUMN review_clock_at"
-rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v17_*
+rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v18_*
 aget store_admin_reviews >/dev/null
 check "the column comes back" "$(sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$DB' AND table_name = 'store_order_items' AND column_name = 'review_clock_at'")" "1"
 check "...a recorded sale counts its 5 days from today" "$(sql "SELECT CONCAT(i.auto_review_done, ':', i.review_clock_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.number = '$NCL'")" "0:1"
@@ -880,7 +880,7 @@ check "...shop orders are not touched" "$(sql "SELECT COUNT(*) FROM $DB.store_or
 check "...nor their clock" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items i JOIN $DB.store_orders o ON o.id = i.order_id WHERE o.payment_method <> 'manual' AND i.review_clock_at IS NOT NULL")" "0"
 echo "--- a hand-recorded order still on the way, with no account yet (2026-12-20)"
 SENT=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
-r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "delivered or on the way"
+r=$(apost store_admin_record_past_sale "{\"status\":\"lost\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "an unknown place for the order: refused" "$r" "on the way or delivered"
 r=$(apost store_admin_record_past_sale "{\"status\":\"shipped\",\"delivered_on\":\"$FUTURE\",\"items\":$PITEMS}"); check "a sent day still to come: refused" "$r" "the day it was sent"
 r=$(apost store_admin_record_past_sale "{\"email\":\"half@\",\"status\":\"shipped\",\"delivered_on\":\"$SENT\",\"items\":$PITEMS}"); check "a typed but broken email: refused" "$r" "leave it empty"
 STOCK_W=$(stock_of $PH)
@@ -1404,6 +1404,117 @@ echo "$(SIGN_BODY $AG2 'Wanjiru Kamau' "$INK")" > /tmp/store_sig.json
 r=$(curl -s -X POST "$LI?action=store_sign_agreement" -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" --data-binary @/tmp/store_sig.json); check "a server that cannot draw pictures still takes a PNG signature" "$(jget "$r" agreement.signed)" "true"
 rm -f /tmp/store_sig.json
 kill_port $GD_PORT; rm -f /tmp/store_big.json /tmp/store_small.jpg
+
+echo "=== (owner 2026-12-29) a sale recorded with only part paid: the balance is invoiced by the owner ==="
+apost store_admin_save_daraja '{"enabled":true,"qr_enabled":false}' >/dev/null
+r=$(apost store_admin_save_product '{"name":"Balance phone","price_cents":3900000,"stock":4,"category":"Phones"}'); PBL=$(jget "$r" id)
+BSTOCK=$(stock_of $PBL)
+BITEMS="[{\"product_id\":$PBL,\"details\":\"512GB\",\"quantity\":1,\"price_cents\":3900000}]"
+BDAY=$("$PHP" -r 'echo gmdate("Y-m-d", time() - 2 * 86400);')
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":3900000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "paid as much as the total: refused (that is paid in full)" "$r" "less than the total (KSh 39,000)"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":50,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "paid less than KSh 1: refused" "$r" "at least KSh 1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":\"1500000\",\"paid_method\":\"Cash\",\"items\":$BITEMS}"); check "an amount as text: refused" "$r" "at least KSh 1"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.buyer@example.com\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1500000,\"paid_method\":\"Gold\",\"items\":$BITEMS}"); check "an unknown way of paying: refused" "$r" "Choose how they paid"
+check "...nothing saved by the refusals" "$(sql "SELECT COUNT(*) FROM $DB.store_order_items WHERE product_id = $PBL")" "0"
+r=$(apost store_admin_record_past_sale "{\"email\":\"Balance.Buyer@example.com\",\"name\":\"Mary Wambui\",\"phone\":\"0722000999\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1500000,\"paid_method\":\"M-Pesa\",\"paid_reference\":\"TBL1PAID01\",\"items\":$BITEMS}")
+NB=$(jget "$r" order.number); check "a sale with only part paid is saved" "$(jget "$r" order.status)" "delivered"
+check "...KSh 15,000 paid" "$(jget "$r" order.paid_cents)" "1500000"; check "...KSh 24,000 left" "$(jget "$r" order.balance_cents)" "2400000"
+check "...the balance is invoiced by the owner, none sent yet" "$(jget "$r" order.invoice.amount_cents)" "0"
+check "...nothing due until then" "$(jget "$r" order.due_now_cents)" "0"
+check "...not counted as fully paid" "$(sql "SELECT IFNULL(paid_at,'none') FROM $DB.store_orders WHERE number='$NB'")" "none"
+check "...the payment is on the order, recorded by the owner, on the sale's day" "$(sql "SELECT CONCAT(amount_cents, '/', method, '/', reference, '/', p.by_owner, '/', DATE(p.created_at)) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NB'")" "1500000/M-Pesa/TBL1PAID01/1/$BDAY"
+check "...the stock is not touched" "$(stock_of $PBL)" "$BSTOCK"
+check "...the owner's update says what is left" "$(jget "$r" order.history.0.note)" "Paid KSh 15,000 (M-Pesa TBL1PAID01) of KSh 39,000. Left to pay: KSh 24,000 - an invoice for it will be sent."
+check "...the owner's list shows the balance" "$(jget "$(aget store_admin_orders "status=balance")" orders.0.number)" "$NB"
+M=$(mail_last balance.buyer@example.com); check "the buyer is emailed (review invitation)" "$(jget "$M" subject)" "How is your Balance phone"
+check "...told what is paid and left" "$(jget "$M" text)" "Paid so far: KSh 15,000 of KSh 39,000. Left to pay: KSh 24,000."
+check "...and that the invoice comes" "$(jget "$M" text)" "We will send you an invoice for the balance soon"
+BB="browserB-$TS-abcdefgh"
+post store_sign_in_code "{\"email\":\"balance.buyer@example.com\",\"browser_id\":\"$BB\"}" >/dev/null
+TOKEN=$(jget "$(post store_sign_in "{\"email\":\"balance.buyer@example.com\",\"browser_id\":\"$BB\",\"code\":\"$(ecode balance.buyer@example.com)\"}")" token)
+check "the buyer signs in" "${#TOKEN}" "64"
+check "...sees the order, delivered" "$(part_info $NB status)" "delivered"
+check "...with its updates" "$(part_info $NB history)" "Left to pay: KSh 24,000"
+check "...the part payment and balance" "$(part_info $NB paid_cents)/$(part_info $NB balance_cents)" "1500000/2400000"
+check "...no invoice yet" "$(part_info $NB invoice.amount_cents)" "0"
+check "...a receipt for the part paid" "$(part_info $NB receipt.balance_cents)" "2400000"
+check "...cannot pay before the invoice (no prompt, no till box, no Paystack)" "$(part_info $NB can_prompt_mpesa)/$(part_info $NB can_pay_mpesa)/$(part_info $NB can_pay_online)" "false/false/false"
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NB\",\"phone\":\"0722000999\"}"); check "...a prompt is refused" "$r" "not waiting for a payment"
+check "...it is still reviewable (it was delivered)" "$(cget store_my_orders)" "\"product_id\":$PBL"
+r=$(apost store_admin_update_order "{\"number\":\"$NB\",\"status\":\"delivered\",\"parts\":[2000000,1900000]}"); check "the owner cannot split its balance into parts" "$r" "paid by invoice"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NQ2\",\"amount_cents\":100000}"); check "an invoice for an order paid in parts the usual way: refused" "$r" "recorded with only part paid"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":2400100}"); check "an invoice for more than the balance: refused" "$r" "from KSh 1 to the balance (KSh 24,000)"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1000050}"); check "an invoice in part shillings: refused" "$r" "whole shillings"
+r=$(curl -s -X POST "$LI?action=store_admin_send_invoice" -H "Content-Type: application/json" -d "{\"number\":\"$NB\",\"amount_cents\":1000000}"); check "sending an invoice needs the admin secret" "$r" "admin secret"
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1000000,\"note\":\"Second payment for the phone.\"}")
+check "the owner sends an invoice for KSh 10,000" "$(jget "$r" order.invoice.amount_cents)" "1000000"; check "...due now" "$(jget "$r" order.due_now_cents)" "1000000"
+check "...the order stays delivered" "$(jget "$r" order.status)" "delivered"
+M=$(mail_last balance.buyer@example.com); check "the buyer gets the invoice" "$(jget "$M" subject)" "Invoice: NexaPOS order $NB (KSh 10,000 to pay)"
+check "...what is left in all" "$(jget "$M" text)" "Left to pay: KSh 24,000"; check "...the rest later" "$(jget "$M" text)" "(the rest, KSh 14,000, later)"
+check "...the HTML invoice" "$(jget "$M" html)" ">Pay with M-Pesa</a>"; check "...with the owner's note" "$(jget "$M" html)" "Second payment for the phone."
+check "...titled for the balance" "$(jget "$M" html)" "Your invoice"
+check "the buyer's order shows the invoice" "$(part_info $NB invoice.amount_cents)" "1000000"
+check "...the prompt is offered" "$(part_info $NB can_prompt_mpesa)" "true"
+check "...the update says so" "$(part_info $NB history)" "Invoice sent: KSh 10,000 to pay (KSh 24,000 is left in all). Second payment for the phone."
+r=$(cpost store_mpesa_prompt "{\"number\":\"$NB\",\"phone\":\"0722000999\"}"); check "the buyer asks for the M-Pesa prompt" "$(jget "$r" success)" "true"
+check "...for the invoice (KSh 10,000)" "$(da_last body.Amount)" "10000"
+CB1=$(da_last checkout); da_set "$CB1" paid
+PN="{\"Body\":{\"stkCallback\":{\"MerchantRequestID\":\"m\",\"CheckoutRequestID\":\"$CB1\",\"ResultCode\":0,\"ResultDesc\":\"ok\",\"CallbackMetadata\":{\"Item\":[{\"Name\":\"Amount\",\"Value\":10000},{\"Name\":\"MpesaReceiptNumber\",\"Value\":\"TBL2INVO02\"}]}}}}"
+curl -s -X POST "$LI?action=store_pay_notice&k=$NK" -H "Content-Type: application/json" -d "$PN" >/dev/null
+check "the invoice is paid: KSh 25,000 paid in all" "$(sql "SELECT paid_cents FROM $DB.store_orders WHERE number='$NB'")" "2500000"
+check "...the invoice is closed" "$(sql "SELECT IFNULL(invoice_cents,'none') FROM $DB.store_orders WHERE number='$NB'")" "none"
+check "...still delivered" "$(status_of $NB)" "delivered"
+check "...nothing due until the next invoice" "$(part_info $NB invoice.amount_cents)/$(part_info $NB can_prompt_mpesa)" "0/false"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "the buyer gets the receipt" "$M" "Payment 2: KSh 10,000 by M-Pesa (TBL2INVO02)"
+check "...with the first payment" "$M" "Payment 1: KSh 15,000 by M-Pesa (TBL1PAID01)"; check "...and what is left" "$M" "Left to pay: KSh 14,000"
+check "the owner's update says no invoice is open" "$(sql "SELECT note FROM $DB.store_order_events e JOIN $DB.store_orders o ON o.id = e.order_id WHERE o.number='$NB' ORDER BY e.id DESC LIMIT 1")" "No invoice open: send one for the balance when it is due."
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":1400000,\"notify\":false}"); check "the owner invoices the rest" "$(jget "$r" order.invoice.amount_cents)" "1400000"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":1400100,\"method\":\"Cash\"}"); check "a payment of more than the balance: refused" "$r" "up to what is left (KSh 14,000)"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Gold\"}"); check "a payment with an unknown way of paying: refused" "$r" "Choose how they paid"
+r=$(curl -s -X POST "$LI?action=store_admin_record_payment" -H "Content-Type: application/json" -d "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\"}"); check "recording a payment needs the admin secret" "$r" "admin secret"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\",\"reference\":\"RCPT-7\"}")
+check "the owner records KSh 4,000 cash" "$(jget "$r" order.paid_cents)" "2900000"; check "...taken off the open invoice" "$(jget "$r" order.invoice.amount_cents)" "1000000"
+check "...recorded by the owner" "$(sql "SELECT CONCAT(method, '/', by_owner) FROM $DB.store_order_payments p JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.number='$NB' ORDER BY p.id DESC LIMIT 1")" "Cash/1"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "...the buyer gets the receipt" "$M" "Payment 3: KSh 4,000 by Cash (RCPT-7)"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":400000,\"method\":\"Cash\",\"reference\":\"RCPT-7\"}"); check "the same reference twice: refused" "$r" "already recorded on this order"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":1000000,\"method\":\"Bank transfer\",\"reference\":\"FT2612\"}")
+check "the rest is recorded: fully paid" "$(jget "$r" order.balance_cents)" "0"; check "...no invoice left" "$(jget "$r" order.invoice.amount_cents)" "0"
+check "...counted as fully paid now" "$(sql "SELECT paid_at IS NOT NULL FROM $DB.store_orders WHERE number='$NB'")" "1"
+check "...still delivered" "$(status_of $NB)" "delivered"
+M=$(jget "$(mail_last balance.buyer@example.com)" text); check "...the receipt says fully paid" "$M" "Fully paid - thank you."
+check_not "...gone from the owner's balances" "$(aget store_admin_orders "status=balance")" "\"number\":\"$NB\""
+r=$(apost store_admin_send_invoice "{\"number\":\"$NB\",\"amount_cents\":100000}"); check "no invoice once nothing is left" "$r" "Nothing is left to pay"
+r=$(apost store_admin_record_payment "{\"number\":\"$NB\",\"amount_cents\":100000,\"method\":\"Cash\"}"); check "...nor a payment" "$r" "Nothing is left to pay"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NB\"}"); check "a sale paid through the shop (the prompt) cannot be deleted" "$r" "has a payment"
+echo "--- on the way, and with no account yet"
+r=$(apost store_admin_record_past_sale "{\"email\":\"balance.onway@example.com\",\"status\":\"shipped\",\"delivered_on\":\"$BDAY\",\"paid_cents\":900000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NBW=$(jget "$r" order.number)
+check "a sale on the way with a balance" "$(jget "$r" order.status)/$(jget "$r" order.balance_cents)" "shipped/3000000"
+M=$(jget "$(mail_last balance.onway@example.com)" text); check "...the on-the-way email says what is left" "$M" "Left to pay: KSh 30,000. We will send you an invoice for the balance soon"
+r=$(apost store_admin_update_order "{\"number\":\"$NBW\",\"status\":\"delivered\",\"note\":\"Delivered by rider.\"}"); check "marked delivered with the balance open" "$(jget "$r" order.status)" "delivered"
+M=$(mail_last balance.onway@example.com); check "...the buyer gets the delivered (review) email" "$(jget "$M" subject)" "Your NexaPOS order $NBW was delivered"
+check "...which says what is left" "$(jget "$M" text)" "Left to pay: KSh 30,000."
+r=$(apost store_admin_record_past_sale "{\"delivered_on\":\"$BDAY\",\"invite\":false,\"paid_cents\":500000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NBN=$(jget "$r" order.number)
+r=$(apost store_admin_send_invoice "{\"number\":\"$NBN\",\"amount_cents\":100000}"); check "no invoice for a sale on no account" "$r" "on no account yet"
+r=$(apost store_admin_delete_recorded_sale "{\"number\":\"$NBN\"}"); check "a sale recorded by mistake with only the owner's payment can be deleted" "$(jget "$r" success)" "true"
+check "...its payment goes with it" "$(sql "SELECT COUNT(*) FROM $DB.store_order_payments p LEFT JOIN $DB.store_orders o ON o.id = p.order_id WHERE o.id IS NULL")" "0"
+echo "--- (owner 2026-12-29) any stage when recording, with the owner's own words"
+r=$(apost store_admin_record_past_sale "{\"status\":\"paid\",\"delivered_on\":\"$FUTURE\",\"items\":$BITEMS}"); check "a sale day still to come: refused" "$r" "the day it was sold"
+r=$(apost store_admin_record_past_sale "{\"email\":\"stage.buyer@example.com\",\"status\":\"processing\",\"status_label\":\"Waiting for stock from Dubai\",\"delivered_on\":\"$BDAY\",\"paid_cents\":1000000,\"paid_method\":\"Cash\",\"items\":$BITEMS}"); NST=$(jget "$r" order.number)
+check "a sale recorded in preparation" "$(jget "$r" order.status)" "processing"
+check "...with the owner's own words" "$(jget "$r" order.status_words)" "Waiting for stock from Dubai"; check "...on its first update too" "$(jget "$r" order.history.0.status_words)" "Waiting for stock from Dubai"
+check "...not called on the way" "$(jget "$r" order.history.0.note)" "Ordered outside the online shop; recorded by NexaPOS."
+M=$(mail_last stage.buyer@example.com); check "...the buyer is emailed with those words" "$(jget "$M" subject)" "Your NexaPOS order $NST: Waiting for stock from Dubai"
+check "...the status and day in the email" "$(jget "$M" text)" "Status: Waiting for stock from Dubai"; check "...and the balance" "$(jget "$M" text)" "Left to pay: KSh 29,000."
+r=$(apost store_admin_update_order "{\"number\":\"$NST\",\"status\":\"shipped\",\"notify\":false}"); check "moved on later like any order (the own words go)" "$(jget "$r" order.status)/$(jget "$r" order.status_words)" "shipped/On the way"
+r=$(apost store_admin_record_past_sale "{\"status\":\"paid\",\"delivered_on\":\"$BDAY\",\"invite\":false,\"items\":$BITEMS}"); check "a sale recorded as paid (not prepared yet)" "$(jget "$r" order.status)/$(jget "$r" order.status_words)" "paid/Paid"
+r=$(apost store_admin_record_past_sale "{\"status\":\"cancelled\",\"delivered_on\":\"$BDAY\",\"items\":$BITEMS}"); check "a cancelled sale cannot be recorded" "$r" "Choose where the order is now"
+echo "--- the columns are added on the live server"
+sql "ALTER TABLE $DB.store_orders DROP COLUMN by_invoice, DROP COLUMN invoice_cents; ALTER TABLE $DB.store_order_payments DROP COLUMN by_owner"
+rm -f "$("$PHP" -r 'echo sys_get_temp_dir();')"/nexapos_license_store_tables_v18_*
+aget store_admin_overview >/dev/null
+check "the columns come back" "$(sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$DB' AND ((table_name = 'store_orders' AND column_name IN ('by_invoice', 'invoice_cents')) OR (table_name = 'store_order_payments' AND column_name = 'by_owner'))")" "3"
+check "...orders from before are not invoiced ones" "$(sql "SELECT COUNT(*) FROM $DB.store_orders WHERE by_invoice <> 0 OR invoice_cents IS NOT NULL")" "0"
+TOKEN=$OLD_TOKEN
 
 echo
 echo "Shop tests: $PASS passed, $FAIL failed"

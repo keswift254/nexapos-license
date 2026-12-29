@@ -178,6 +178,8 @@ function fillOrderFilter() {
   select.appendChild(el('option', { value: '', text: 'All orders' }));
   // (owner 2026-12-21) sales recorded by hand are saved as delivered, so "Open orders" never shows them
   select.appendChild(el('option', { value: 'manual', text: 'Recorded by you (sales outside the shop)' }));
+  // (owner 2026-12-29) orders with something left to pay: paid in parts, or recorded with only part paid
+  select.appendChild(el('option', { value: 'balance', text: 'With a balance left to pay' }));
   for (const s of STATUS_ORDER) select.appendChild(el('option', { value: s, text: STATUS_LABEL[s] }));
   const status = document.getElementById('orderStatus');
   for (const s of STATUS_ORDER) status.appendChild(el('option', { value: s, text: STATUS_LABEL[s] }));
@@ -198,13 +200,20 @@ async function loadOrders() {
       el('td', {}, [el('strong', { text: o.number }), el('div', { class: 'muted small', text: when(o.created_at) })]),
       el('td', {}, [el('div', { text: o.customer.name || o.delivery.name }), el('div', { class: 'muted small', text: o.has_account === false ? 'No account yet' : o.customer.email })]),
       el('td', { class: 'hide-small', text: items }),
-      el('td', {}, [el('div', { text: money(o.total_cents) }), o.parts ? el('div', { class: 'muted small', text: o.balance_cents > 0 ? 'In parts · ' + money(o.paid_cents) + ' paid' : 'In parts · fully paid' }) : null]),
+      el('td', {}, [el('div', { text: money(o.total_cents) }), o.parts ? el('div', { class: 'muted small', text: balanceWords(o) }) : null]),
       el('td', {}, [pill(o.status, o.status_label || undefined), el('div', { class: 'muted small', text: o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'Recorded by hand' : 'Request') }),
         copies[o.number] ? el('div', { class: 'small', style: 'color:var(--danger)', text: 'Copy of ' + copies[o.number] + '?' }) : null]),
     ]));
   }
   list.appendChild(el('table', {}, [el('thead', {}, [el('tr', {}, ['Order', 'Customer', 'Items', 'Total', 'Status'].map((h, i) => el('th', { class: i === 2 ? 'hide-small' : null, text: h })))]), body]));
   list._orders = data.orders;
+}
+
+/** Under the total in the orders list: paid in parts, or (owner 2026-12-29) a recorded sale's invoiced balance. */
+function balanceWords(o) {
+  if (o.balance_cents <= 0) return o.invoice ? 'Fully paid' : 'In parts · fully paid';
+  if (o.invoice) return money(o.balance_cents) + ' left · ' + (o.invoice.amount_cents > 0 ? 'invoice of ' + money(o.invoice.amount_cents) + ' sent' : 'invoice not sent yet');
+  return 'In parts · ' + money(o.paid_cents) + ' paid';
 }
 
 function openOrder(number) {
@@ -221,7 +230,7 @@ function drawOrder(o) {
   currentOrder = o;
   document.getElementById('orderTitle').textContent = 'Order ' + o.number;
   const box = clear(document.getElementById('orderBody'));
-  box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: (o.payment === 'manual' ? 'Recorded by you (a sale outside the shop), dated ' : 'Placed ') + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? 'paid outside the shop' : 'Order request')) + (o.paid_at && o.payment !== 'manual' ? ' · paid ' + when(o.paid_at) : '') })]));
+  box.appendChild(el('p', {}, [pill(o.status, o.status_label || undefined), ' ', el('span', { class: 'muted small', text: (o.payment === 'manual' ? 'Recorded by you (a sale outside the shop), dated ' : 'Placed ') + when(o.created_at) + ' · ' + (o.payment === 'paystack' ? 'Paystack' : (o.payment === 'manual' ? (o.invoice ? 'part paid outside the shop' : 'paid outside the shop') : 'Order request')) + (o.paid_at && o.payment !== 'manual' ? ' · paid ' + when(o.paid_at) : '') })]));
   if (o.status === 'requested') box.appendChild(el('div', { class: 'warn-box', text: 'To confirm this request: choose "Confirmed - waiting for payment", write the payment details below and save. The customer gets them by email and on their account. Not selling it? Press "Cancel this request".' }));
   if (o.can_cancel) box.appendChild(el('div', { class: 'row', style: 'margin:4px 0 10px' }, [el('button', { type: 'button', class: 'danger', 'data-cancel-order': o.number, text: o.status === 'requested' ? 'Cancel this request' : 'Cancel this order' })]));
   if (o.payment === 'manual' || o.review_mail_at) box.appendChild(el('div', { class: 'muted small', style: 'margin-bottom:8px', text: reviewMailWords(o) }));
@@ -245,8 +254,9 @@ function drawOrder(o) {
   box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Total' }), el('strong', { text: money(o.total_cents) + (o.delivery_fee_pending ? ' + delivery' : '') })]));
   // (2026-12-21) paid in parts: each part, what is paid and what is left
   if (o.parts) {
-    box.appendChild(el('h2', { style: 'margin-top:16px', text: 'Paid in parts' }));
-    o.parts.list.forEach((p, i) => box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Part ' + (i + 1) + ': ' + money(p.amount_cents) }),
+    // (owner 2026-12-29) a recorded sale with a balance has no parts of its own: only what was paid and what is left
+    box.appendChild(el('h2', { style: 'margin-top:16px', text: o.invoice ? 'Payments' : 'Paid in parts' }));
+    if (!o.invoice) o.parts.list.forEach((p, i) => box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Part ' + (i + 1) + ': ' + money(p.amount_cents) }),
       el('strong', { text: p.paid_cents >= p.amount_cents ? 'paid' : (p.paid_cents > 0 ? money(p.paid_cents) + ' paid' : 'to pay') })])));
     box.appendChild(el('div', { class: 'line' }, [el('span', { text: 'Paid so far' }), el('strong', { text: money(o.paid_cents) })]));
     box.appendChild(el('div', { class: 'line' }, [el('strong', { text: 'Left to pay' }), el('strong', { text: money(o.balance_cents) })]));
@@ -295,11 +305,12 @@ function drawOrder(o) {
   document.getElementById('deliveryFeeBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.delivery_fee_pending && PAID.includes(o.status) && !o.parts));
   document.getElementById('orderDeliveryFee').value = o.delivery_fee_cents === null || o.delivery_fee_cents === undefined ? '' : String(o.delivery_fee_cents / 100);
   // (2026-12-21) paying in parts: set when confirming, changed while something is left to pay
-  document.getElementById('partsBox').hidden = !(['requested', 'awaiting_payment'].includes(o.status) || (o.parts && o.balance_cents > 0 && o.status !== 'cancelled'));
+  document.getElementById('partsBox').hidden = !!o.invoice || !(['requested', 'awaiting_payment'].includes(o.status) || (o.parts && o.balance_cents > 0 && o.status !== 'cancelled'));
   document.getElementById('partsOn').checked = !!o.parts;
   document.getElementById('partsOn').disabled = !!(o.parts && o.paid_cents > 0);
   document.getElementById('partsEditor').hidden = !o.parts;
   drawParts(o.parts ? o.parts.list.map((p) => p.amount_cents) : []);
+  drawBalance(o);
   showPaymentBox();
   const linkBox = document.getElementById('linkBox');
   linkBox.hidden = o.payment !== 'manual';
@@ -311,6 +322,74 @@ function drawOrder(o) {
   document.getElementById('linkBtn').textContent = noAccount ? 'Attach the order' : 'Move the sale';
   say('linkMsg', '', '');
   if (!linkBox.hidden) fillAccounts(document.getElementById('linkAccount'), 'Choose the account', o.has_account === false ? '' : (o.customer ? o.customer.email : ''));
+}
+
+// ---- (owner 2026-12-29) the balance: send an invoice, record a payment ---------------------------------------------------
+function drawBalance(o) {
+  const open = !!(o.parts && o.balance_cents > 0 && o.status !== 'cancelled');
+  document.getElementById('balanceBox').hidden = !open;
+  document.getElementById('invoiceForm').hidden = !o.invoice;
+  say('balanceMsg', '', '');
+  if (!open) return;
+  let text = 'Paid ' + money(o.paid_cents) + ' of ' + money(o.total_cents) + '. Left to pay: ' + money(o.balance_cents) + '.';
+  if (o.invoice) {
+    text += o.invoice.amount_cents > 0 ? ' Invoice open: ' + money(o.invoice.amount_cents) + ' - waiting for the buyer to pay it.' : ' No invoice sent yet: the buyer sees that one is coming.';
+    if (o.has_account === false) text += ' This sale is on no account yet: attach it to the buyer\'s account (above) before you send an invoice.';
+  }
+  document.getElementById('balanceState').textContent = text;
+  document.getElementById('invoiceAmount').value = o.invoice ? String((o.invoice.amount_cents > 0 ? o.invoice.amount_cents : o.balance_cents) / 100) : '';
+  document.getElementById('invoiceNote').value = '';
+  document.getElementById('payAmount').value = '';
+  document.getElementById('payMethod').value = 'Cash';
+  document.getElementById('payRef').value = '';
+}
+
+/** Shillings typed by the owner ("20,000", "KSh 4500.50") in cents; null when empty, false when not a number. */
+function typedCents(id) {
+  const text = document.getElementById(id).value.replace(/[,\s]/g, '').replace(/^ksh/i, '');
+  if (text === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return false;
+  return Math.round(Number(text) * 100);
+}
+
+async function afterBalance(data, button, done) {
+  button.disabled = false;
+  if (!data.success) { say('balanceMsg', 'err', data.message || 'It could not be saved.'); return; }
+  drawOrder(data.order);
+  say('balanceMsg', 'ok', done);
+  loadOrders();
+  if (document.getElementById('customerDialog').open) loadCustomerOrders();
+  refreshOverview();
+}
+
+async function sendInvoice() {
+  const o = currentOrder;
+  const amount = typedCents('invoiceAmount');
+  if (!amount) { say('balanceMsg', 'err', 'Write the amount to invoice in shillings, for example 20000.'); return; }
+  if (amount > o.balance_cents) { say('balanceMsg', 'err', 'That is more than what is left (' + money(o.balance_cents) + ').'); return; }
+  if (!confirm('Send ' + (o.customer && o.customer.email ? o.customer.email : 'the buyer') + ' an invoice for ' + money(amount) + ' on order ' + o.number + '?'
+    + (o.invoice && o.invoice.amount_cents > 0 ? '\n\nIt replaces the open invoice of ' + money(o.invoice.amount_cents) + '.' : ''))) return;
+  const button = document.getElementById('invoiceBtn');
+  button.disabled = true;
+  say('balanceMsg', '', 'Sending...');
+  const data = await api('store_admin_send_invoice', { number: o.number, amount_cents: amount, note: document.getElementById('invoiceNote').value });
+  afterBalance(data, button, 'Invoice sent: the buyer was emailed and can pay ' + money(amount) + ' on their order.');
+}
+
+async function recordPayment() {
+  const o = currentOrder;
+  const amount = typedCents('payAmount');
+  if (!amount) { say('balanceMsg', 'err', 'Write the amount they paid in shillings, for example 5000.'); return; }
+  if (amount > o.balance_cents) { say('balanceMsg', 'err', 'That is more than what is left (' + money(o.balance_cents) + ').'); return; }
+  const method = document.getElementById('payMethod').value;
+  const reference = document.getElementById('payRef').value.trim();
+  if (!confirm('Record ' + money(amount) + ' received (' + method + (reference ? ' ' + reference : '') + ') on order ' + o.number + '?\n\nThe buyer gets the updated receipt by email. Only do this once you have the money.')) return;
+  const button = document.getElementById('payBtn');
+  button.disabled = true;
+  say('balanceMsg', '', 'Saving...');
+  const data = await api('store_admin_record_payment', { number: o.number, amount_cents: amount, method, reference });
+  const left = data.success ? data.order.balance_cents : 0;
+  afterBalance(data, button, 'Payment recorded. ' + (left > 0 ? money(left) + ' is still left.' : 'The order is fully paid.'));
 }
 
 // ---- customer accounts in pickers (past sales) -------------------------------------------------------------------------
@@ -1576,6 +1655,11 @@ async function openPastSale() {
   date.value = '';
   document.getElementById('pastInvite').checked = true;
   document.getElementById('pastStatus').value = 'delivered';
+  document.getElementById('pastStatusLabel').value = '';
+  document.getElementById('pastPaid').value = 'all';
+  for (const id of ['pastPaidAmount', 'pastPaidRef']) document.getElementById(id).value = '';
+  document.getElementById('pastPaidMethod').value = 'Cash';
+  pastPaidChanged();
   pastStatusChanged();
   clear(document.getElementById('pastItems'));
   document.getElementById('pastDialog').showModal();
@@ -1679,11 +1763,34 @@ async function addPastPhotos(row, files) {
 
 /** "Delivered" or "On the way": the date's label and the email the buyer gets follow the choice. */
 function pastStatusChanged() {
-  const onTheWay = document.getElementById('pastStatus').value === 'shipped';
-  document.getElementById('pastDateLabel').textContent = onTheWay ? 'Day you sent it' : 'Day it was delivered';
-  document.getElementById('pastInviteText').textContent = onTheWay
-    ? ' Email the buyer that it is on the way (only if you typed an email)'
-    : ' Email the buyer an invitation to review (only if you typed an email)';
+  const status = document.getElementById('pastStatus').value;
+  document.getElementById('pastDateLabel').textContent = status === 'delivered' ? 'Day it was delivered' : (status === 'shipped' ? 'Day you sent it' : 'Day of the sale');
+  document.getElementById('pastInviteText').textContent = status === 'delivered'
+    ? ' Email the buyer an invitation to review (only if you typed an email)'
+    : (status === 'shipped' ? ' Email the buyer that it is on the way (only if you typed an email)' : ' Email the buyer about the order (only if you typed an email)');
+}
+
+/** (owner 2026-12-29) paid only part: what they paid, and the balance it leaves */
+function pastTotal() {
+  let total = 0;
+  for (const row of document.getElementById('pastItems').children) {
+    const qty = Number(row.querySelector('.past-qty').value.trim());
+    const price = Number(row.querySelector('.past-price').value.replace(/[,\s]/g, '').replace(/^ksh/i, ''));
+    if (!(qty >= 1) || !(price >= 0)) return null;
+    total += Math.round(price * 100) * qty;
+  }
+  return total;
+}
+
+function pastPaidChanged() {
+  const part = document.getElementById('pastPaid').value === 'part';
+  document.getElementById('pastPartBox').hidden = !part;
+  const line = document.getElementById('pastBalance');
+  if (!part) { line.textContent = ''; return; }
+  const total = pastTotal();
+  const paid = typedCents('pastPaidAmount');
+  if (total === null || !paid) { line.textContent = total ? 'Total ' + money(total) + '.' : ''; return; }
+  line.textContent = paid >= total ? 'That is the whole total (' + money(total) + '): choose "Paid in full".' : 'Total ' + money(total) + ' · paid ' + money(paid) + ' · left to pay: ' + money(total - paid);
 }
 
 async function savePastSale() {
@@ -1697,9 +1804,16 @@ async function savePastSale() {
   }
   const body = {
     email: document.getElementById('pastEmail').value, name: document.getElementById('pastName').value, phone: document.getElementById('pastPhone').value,
-    status: document.getElementById('pastStatus').value,
+    status: document.getElementById('pastStatus').value, status_label: document.getElementById('pastStatusLabel').value,
     delivered_on: document.getElementById('pastDate').value, note: document.getElementById('pastNote').value, invite: document.getElementById('pastInvite').checked, items,
   };
+  if (document.getElementById('pastPaid').value === 'part') {
+    const paid = typedCents('pastPaidAmount');
+    if (!paid) { say('pastMsg', 'err', 'Write what they paid so far in shillings, for example 20000 (or choose "Paid in full").'); return; }
+    body.paid_cents = paid;
+    body.paid_method = document.getElementById('pastPaidMethod').value;
+    body.paid_reference = document.getElementById('pastPaidRef').value;
+  }
   const button = document.getElementById('pastSaveBtn');
   button.disabled = true;
   say('pastMsg', '', 'Saving...');
@@ -1716,8 +1830,9 @@ async function savePastSale() {
   await loadOrders();   // (it clears the orders message, so the note comes after)
   const emailed = body.invite && body.email.trim() !== '';
   say('ordersMsg', 'ok', 'Saved as order ' + data.order.number
+    + (body.paid_cents ? ' with ' + money(data.order.balance_cents) + ' left to pay (open it to send the invoice when it is due)' : '')
     + (body.email.trim() === '' ? ' - on no account yet: open it and attach it when the buyer has signed up.'
-      : (emailed ? (body.status === 'shipped' ? ' - the buyer was emailed that it is on the way.' : ' - the buyer was emailed an invitation to review.') : '.')));
+      : (emailed ? (body.status === 'delivered' ? ' - the buyer was emailed an invitation to review.' : (body.status === 'shipped' && !body.status_label.trim() ? ' - the buyer was emailed that it is on the way.' : ' - the buyer was emailed about the order.')) : '.')));
   refreshOverview();
 }
 
@@ -1982,6 +2097,11 @@ async function checkMpesa() {
   on('addPastItemBtn', 'click', function (event) { addPastItem(); });
   on('pastSaveBtn', 'click', function (event) { savePastSale(); });
   on('pastStatus', 'change', function (event) { pastStatusChanged(); });
+  on('pastPaid', 'change', function (event) { pastPaidChanged(); });
+  on('pastPartBox', 'input', function (event) { pastPaidChanged(); });
+  on('pastItems', 'input', function (event) { pastPaidChanged(); });
+  on('invoiceBtn', 'click', function (event) { sendInvoice(); });
+  on('payBtn', 'click', function (event) { recordPayment(); });
   on('addStorageBtn', 'click', function (event) { addOptionRow('storage'); });
   on('addRamBtn', 'click', function (event) { addOptionRow('ram'); });
   on('addVersionBtn', 'click', function (event) { addOptionRow('version'); });

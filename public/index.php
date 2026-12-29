@@ -1746,6 +1746,7 @@ if (str_starts_with($action, 'store_')) {
         'store_admin_daraja_qr_test' => 'POST', 'store_admin_delivery_fees' => 'GET', 'store_admin_save_delivery_fees' => 'POST',
         'store_admin_coupons' => 'GET', 'store_admin_send_coupon' => 'POST', 'store_admin_delete_coupon' => 'POST',
         'store_admin_signature' => 'GET', 'store_admin_save_signature' => 'POST', 'store_admin_agreement' => 'GET',
+        'store_admin_send_invoice' => 'POST', 'store_admin_record_payment' => 'POST',
     ];
     if (isset($adminActions[$action]) && $adminActions[$action] === $method) {
         requireAdmin($licenseConfig);
@@ -1765,6 +1766,8 @@ if (str_starts_with($action, 'store_')) {
             'store_admin_check_mpesa' => $store->adminCheckMpesa(),
             'store_admin_use_mpesa' => $store->adminUseMpesa($body),
             'store_admin_record_past_sale' => $store->adminRecordPastSale($body),
+            'store_admin_send_invoice' => $store->adminSendInvoice($body),
+            'store_admin_record_payment' => $store->adminRecordPayment($body),
             'store_admin_save_daraja' => $store->adminSaveDaraja($body),
             'store_admin_daraja_test' => $store->adminDarajaTest($body),
             'store_admin_daraja_test_check' => $store->adminDarajaTestCheck($body),

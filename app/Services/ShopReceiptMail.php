@@ -124,12 +124,21 @@ final class ShopReceiptMail
         $e = static fn (string $v): string => htmlspecialchars($v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $row = static fn (string $k, string $v, string $style = ''): string => '<tr><td style="padding:9px 6px 9px 0;border-bottom:1px solid #ececf4;color:#3b3b52;font-size:14px;' . $style . '">' . $k
             . '</td><td style="padding:9px 0;border-bottom:1px solid #ececf4;color:#14141f;font-size:14px;text-align:right;white-space:nowrap;' . $style . '">' . $v . '</td></tr>';
-        $rows = $row('Items (paid, thank you)', $e($m['items_paid']) . ' <span style="color:#166534;font-weight:700;">&#10003;</span>')
-            . $row($e($m['delivery_label']), $e($m['delivery']))
-            . '<tr><td style="padding:12px 6px 4px 0;color:#14141f;font-size:16px;font-weight:700;">To pay now</td><td style="padding:12px 0 4px;color:#92400e;font-size:18px;font-weight:700;text-align:right;white-space:nowrap;">' . $e($m['to_pay']) . '</td></tr>';
+        // (owner 2026-12-29) also the invoice for the balance of a sale: its own lines, title and button
+        $tick = ' <span style="color:#166534;font-weight:700;">&#10003;</span>';
+        $lines = $m['lines'] ?? [['Items (paid, thank you)', $m['items_paid'], true], [$m['delivery_label'], $m['delivery'], false]];
+        $rows = '';
+        foreach ($lines as [$label, $value, $paid]) {
+            $rows .= $row($e($label), $e($value) . ($paid ? $tick : ''));
+        }
+        $rows .= '<tr><td style="padding:12px 6px 4px 0;color:#14141f;font-size:16px;font-weight:700;">To pay now</td><td style="padding:12px 0 4px;color:#92400e;font-size:18px;font-weight:700;text-align:right;white-space:nowrap;">' . $e($m['to_pay']) . '</td></tr>';
         $details = $m['details'] !== ''
-            ? '<div style="background:#f7f7fb;border-radius:10px;padding:12px 14px;margin:16px 0 0;color:#3b3b52;font-size:14px;line-height:1.5;"><b style="color:#14141f;">Or pay with:</b><br>' . nl2br($e($m['details'])) . '</div>'
+            ? '<div style="background:#f7f7fb;border-radius:10px;padding:12px 14px;margin:16px 0 0;color:#3b3b52;font-size:14px;line-height:1.5;"><b style="color:#14141f;">' . $e($m['details_label'] ?? 'Or pay with') . ':</b><br>' . nl2br($e($m['details'])) . '</div>'
             : '';
+        $title = $e($m['title'] ?? 'Your delivery fee');
+        $subtitle = $e($m['subtitle'] ?? 'Your items are paid. Here is the invoice for the delivery.');
+        $button = $e($m['button'] ?? 'Pay the delivery fee');
+        $hint = $e($m['hint'] ?? 'Open your order and pay with M-Pesa; your receipt is updated when it is paid.');
         $href = $e($m['pay_url']);
         $whatsapp = $e(Receipt::WHATSAPP_URL);
         $customer = $m['customer'] !== '' ? '<tr><td style="padding:3px 0;color:#6b6b80;font-size:13px;width:34%;">Customer</td><td style="padding:3px 0;color:#14141f;font-size:13px;">' . $e($m['customer']) . '</td></tr>' : '';
@@ -139,8 +148,8 @@ final class ShopReceiptMail
           <div style="max-width: 520px; margin: 0 auto;">
             <div style="background: #4f46e5; padding: 24px 20px 20px; text-align: center; border-radius: 14px 14px 0 0;">
               <div style="width: 44px; height: 44px; background: #ffffff; border-radius: 12px; display: inline-block; color: #4f46e5; font-size: 20px; font-weight: 700; line-height: 44px; text-align: center; margin-bottom: 8px;">N</div>
-              <div style="color: #ffffff; font-size: 21px; font-weight: 700; line-height: 1.3;">Your delivery fee</div>
-              <div style="color: #c7d2fe; font-size: 14px; margin-top: 4px;">Your items are paid. Here is the invoice for the delivery.</div>
+              <div style="color: #ffffff; font-size: 21px; font-weight: 700; line-height: 1.3;">{$title}</div>
+              <div style="color: #c7d2fe; font-size: 14px; margin-top: 4px;">{$subtitle}</div>
             </div>
             <div style="background: #ffffff; padding: 22px 22px 24px; border-radius: 0 0 14px 14px; border: 1px solid #ececf4; border-top: 0;">
               <table role="presentation" style="width: 100%; border-collapse: collapse; margin: 0 0 6px;">
@@ -155,9 +164,9 @@ final class ShopReceiptMail
               </table>
               <table role="presentation" style="width: 100%; border-collapse: collapse;">{$rows}</table>
               <div style="text-align: center; margin: 20px 0 4px;">
-                <a href="{$href}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-size: 15px; font-weight: 700; padding: 12px 24px; border-radius: 10px;">Pay the delivery fee</a>
+                <a href="{$href}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-size: 15px; font-weight: 700; padding: 12px 24px; border-radius: 10px;">{$button}</a>
               </div>
-              <p style="margin: 8px 0 0; color: #6b6b80; font-size: 12px; text-align: center;">Open your order and pay with M-Pesa; your receipt is updated when it is paid.</p>
+              <p style="margin: 8px 0 0; color: #6b6b80; font-size: 12px; text-align: center;">{$hint}</p>
               {$details}
             </div>
             <p style="margin: 18px 0 0; color: #8a8aa0; font-size: 13px; line-height: 1.55; text-align: center;">Questions? Reply to this email or <a href="{$whatsapp}" style="color: #4f46e5;">message us on WhatsApp</a>.<br>NexaPOS &middot; nexapos.cc</p>
