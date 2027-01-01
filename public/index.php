@@ -679,6 +679,54 @@ if ($action === 'license_status' && $method === 'POST') {
     jsonResponse(['success' => true, 'checked_at' => gmdate('Y-m-d H:i:s'), 'devices' => $devices]);
 }
 
+/**
+ * The email a device's paid license was bought with, for the sync server (behind the admin secret, like
+ * license_status): a shop's main device that paid starts "Sign in on new devices" with that email (owner 2027-01-02:
+ * "Paid email, else ask"). proven: a code sent to that email was typed in once - when paying (EmailCheck) or when the
+ * license was restored (Recovery) - so the buyer really reads it. Only a license the device holds now, activated, not
+ * revoked, not ended and bought (not a free trial, not a key handed out by hand) has an email; other devices are left
+ * out of the answer.
+ */
+if ($action === 'license_paid_email' && $method === 'POST') {
+    requireAdmin($licenseConfig);
+    $asked = requestBody()['device_ids'] ?? null;
+    if (!is_array($asked) || count($asked) > 50) {
+        jsonResponse(['success' => false, 'message' => 'device_ids must be a list of at most 50 device ids.'], 422);
+    }
+    $ids = [];
+    foreach ($asked as $id) {
+        if (is_string($id) && ($id = trim($id)) !== '' && strlen($id) <= 64) {
+            $ids[$id] = true;
+        }
+    }
+    $ids = array_keys($ids);
+    $devices = [];
+    if ($ids !== []) {
+        Database::ensurePurchaseTable();
+        Database::ensureEmailCodeTable();
+        Database::ensureRecoveryTables();
+        $stmt = $pdo->prepare('SELECT k.device_id, LOWER(TRIM(p.email)) AS email
+            FROM license_keys k
+            JOIN license_purchases p ON p.license_code = k.code AND p.status = \'issued\'
+            WHERE k.activated_at IS NOT NULL AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP())
+              AND k.device_id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')
+            ORDER BY p.id DESC');
+        $stmt->execute($ids);
+        $proven = $pdo->prepare('SELECT (EXISTS (SELECT 1 FROM license_email_codes WHERE email = ? AND verified_at IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM license_restore_codes WHERE LOWER(email) = ? AND used = 1))');
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $id = (string) $row['device_id'];
+            $email = (string) $row['email'];
+            if (isset($devices[$id]) || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                continue; // the newest purchase counts
+            }
+            $proven->execute([$email, $email]);
+            $devices[$id] = ['email' => $email, 'proven' => (int) $proven->fetchColumn() === 1];
+        }
+    }
+    jsonResponse(['success' => true, 'devices' => (object) $devices]);
+}
+
 if ($action === 'list_licenses' && $method === 'GET') {
     requireAdmin($licenseConfig);
     $rows = $pdo->query('
