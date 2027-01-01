@@ -32,6 +32,11 @@ final class EmailCheck
     private const CODE_MINUTES = 15;
     private const MAX_ATTEMPTS = 5;
     private const CODES_PER_EMAIL_PER_HOUR = 3;
+    /**
+     * (security check 2026-12-30) A day's cap per email as well: 3 codes an hour at 5 tries each would otherwise allow about
+     * 360 guesses a day at one account's 4-digit code (3.6% a day); 10 codes a day is 50 guesses (0.5%).
+     */
+    private const CODES_PER_EMAIL_PER_DAY = 10;
     private const CODES_PER_DEVICE_PER_HOUR = 5;
     private const CODES_PER_IP_PER_HOUR = 10;
     /** How long a confirmed address stays confirmed on the device that confirmed it. */
@@ -67,6 +72,11 @@ final class EmailCheck
             || ($ip !== '' && $this->countSince('ip_address', $ip) >= self::CODES_PER_IP_PER_HOUR)
         ) {
             return [['success' => false, 'message' => 'Too many codes asked for. Wait a little while, then try again.'], 429];
+        }
+        if ($this->countSince('email', $email, 24) >= self::CODES_PER_EMAIL_PER_DAY) {
+            return [['success' => false, 'message' => $shopSignIn
+                ? 'Too many codes were asked for this email today. Sign in with your password if you have set one, or try again tomorrow.'
+                : 'Too many codes were asked for this email today. Try again tomorrow.'], 429];
         }
 
         $code = str_pad((string) random_int(0, 9999), 4, '0', STR_PAD_LEFT);
@@ -211,13 +221,13 @@ final class EmailCheck
         return [$deviceId, $email, null];
     }
 
-    private function countSince(string $column, string $value): int
+    private function countSince(string $column, string $value, int $hours = 1): int
     {
         // $column is one of three fixed names below, never caller input.
         if (!in_array($column, ['email', 'device_id', 'ip_address'], true)) {
             throw new \InvalidArgumentException('Unknown column.');
         }
-        $stmt = $this->pdo->prepare("SELECT COUNT(*) FROM license_email_codes WHERE $column = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)");
+        $stmt = $this->pdo->prepare("SELECT COUNT(*) FROM license_email_codes WHERE $column = ? AND created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL " . max(1, $hours) . ' HOUR)');
         $stmt->execute([$value]);
         return (int) $stmt->fetchColumn();
     }

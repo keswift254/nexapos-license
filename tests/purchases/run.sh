@@ -986,6 +986,20 @@ r=$(post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@examp
 check "a 3rd code in the hour is still sent" "$(jget "$r" success)" "true"
 r=$(post checkout_email_code "{\"device_id\":\"$EDEV2\",\"email\":\"second@example.com\"}")
 check "a 4th code in the hour is refused (3 per email per hour)" "$r" "Too many codes"
+# (security check 2026-12-30) and at most 10 codes a day per email: 9 earlier today still lets one more through, 10 do not
+EDEVD="dev-emailcheck-day-$TS"
+for i in 1 2 3 4 5 6 7 8 9; do sql "INSERT INTO $DB.license_email_codes (email, device_id, code_hash, created_at, expires_at) VALUES ('daily@example.com', 'dev-old-$i-$TS', REPEAT('0', 64), DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3 HOUR), DATE_SUB(UTC_TIMESTAMP(), INTERVAL 165 MINUTE));"; done
+r=$(post checkout_email_code "{\"device_id\":\"$EDEVD\",\"email\":\"daily@example.com\"}")
+check "the 10th code of the day for one email is still sent" "$(jget "$r" success)" "true"
+# (moved back and without an address, so the later checks' per-address and per-device limits see none of these)
+sql "UPDATE $DB.license_email_codes SET created_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR), ip_address = NULL WHERE email='daily@example.com';"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEVD\",\"email\":\"daily@example.com\"}")
+check "an 11th code in a day for one email is refused (10 per email per day)" "$r" "Too many codes were asked for this email today"
+check "...and it was not stored" "$(sql "SELECT COUNT(*) FROM $DB.license_email_codes WHERE email='daily@example.com';")" "10"
+sql "UPDATE $DB.license_email_codes SET created_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 25 HOUR) WHERE email='daily@example.com';"
+r=$(post checkout_email_code "{\"device_id\":\"$EDEVD\",\"email\":\"daily@example.com\"}")
+check "codes are sent again once the day has passed" "$(jget "$r" success)" "true"
+sql "UPDATE $DB.license_email_codes SET created_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 25 HOUR), ip_address = NULL WHERE email='daily@example.com';"
 
 EDEV3="dev-emailcheck3-$TS"
 post checkout_email_code "{\"device_id\":\"$EDEV3\",\"email\":\"late@example.com\"}" >/dev/null; LC=$(ecode late@example.com)
@@ -1106,6 +1120,8 @@ section "nothing else broke"
 issue=$(curl -s -X POST "$LI?action=issue" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"license_duration_days":30}')
 check "the vendor's manual issue still works" "$issue" '"success":true'
 check "health still works" "$(curl -s "$LI?action=health")" '"service":"nexapos_license"'
+# (security check 2026-12-30) and names no database host
+check "health names no database host" "$(curl -s "$LI?action=health" | grep -c db_host)" "0"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
