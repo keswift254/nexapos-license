@@ -950,6 +950,12 @@ EC1=$(ecode check@example.com)
 check "send: a 4-digit code is emailed" "${#EC1}" "4"
 check "send: the subject carries the code" "$(jget "$(mail_last check@example.com)" subject)" "$EC1"
 check "send: an HTML version is sent" "$(jget "$(mail_last check@example.com)" html)" "Confirm your email"
+EH=$(jget "$(mail_last check@example.com)" html)
+check "send: ...the glass look: a whole page with the code in its own tile" "$EH" ">$EC1</td>"
+check "send: ...a solid colour under the see-through card (Outlook)" "$EH" 'bgcolor="#181b38"'
+check "send: ...the blur only where the app can do it" "$EH" "@supports ((-webkit-backdrop-filter"
+check "send: ...the preview line carries the code" "$EH" "Your code is $EC1."
+check "send: ...the text version is unchanged" "$(jget "$(mail_last check@example.com)" text)" "Type it into NexaPOS to confirm this is your email, then you can pay."
 check_not "send: the response never carries the code" "$r" "\"$EC1\""
 check "DB: only a 64-character hash of the code is stored" "$(sql "SELECT LENGTH(code_hash), code_hash = '$EC1' FROM $DB.license_email_codes WHERE device_id='$EDEV';" | tr '\t' ' ')" "64 0"
 WRONG=$([ "$EC1" = "1111" ] && echo 2222 || echo 1111)
@@ -1061,6 +1067,10 @@ r=$(lead "$SEMAIL" "$BID" "$SC")
 check "register with the right code: registered" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/"
 check "DB: the lead is saved once" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "1"
 check "the welcome email is sent" "$(jget "$(mail_last "$SEMAIL")" subject)" "Welcome to NexaPOS"
+WH=$(jget "$(mail_last "$SEMAIL")" html)
+check "...in the glass look" "$WH" "Next steps"; check "...its button goes to nexapos.cc" "$WH" 'href="https://nexapos.cc/#get-started"'
+check "...the text too" "$(jget "$(mail_last "$SEMAIL")" text)" "https://nexapos.cc/#get-started"
+check_not "...never the old GitHub site" "$WH$(jget "$(mail_last "$SEMAIL")" text)" "keswift254.github.io"
 N=$(mail_count "$SEMAIL")
 r=$(lead "$SEMAIL" "$BID" "")
 check "register again in the same browser today (no code): just the downloads" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/true"

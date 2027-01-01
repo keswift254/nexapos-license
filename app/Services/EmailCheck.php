@@ -237,25 +237,18 @@ final class EmailCheck
         return hash_hmac('sha256', $email . '|' . $code, 'checkout-email:' . (string) ($this->config['admin_secret'] ?? ''));
     }
 
+    /** The code email in the glass look of nexapos.cc (GlassEmail; owner 2027-01-02). */
     private static function codeEmailHtml(string $code, bool $forWebsite = false, bool $shopSignIn = false): string
     {
-        $spaced = htmlspecialchars(implode(' ', str_split($code)), ENT_QUOTES);
-        $whatNext = $shopSignIn
-            ? 'Type this code on nexapos.cc to sign in to your NexaPOS account.'
-            : ($forWebsite
-                ? 'Type this code on nexapos.cc, then you get the NexaPOS download.'
-                : 'Type this code into NexaPOS, then you can pay for your license.');
-        $minutes = self::CODE_MINUTES;
-        return <<<HTML
-        <div style="font-family: -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; background: #f7f7fb; padding: 32px 16px;">
-          <div style="max-width: 460px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 32px 28px; text-align: center;">
-            <div style="width: 44px; height: 44px; background: #4f46e5; border-radius: 12px; color: #ffffff; font-size: 20px; font-weight: 700; line-height: 44px; margin: 0 auto 14px;">N</div>
-            <h1 style="font-size: 20px; color: #14141f; margin: 0 0 8px;">Confirm your email</h1>
-            <p style="color: #55556b; font-size: 15px; line-height: 1.5; margin: 0 0 20px;">$whatNext</p>
-            <div style="font-size: 34px; font-weight: 700; letter-spacing: 8px; color: #4f46e5; background: #f0efff; border-radius: 10px; padding: 14px 0; margin: 0 0 20px;">$spaced</div>
-            <p style="color: #999999; font-size: 12px; line-height: 1.5; margin: 0;">It works for {$minutes} minutes. If you did not ask for it, ignore this email - nothing happens unless the code is entered.</p>
-          </div>
-        </div>
-        HTML;
+        if ($shopSignIn) {
+            return GlassEmail::code($code, 'Sign in', 'Your sign-in code', 'Type this code on nexapos.cc to sign in to your NexaPOS account.', self::CODE_MINUTES);
+        }
+        return GlassEmail::code(
+            $code,
+            'Confirm email',
+            'Confirm your email',
+            $forWebsite ? 'Type this code on nexapos.cc, then you get the NexaPOS download.' : 'Type this code into NexaPOS, then you can pay for your license.',
+            self::CODE_MINUTES
+        );
     }
 }
