@@ -117,6 +117,7 @@ r=$(post store_sign_in_code "{\"email\":\"nope\",\"browser_id\":\"$BROWSER\"}");
 r=$(post store_sign_in_code "{\"email\":\"Buyer@Example.com\",\"browser_id\":\"$BROWSER\"}"); check "a code is sent" "$(jget "$r" success)" "true"
 C=$(ecode buyer@example.com); check "a 4-digit code arrived" "${#C}" "4"
 check "the email talks about signing in" "$(jget "$(mail_last buyer@example.com)" text)" "sign in to your NexaPOS account"
+SH=$(jget "$(mail_last buyer@example.com)" html); check "...the glass HTML says sign-in code" "$SH" "Your sign-in code"; check "...with the code in it" "$SH" ">$C</td>"
 WRONG=$(printf "%04d" $(( (10#$C + 1) % 10000 )))
 r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"$BROWSER\",\"code\":\"$WRONG\"}"); check "a wrong code: refused" "$r" "not right"
 r=$(post store_sign_in "{\"email\":\"buyer@example.com\",\"browser_id\":\"other-browser-$TS-xyz\"}"); check "another browser without a code: code needed" "$r" "email_code_required"
@@ -1115,6 +1116,7 @@ r=$(cpost store_change_password '{"password":"short"}'); check "a password needs
 r=$(cpost store_change_password '{"password":"first-pass-123"}'); check "the customer sets a password (none before: no current one asked)" "$(jget "$r" customer.has_password)" "true"
 check "...stored hashed" "$(sql "SELECT password_hash LIKE '\$2y\$%' FROM $DB.store_customers WHERE email='$SE'")" "1"
 check "...and an email says so" "$(jget "$(mail_last $SE)" subject)" "password was set"
+NH=$(jget "$(mail_last $SE)" html); check "...in the glass look" "$NH" ">Your password was set</h1>"; check "...with a button to the account" "$NH" 'href="https://nexapos.cc/account/"'
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"first-pass-123\"}"); check "email + password signs in" "$(jget "$r" success)" "true"; T2=$(jget "$r" token)
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"wrong-pass-123\"}"); check "a wrong password: refused" "$r" "email or password is wrong"
 r=$(post store_sign_in_password "{\"email\":\"nobody.here@example.com\",\"password\":\"wrong-pass-123\"}"); check "an unknown email: the same answer" "$r" "email or password is wrong"
@@ -1129,6 +1131,7 @@ r=$(cpost store_totp_enable '{"code":"000000"}'); check "a wrong code does not t
 r=$(cpost store_totp_enable "{\"code\":\"$(totp_now $KEY)\"}"); check "a right code turns it on" "$(jget "$r" customer.totp_on)" "true"
 BACKUP=$(jget "$r" backup_codes | "$PHP" -r '$c=json_decode(stream_get_contents(STDIN),true); echo count($c), " ", $c[0], " ", $c[1];')
 check "...with 8 backup codes" "$(echo $BACKUP | cut -d' ' -f1)" "8"; B1=$(echo $BACKUP | cut -d' ' -f2); B2=$(echo $BACKUP | cut -d' ' -f3)
+check "...an email says two-step sign-in is on (glass look)" "$(jget "$(mail_last $SE)" html)" ">Two-step sign-in is on</h1>"
 check "...kept hashed" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE' AND c.code_hash='$B1'")" "0"
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\"}"); check "now the password alone is not enough" "$(jget "$r" totp_required)" "true"
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"second-pass-123\",\"totp\":\"000000\"}"); check "...a wrong authenticator code: refused" "$r" "not right"
@@ -1140,6 +1143,7 @@ post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null;
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\"}"); check "the emailed code alone is not enough either" "$(jget "$r" totp_required)" "true"
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$EC\",\"totp\":\"$B1\"}"); check "...the emailed code (not spent by the first try) + a backup code signs in" "$(jget "$r" success)" "true"
 check "...a backup code use is emailed" "$(jget "$(mail_last $SE)" subject)" "backup code was used"
+check "...the glass email says how many are left" "$(jget "$(mail_last $SE)" html)" "7 left."
 r=$(cget store_me); check "...7 backup codes left" "$(jget "$r" customer.backup_codes_left)" "7"
 post store_sign_in_code "{\"email\":\"$SE\",\"browser_id\":\"$SB\"}" >/dev/null
 r=$(post store_sign_in "{\"email\":\"$SE\",\"browser_id\":\"$SB\",\"code\":\"$(ecode $SE)\",\"totp\":\"$B1\"}"); check "a backup code works once" "$r" "not right"
@@ -1163,6 +1167,7 @@ r=$(cpost store_totp_disable '{"code":"000000"}'); check "turning off needs a co
 check "...a wrong code counts as a wrong try of the account (security review 2026-12-25)" "$(sql "SELECT COUNT(*) FROM $DB.store_signin_tries WHERE email='$SE' AND ip=''")" "1"
 sql "UPDATE $DB.store_customers SET last_totp_step = 0 WHERE email='$SE'"
 r=$(cpost store_totp_disable "{\"code\":\"$(totp_now $KEY)\"}"); check "a right code turns it off" "$(jget "$r" customer.totp_on)" "false"
+check "...an email says it is off (glass look)" "$(jget "$(mail_last $SE)" html)" ">Two-step sign-in is off</h1>"
 check "...the backup codes are gone" "$(sql "SELECT COUNT(*) FROM $DB.store_customer_codes c JOIN $DB.store_customers u ON u.id=c.customer_id WHERE u.email='$SE'")" "0"
 r=$(post store_sign_in_password "{\"email\":\"$SE\",\"password\":\"third-pass-123\"}"); check "...the password alone works again" "$(jget "$r" success)" "true"
 echo "--- too many wrong tries"

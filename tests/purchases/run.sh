@@ -812,6 +812,38 @@ check "more than 500 at once is refused" "$r" "at most 500"
 r=$(curl -s -X POST "$LI?action=license_status" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d '{"device_ids":"nope"}')
 check "a non-list is refused" "$r" "must be a list"
 
+section "license_paid_email: the email a device's paid license was bought with (Sign in on new devices, 2027-01-02)"
+pe_key() { sql "INSERT INTO $DB.license_keys (code, expires_at, activated_at, device_id, valid_until, revoked) VALUES ('$1', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$2', $3, $4);"; }
+pe_buy() { sql "INSERT INTO $DB.license_purchases (reference, device_id, plan_id, months, amount_minor, email, status, license_code) VALUES ('ref-$1', '$2', 'm6', 6, 300000, '$3', '$4', '$1');"; }
+pe_key "PE-OK-$TS" "pe-ok-$TS" "NULL" 0;           pe_buy "PE-OK-$TS" "pe-ok-$TS" " Paid.Owner@Example.com " issued
+pe_key "PE-OLD-$TS" "pe-two-$TS" "NULL" 0;         pe_buy "PE-OLD-$TS" "pe-two-$TS" "old.email-$TS@example.com" issued
+pe_key "PE-NEW-$TS" "pe-two-$TS" "NULL" 0;         pe_buy "PE-NEW-$TS" "pe-two-$TS" "new.email-$TS@example.com" issued
+pe_key "PE-UNPROVEN-$TS" "pe-unproven-$TS" "NULL" 0; pe_buy "PE-UNPROVEN-$TS" "pe-unproven-$TS" "never.checked-$TS@example.com" issued
+pe_key "PE-RESTORED-$TS" "pe-restored-$TS" "'2037-01-01 00:00:00'" 0; pe_buy "PE-RESTORED-$TS" "pe-restored-$TS" "restored-$TS@example.com" issued
+pe_key "PE-ENDED-$TS" "pe-ended-$TS" "'2020-01-01 00:00:00'" 0; pe_buy "PE-ENDED-$TS" "pe-ended-$TS" "ended-$TS@example.com" issued
+pe_key "PE-REV-$TS" "pe-revoked-$TS" "NULL" 1;     pe_buy "PE-REV-$TS" "pe-revoked-$TS" "revoked-$TS@example.com" issued
+pe_key "PE-PEND-$TS" "pe-pending-$TS" "NULL" 0;    pe_buy "PE-PEND-$TS" "pe-pending-$TS" "pending-$TS@example.com" pending
+pe_key "PE-HAND-$TS" "pe-byhand-$TS" "NULL" 0
+sql "INSERT INTO $DB.license_keys (code, expires_at, device_id) VALUES ('PE-UNACT-$TS', UTC_TIMESTAMP(), 'pe-unact-$TS');"; pe_buy "PE-UNACT-$TS" "pe-unact-$TS" "unact-$TS@example.com" issued
+sql "INSERT INTO $DB.license_email_codes (email, device_id, code_hash, verified_at, expires_at) VALUES ('paid.owner@example.com', 'any-device', REPEAT('a',64), UTC_TIMESTAMP(), UTC_TIMESTAMP());"
+sql "INSERT INTO $DB.license_email_codes (email, device_id, code_hash, expires_at) VALUES ('never.checked-$TS@example.com', 'x', REPEAT('b',64), UTC_TIMESTAMP());"
+sql "INSERT INTO $DB.license_email_codes (email, device_id, code_hash, verified_at, expires_at) VALUES ('new.email-$TS@example.com', 'x', REPEAT('c',64), UTC_TIMESTAMP(), UTC_TIMESTAMP());"
+sql "INSERT INTO $DB.license_restore_codes (email, device_id, code_hash, used) VALUES ('Restored-$TS@Example.com', 'x', REPEAT('d',64), 1);"
+PASK="{\"device_ids\":[\"pe-ok-$TS\",\"pe-two-$TS\",\"pe-unproven-$TS\",\"pe-restored-$TS\",\"pe-ended-$TS\",\"pe-revoked-$TS\",\"pe-pending-$TS\",\"pe-byhand-$TS\",\"pe-unact-$TS\",\"pe-unknown-$TS\",\"\",7]}"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "Content-Type: application/json" -d "$PASK")
+check "license_paid_email: needs the admin secret" "$r" "Invalid or missing admin secret"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "$PASK")
+check "license_paid_email: answers" "$(jget "$r" success)" "true"
+check "a paid license: its email, lower-cased and trimmed, proven by a code typed when paying" "$(jget "$r" devices.pe-ok-$TS.email)/$(jget "$r" devices.pe-ok-$TS.proven)" "paid.owner@example.com/true"
+check "two purchases: the newest one's email" "$(jget "$r" devices.pe-two-$TS.email)/$(jget "$r" devices.pe-two-$TS.proven)" "new.email-$TS@example.com/true"
+check "a code sent but never typed in: not proven" "$(jget "$r" devices.pe-unproven-$TS.email)/$(jget "$r" devices.pe-unproven-$TS.proven)" "never.checked-$TS@example.com/false"
+check "proven by a restore code that was used" "$(jget "$r" devices.pe-restored-$TS.proven)" "true"
+check "only devices with a current bought license are in the answer" "$("$PHP" -r '$d=json_decode($argv[1],true)["devices"]; ksort($d); echo implode(",", array_map(fn($k)=>preg_replace("/-[0-9]+$/","",$k), array_keys($d)));' "$r")" "pe-ok,pe-restored,pe-two,pe-unproven"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":[\"pe-unknown-$TS\"]}")
+check "no such device: an empty answer (an object, not a list)" "$r" '"devices":{}'
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "X-Admin-Secret: $SECRET" -H "Content-Type: application/json" -d "{\"device_ids\":$("$PHP" -r 'echo json_encode(array_map(fn($i)=>"d$i", range(1,51)));')}")
+check "more than 50 at once is refused" "$r" "at most 50"
+
 section "free trial: a new device gets 3 hours, once"
 MKA=$("$PHP" -r 'echo hash("sha256", "machine-a-'$TS'");')
 MKB=$("$PHP" -r 'echo hash("sha256", "machine-b-'$TS'");')
@@ -950,6 +982,12 @@ EC1=$(ecode check@example.com)
 check "send: a 4-digit code is emailed" "${#EC1}" "4"
 check "send: the subject carries the code" "$(jget "$(mail_last check@example.com)" subject)" "$EC1"
 check "send: an HTML version is sent" "$(jget "$(mail_last check@example.com)" html)" "Confirm your email"
+EH=$(jget "$(mail_last check@example.com)" html)
+check "send: ...the glass look: a whole page with the code in its own tile" "$EH" ">$EC1</td>"
+check "send: ...a solid colour under the see-through card (Outlook)" "$EH" 'bgcolor="#181b38"'
+check "send: ...the blur only where the app can do it" "$EH" "@supports ((-webkit-backdrop-filter"
+check "send: ...the preview line carries the code" "$EH" "Your code is $EC1."
+check "send: ...the text version is unchanged" "$(jget "$(mail_last check@example.com)" text)" "Type it into NexaPOS to confirm this is your email, then you can pay."
 check_not "send: the response never carries the code" "$r" "\"$EC1\""
 check "DB: only a 64-character hash of the code is stored" "$(sql "SELECT LENGTH(code_hash), code_hash = '$EC1' FROM $DB.license_email_codes WHERE device_id='$EDEV';" | tr '\t' ' ')" "64 0"
 WRONG=$([ "$EC1" = "1111" ] && echo 2222 || echo 1111)
@@ -1061,6 +1099,10 @@ r=$(lead "$SEMAIL" "$BID" "$SC")
 check "register with the right code: registered" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/"
 check "DB: the lead is saved once" "$(sql "SELECT COUNT(*) FROM $DB.leads WHERE email='$SEMAIL';")" "1"
 check "the welcome email is sent" "$(jget "$(mail_last "$SEMAIL")" subject)" "Welcome to NexaPOS"
+WH=$(jget "$(mail_last "$SEMAIL")" html)
+check "...in the glass look" "$WH" "Next steps"; check "...its button goes to nexapos.cc" "$WH" 'href="https://nexapos.cc/#get-started"'
+check "...the text too" "$(jget "$(mail_last "$SEMAIL")" text)" "https://nexapos.cc/#get-started"
+check_not "...never the old GitHub site" "$WH$(jget "$(mail_last "$SEMAIL")" text)" "keswift254.github.io"
 N=$(mail_count "$SEMAIL")
 r=$(lead "$SEMAIL" "$BID" "")
 check "register again in the same browser today (no code): just the downloads" "$(jget "$r" success)/$(jget "$r" already_registered)" "true/true"

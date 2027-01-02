@@ -72,55 +72,7 @@ function requestBody(): array
  */
 function welcomeEmailHtml(string $name): string
 {
-    $safeName = htmlspecialchars($name, ENT_QUOTES);
-    $steps = [
-        'Download the app for your device',
-        "Install it and open it - you'll land on an activation screen",
-        'Choose a plan and pay in the app - card or M-Pesa, and it activates by itself',
-        "Prefer to pay another way? Message us and we'll send you a license key to enter",
-    ];
-    $stepsHtml = '';
-    foreach ($steps as $i => $step) {
-        $n = $i + 1;
-        $stepsHtml .= <<<HTML
-        <tr>
-          <td style="width: 26px; vertical-align: top; padding-bottom: 12px;">
-            <div style="width: 20px; height: 20px; background: #4f46e5; border-radius: 50%; color: #ffffff; font-size: 12px; font-weight: 700; line-height: 20px; text-align: center;">{$n}</div>
-          </td>
-          <td style="padding-left: 10px; padding-bottom: 12px; color: #14141f; font-size: 14px;">{$step}</td>
-        </tr>
-        HTML;
-    }
-
-    return <<<HTML
-    <div style="font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 480px; margin: 0 auto; background: #f7f7fb;">
-      <div style="background: #4f46e5; padding: 28px 20px; text-align: center; border-radius: 12px 12px 0 0;">
-        <div style="width: 44px; height: 44px; background: #ffffff; border-radius: 12px; display: inline-block; color: #4f46e5; font-size: 20px; font-weight: 700; line-height: 44px; text-align: center; margin-bottom: 10px;">N</div>
-        <div style="color: #ffffff; font-size: 17px; font-weight: 700;">NexaPOS</div>
-      </div>
-      <div style="background: #ffffff; padding: 32px 24px; border-radius: 0 0 12px 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);">
-        <h1 style="font-size: 22px; text-align: center; margin: 0 0 8px; color: #14141f;">Welcome, {$safeName}!</h1>
-        <p style="text-align: center; color: #55556b; font-size: 14px; margin: 0 0 28px;">Offline-first point of sale for your business.</p>
-
-        <div style="background: #eef2ff; border: 1px solid #e6e6f0; border-radius: 10px; padding: 20px; margin-bottom: 24px;">
-          <p style="margin: 0 0 14px; font-weight: 600; font-size: 14px; color: #3730a3;">Next steps</p>
-          <table role="presentation" style="width: 100%; border-collapse: collapse;">
-            {$stepsHtml}
-          </table>
-        </div>
-
-        <div style="text-align: center; margin-bottom: 12px;">
-          <a href="https://keswift254.github.io/nexapos-site/#get-started" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; padding: 13px 28px; border-radius: 8px; font-size: 14px; font-weight: 600;">Download NexaPOS</a>
-        </div>
-        <div style="text-align: center;">
-          <a href="https://wa.me/message/M5SGWZ664XJ4C1" style="display: inline-block; background: #25D366; color: #ffffff; text-decoration: none; padding: 13px 28px; border-radius: 8px; font-size: 14px; font-weight: 600;">Chat on WhatsApp</a>
-        </div>
-
-        <p style="text-align: center; color: #999999; font-size: 12px; margin: 28px 0 0;">Questions? Just reply to this email or message us on WhatsApp.</p>
-      </div>
-      <p style="text-align: center; color: #55556b; font-size: 12px; margin: 16px 0 0;">&copy; 2026 NexaPOS</p>
-    </div>
-    HTML;
+    return \License\Services\GlassEmail::welcome($name);
 }
 
 /**
@@ -148,8 +100,9 @@ function headerValue(string $name): string
 /**
  * The admin: (2026-12-20) the signed-in owner of an admin page (session cookie + the X-NexaPOS-Admin header, which only
  * the admin pages' own requests carry), or - for servers calling servers, and in a browser only until the admin sign-in
- * is set up - the admin secret. Once an admin account exists the secret works for license_status alone (the sync
- * server's licence check), so a secret seen or saved in a browser opens nothing else.
+ * is set up - the admin secret. Once an admin account exists the secret works only for what the sync server itself asks:
+ * license_status (its licence check) and license_paid_email (the email a shop paid with, for signing in on new devices,
+ * 2027-01-02), so a secret seen or saved in a browser opens nothing else.
  */
 function requireAdmin(array $licenseConfig): void
 {
@@ -165,7 +118,7 @@ function requireAdmin(array $licenseConfig): void
     $secret = trim(headerValue('X-Admin-Secret'));
     $expected = (string) $licenseConfig['admin_secret'];
     if ($secret !== '' && $expected !== '' && hash_equals($expected, $secret)) {
-        if (!$auth->accountsExist() || $action === 'license_status') {
+        if (!$auth->accountsExist() || in_array($action, ['license_status', 'license_paid_email'], true)) {
             return;
         }
         jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'The admin secret no longer opens the admin pages: sign in with your email, password and authenticator code.'], 401);
@@ -540,7 +493,7 @@ if ($action === 'register_lead' && $method === 'POST') {
             "Hi $name,\n\n" .
                 "Thanks for registering for NexaPOS - offline-first point of sale for your business.\n\n" .
                 "Next steps:\n" .
-                "1. Download the app for your device: https://keswift254.github.io/nexapos-site/#get-started\n" .
+                "1. Download the app for your device: https://nexapos.cc/#get-started\n" .
                 "2. Install it and open it - you'll land on an activation screen.\n" .
                 "3. Choose a plan on that screen and pay in the app with card or M-Pesa - it activates by itself, and the app runs fully offline after that.\n" .
                 "4. Prefer to pay another way? Reply to this email or message us on WhatsApp and we'll send you a license key to enter: https://wa.me/message/M5SGWZ664XJ4C1\n\n" .
@@ -677,6 +630,54 @@ if ($action === 'license_status' && $method === 'POST') {
         }
     }
     jsonResponse(['success' => true, 'checked_at' => gmdate('Y-m-d H:i:s'), 'devices' => $devices]);
+}
+
+/**
+ * The email a device's paid license was bought with, for the sync server (behind the admin secret, like
+ * license_status): a shop's main device that paid starts "Sign in on new devices" with that email (owner 2027-01-02:
+ * "Paid email, else ask"). proven: a code sent to that email was typed in once - when paying (EmailCheck) or when the
+ * license was restored (Recovery) - so the buyer really reads it. Only a license the device holds now, activated, not
+ * revoked, not ended and bought (not a free trial, not a key handed out by hand) has an email; other devices are left
+ * out of the answer.
+ */
+if ($action === 'license_paid_email' && $method === 'POST') {
+    requireAdmin($licenseConfig);
+    $asked = requestBody()['device_ids'] ?? null;
+    if (!is_array($asked) || count($asked) > 50) {
+        jsonResponse(['success' => false, 'message' => 'device_ids must be a list of at most 50 device ids.'], 422);
+    }
+    $ids = [];
+    foreach ($asked as $id) {
+        if (is_string($id) && ($id = trim($id)) !== '' && strlen($id) <= 64) {
+            $ids[$id] = true;
+        }
+    }
+    $ids = array_keys($ids);
+    $devices = [];
+    if ($ids !== []) {
+        Database::ensurePurchaseTable();
+        Database::ensureEmailCodeTable();
+        Database::ensureRecoveryTables();
+        $stmt = $pdo->prepare('SELECT k.device_id, LOWER(TRIM(p.email)) AS email
+            FROM license_keys k
+            JOIN license_purchases p ON p.license_code = k.code AND p.status = \'issued\'
+            WHERE k.activated_at IS NOT NULL AND k.revoked = 0 AND (k.valid_until IS NULL OR k.valid_until > UTC_TIMESTAMP())
+              AND k.device_id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')
+            ORDER BY p.id DESC');
+        $stmt->execute($ids);
+        $proven = $pdo->prepare('SELECT (EXISTS (SELECT 1 FROM license_email_codes WHERE email = ? AND verified_at IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM license_restore_codes WHERE LOWER(email) = ? AND used = 1))');
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $id = (string) $row['device_id'];
+            $email = (string) $row['email'];
+            if (isset($devices[$id]) || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                continue; // the newest purchase counts
+            }
+            $proven->execute([$email, $email]);
+            $devices[$id] = ['email' => $email, 'proven' => (int) $proven->fetchColumn() === 1];
+        }
+    }
+    jsonResponse(['success' => true, 'devices' => (object) $devices]);
 }
 
 if ($action === 'list_licenses' && $method === 'GET') {
