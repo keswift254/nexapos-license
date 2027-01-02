@@ -1,0 +1,130 @@
+/* NexaPOS admin dashboard look (owner, 2027-01-02: "make this dashboard look better" + the Website visitors card).
+   Loaded after the page's own styles and admin-glass.css: keeps the glass surfaces and the NexaPOS indigo, adds icon
+   chips on the figures and section titles, a steadier figure row, and the visitors card. Shapes and colours only -
+   every element and id the script uses is unchanged. Light or dark follows the computer, like the rest of the page. */
+
+:root {
+  --chip-bg: var(--accent-soft);
+  --chip-ink: var(--accent-soft-text);
+  --inset-bg: rgba(255, 255, 255, 0.55);
+  --inset-border: rgba(79, 70, 229, 0.12);
+  --spark-ink: #4f46e5;
+  --spark-fill: rgba(79, 70, 229, 0.12);
+  --spark-band: rgba(79, 70, 229, 0.08);
+  --ring: #ffffff;
+  --tip-bg: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --inset-bg: rgba(255, 255, 255, 0.035);
+    --inset-border: rgba(255, 255, 255, 0.07);
+    --spark-ink: #818cf8;
+    --spark-fill: rgba(129, 140, 248, 0.16);
+    --spark-band: rgba(129, 140, 248, 0.1);
+    --ring: #161826;
+    --tip-bg: #1b1e30;
+  }
+}
+
+/* The heading */
+.page-head { margin-bottom: 24px; }
+.page-head .logo { width: 48px; height: 48px; border-radius: 15px; box-shadow: 0 14px 30px -14px var(--glow), var(--shadow); }
+h1 { font-size: 24px; letter-spacing: -0.02em; }
+
+/* The figures at the top: seven of them, each with its icon */
+.tiles { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.tile { gap: 4px; padding: 14px 14px 13px; border-radius: 16px; transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease; }
+button.tile:hover:not(:disabled) { transform: translateY(-2px); }
+.tile-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; min-height: 33px; }
+.tile-label { line-height: 1.3; padding-top: 3px; }
+.tile-icon { flex: none; width: 30px; height: 30px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; background: var(--chip-bg); color: var(--chip-ink); }
+.tile-icon svg { width: 17px; height: 17px; }
+.tile-value { font-size: 26px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile.alert .tile-icon { background: var(--danger-soft); color: var(--danger-soft-text); }
+.tile.good .tile-icon { background: var(--success-soft); color: var(--success-text); }
+/* Four a row on narrower screens: the seventh (visitors) takes the two spare places, so no row ends with a hole */
+@media (max-width: 1040px) { .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); } #tileVisitorsBox { grid-column: span 2; } }
+
+/* Section titles: an icon chip in place of the emoji */
+.card { border-radius: 18px; }
+details.card[open] > summary { border-radius: 18px 18px 0 0; }
+h2 { font-size: 15px; gap: 10px; }
+h2 .sec-icon { flex: none; width: 28px; height: 28px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; background: var(--chip-bg); color: var(--chip-ink); }
+h2 .sec-icon svg { width: 16px; height: 16px; }
+h2 .section-count { font-variant-numeric: tabular-nums; }
+
+/* Tables: a little more air and steady numbers */
+th { font-size: 11px; letter-spacing: 0.05em; }
+td { font-variant-numeric: tabular-nums; }
+
+/* ---- Website visitors ---- */
+.visitor-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.visitor-toolbar .meta { font-size: 12px; color: var(--muted); }
+.seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--inset-bg); border: 1px solid var(--inset-border); }
+.seg button { background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 999px; margin: 0; box-shadow: none; }
+.seg button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-soft-text); }
+.seg button.on, .seg button.on:hover:not(:disabled) { background: var(--accent); color: #fff; box-shadow: 0 6px 16px -8px var(--glow); }
+
+.visitor-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.visitor-card { display: flex; flex-direction: column; min-width: 0; padding: 14px 14px 12px; border-radius: 14px; background: var(--inset-bg); border: 1px solid var(--inset-border); }
+.visitor-card.host { border-style: dashed; }
+.vc-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.vc-head > div { min-width: 0; }
+.vc-icon { flex: none; width: 30px; height: 30px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; background: var(--chip-bg); color: var(--chip-ink); }
+.vc-icon svg { width: 17px; height: 17px; }
+.vc-name { font-size: 13px; font-weight: 700; }
+.vc-where { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vc-figure { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.vc-value { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.vc-delta { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.vc-delta.up { background: var(--success-soft); color: var(--success-text); }
+.vc-delta.down { background: var(--danger-soft); color: var(--danger-soft-text); }
+.vc-delta.flat { background: var(--inset-bg); color: var(--muted); border: 1px solid var(--inset-border); }
+.vc-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; min-height: 1.3em; }
+
+/* The sparkline: the last 30 days, the chosen period shaded, a dot on today */
+.spark-wrap { position: relative; height: 48px; margin-top: 12px; cursor: crosshair; border-radius: 6px; outline: none; touch-action: pan-y; }
+.spark-wrap:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.spark-wrap.empty { cursor: default; border-bottom: 1px dashed var(--inset-border); }
+.spark-band { position: absolute; top: 0; bottom: 0; border-radius: 6px; background: var(--spark-band); }
+.spark { position: relative; display: block; width: 100%; height: 100%; overflow: visible; }
+.spark-line { fill: none; stroke: var(--spark-ink); stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; }
+.spark-area { fill: var(--spark-fill); }
+.spark-end, .spark-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: var(--spark-ink); box-shadow: 0 0 0 2px var(--ring); pointer-events: none; }
+.spark-dot { width: 10px; height: 10px; margin: -5px 0 0 -5px; }
+.spark-cross { position: absolute; top: 0; bottom: 0; width: 1px; margin-left: -0.5px; background: var(--muted); opacity: 0.55; pointer-events: none; }
+.spark-cross[hidden], .spark-dot[hidden], .viz-tip[hidden] { display: none; }
+
+p.section-sub.visitor-note { margin: 14px 0 6px; }
+.visitor-days > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--accent); padding: 4px 0; width: max-content; }
+.visitor-days > summary:hover { text-decoration: underline; }
+.visitor-days .table-wrap { margin-top: 8px; max-height: 360px; overflow: auto; }
+.visitor-days td.num, .visitor-days th:not(:first-child) { text-align: right; }
+
+/* The hover readout: solid, above everything, never in the way of the pointer */
+.viz-tip { position: fixed; z-index: 60; transform: translate(-50%, -100%); pointer-events: none; padding: 7px 11px; border-radius: 10px;
+  background: var(--tip-bg); border: 1px solid var(--inset-border); box-shadow: var(--shadow-hover); font-size: 12px; white-space: nowrap; color: var(--text); }
+.viz-tip b { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
+.viz-tip span { color: var(--muted); }
+
+@media (max-width: 1040px) { .visitor-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .visitor-card.host { grid-column: span 2; } }
+@media (max-width: 720px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .tile-value { font-size: 21px; }
+  .tile-icon { width: 26px; height: 26px; border-radius: 8px; }
+  .visitor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .visitor-card { padding: 12px; }
+  .visitor-card.host { grid-column: 1 / -1; }
+  .license-controls label { max-width: 100%; flex-wrap: wrap; }
+  .license-controls select { max-width: 100%; min-width: 0; }
+  .vc-value { font-size: 23px; }
+}
+@media (forced-colors: active) {
+  .spark-line { stroke: CanvasText; }
+  .spark-area, .spark-band { display: none; }
+  .spark-end, .spark-dot { background: CanvasText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tile { transition: none; }
+  button.tile:hover:not(:disabled) { transform: none; }
+}

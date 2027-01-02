@@ -27,6 +27,7 @@ use License\Services\Daraja;
 use License\Services\Store;
 use License\Services\TrialRefused;
 use License\Services\Trials;
+use License\Services\Visitors;
 
 function jsonResponse(array $payload, int $status = 200, int $publicSeconds = 0): void
 {
@@ -317,6 +318,32 @@ if ($action === 'admin_platform' && ($method === 'GET' || $method === 'POST')) {
     header('X-LiteSpeed-Cache-Control: no-cache');
     echo $answer;
     exit;
+}
+
+// ---- website visitors (owner, 2027-01-02; Services/Visitors.php) --------------------------------------------------------
+// The beacon from nexapos.cc/visit.js on every page of the website, the shop, the web POS and the Lite till. Sent with
+// navigator.sendBeacon as text (no CORS preflight); the answer is always 204 and says nothing, counted or not.
+if ($action === 'visit' && $method === 'POST') {
+    $beacon = json_decode((string) file_get_contents('php://input', false, null, 0, 512), true);
+    $site = is_array($beacon) && is_string($beacon['s'] ?? null) ? $beacon['s'] : '';
+    try {
+        (new Visitors($pdo))->record($site, Visitors::originOf(headerValue('Origin'), headerValue('Referer')), callerIp(),
+            (string) ($_SERVER['HTTP_USER_AGENT'] ?? ''));
+    } catch (\Throwable $e) {
+        error_log('visit: ' . $e->getMessage());
+    }
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    http_response_code(204);
+    header('Cache-Control: no-store');
+    exit;
+}
+
+// The dashboard's Website visitors card: each site's last 30 days, plus billing.nexapos.cc's AWStats figures.
+if ($action === 'admin_visitors' && $method === 'GET') {
+    requireAdmin($licenseConfig);
+    jsonResponse(['success' => true] + (new Visitors($pdo))->summary());
 }
 
 // Render's health check hits this - deliberately goes through

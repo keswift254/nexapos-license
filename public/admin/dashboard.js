@@ -50,6 +50,11 @@ let shopSort = { key: 'lastActive', dir: -1 };
 let openShopId = null;
 let autoRefreshPaused = false;
 let lastLoadedAt = null;
+// Website visitors (2027-01-02): admin_visitors' answer, when it was asked, and the period the card shows.
+let visitors = null;
+let visitorsLoadedAt = 0;
+let visitorRange = 'd7';
+let activeSpark = null;
 const pendingActions = new Map();
 const SHOP_FILTERS = [
   ['all', 'All'], ['online', 'Online now'], ['quiet', 'Not seen for 7+ days'], ['trial', 'Free trial'],
@@ -94,6 +99,7 @@ async function loadDashboard() {
     refreshSupportTickets();
     refreshLicenseReport();
     refreshPurchases();
+    refreshVisitors();
     const [devicesRes, licensesRes] = await Promise.all([
       NexaAdmin.fetch(PLATFORM_API + '?action=list_all_devices'),
       NexaAdmin.fetch(LICENSE_API + '?action=list_licenses'),
@@ -1620,6 +1626,221 @@ async function saveLicenseSettings() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Website visitors (owner, 2027-01-02). The licence server counts people who open nexapos.cc, the shop, the web POS
+// and the Lite till (once a day per site, no cookies - Services/Visitors.php); billing.nexapos.cc's figures are visits
+// from the hosting's daily AWStats statistics. Asked once a minute, not on every 5-second refresh.
+
+const VISITORS_REFRESH_MS = 60 * 1000;
+const VISITOR_RANGE_DAYS = { today: 1, d7: 7, d30: 30 };
+const VISITOR_RANGE_BEFORE = { today: 'yesterday', d7: 'the 7 days before', d30: 'the 30 days before' };
+const VISITOR_ICON = (body) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
+const VISITOR_SITES = [
+  { key: 'website', name: 'Website', where: 'nexapos.cc', icon: VISITOR_ICON('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.3 3.5 5.2 3.5 8.5s-1.1 6.2-3.5 8.5c-2.4-2.3-3.5-5.2-3.5-8.5s1.1-6.2 3.5-8.5z"/>') },
+  { key: 'shop', name: 'Shop', where: 'nexapos.cc/shop', icon: VISITOR_ICON('<path d="M5 8h14l-1.2 12H6.2z"/><path d="M9 8a3 3 0 0 1 6 0"/>') },
+  { key: 'pos', name: 'Web POS', where: 'nexapos.cc/app', icon: VISITOR_ICON('<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8.5 7h7M8.5 11h1.5M12 11h1.5M8.5 14.5h1.5M12 14.5h1.5M15.5 11v3.5"/>') },
+  { key: 'lite', name: 'Lite till', where: 'nexapos.cc/lite', icon: VISITOR_ICON('<rect x="4.5" y="3" width="15" height="18" rx="2"/><path d="M11 17.5h2"/>') },
+  { key: 'billing', name: 'Billing system', where: 'billing.nexapos.cc', host: true, icon: VISITOR_ICON('<path d="M3 9.5a13.5 13.5 0 0 1 18 0M6 13a9 9 0 0 1 12 0M9 16.5a4.5 4.5 0 0 1 6 0"/><path d="M12 19.5h.01"/>') },
+];
+
+// One site's last 30 days, oldest first: [{day, value, pages}] - people for the counted sites, visits for billing.
+function visitorSeries(data, key) {
+  if (!data) return [];
+  if (key === 'billing') {
+    const host = data.host && data.host.billing;
+    if (!host || !host.available || !Array.isArray(host.days)) return [];
+    return host.days.map((d) => ({ day: String(d.day), value: Number(d.visits) || 0, pages: Number(d.pageviews) || 0 }));
+  }
+  const site = data.sites && data.sites[key];
+  if (!site || !Array.isArray(site.days)) return [];
+  return site.days.map((d) => ({ day: String(d.day), value: Number(d.visitors) || 0, pages: Number(d.pageviews) || 0 }));
+}
+
+// A period's total and the same length of time just before it (today: yesterday; 30 days: previous30 from the server).
+function visitorFigures(series, range, previous30) {
+  const days = VISITOR_RANGE_DAYS[range] || 7;
+  const n = series.length;
+  const sum = (from, to) => series.slice(Math.max(0, from), Math.max(0, to))
+    .reduce((t, d) => ({ value: t.value + d.value, pages: t.pages + d.pages }), { value: 0, pages: 0 });
+  const now = sum(n - days, n);
+  let previous = null;
+  if (n >= 2 * days) previous = sum(n - 2 * days, n - days).value;
+  else if (n === days && typeof previous30 === 'number') previous = previous30;
+  return { value: now.value, pages: now.pages, previous };
+}
+
+// The change against the period before: {text: '+12%' | '−8%' | '0%' | 'new' | '', dir: 1 | -1 | 0}.
+function visitorChange(value, previous) {
+  if (previous === null || previous === undefined) return { text: '', dir: 0 };
+  if (previous === 0) return value > 0 ? { text: 'new', dir: 1 } : { text: '', dir: 0 };
+  const pct = Math.round(((value - previous) / previous) * 100);
+  return { text: (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%', dir: Math.sign(pct) };
+}
+
+// A sparkline in a width x height box (y grows down): its line, its area, and each point as fractions of the box.
+function sparklineGeometry(values, width, height, pad) {
+  const n = values.length;
+  if (!n) return { line: '', area: '', points: [] };
+  const max = Math.max(1, ...values);
+  const round = (v) => Math.round(v * 10) / 10;
+  const points = values.map((v, i) => ({ x: n === 1 ? width / 2 : (i / (n - 1)) * width, y: height - pad - (v / max) * (height - 2 * pad) }));
+  const line = points.map((p, i) => (i ? 'L' : 'M') + round(p.x) + ' ' + round(p.y)).join(' ');
+  const area = line + ' L' + round(points[n - 1].x) + ' ' + height + ' L' + round(points[0].x) + ' ' + height + ' Z';
+  return { line, area, points: points.map((p) => ({ fx: p.x / width, fy: p.y / height })) };
+}
+
+// 'Thu 2 Jan' for a 'YYYY-MM-DD' day (the server's Nairobi day, shown as it is).
+function visitorDay(day) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(day || ''));
+  if (!m) return String(day || '');
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function visitorUnit(site, value) {
+  return site.host ? (value === 1 ? 'visit' : 'visits') : (value === 1 ? 'person' : 'people');
+}
+
+async function refreshVisitors(force) {
+  if (!adminSecret() || (!force && Date.now() - visitorsLoadedAt < VISITORS_REFRESH_MS)) return;
+  visitorsLoadedAt = Date.now();
+  try {
+    const res = await NexaAdmin.fetch(LICENSE_API + '?action=admin_visitors');
+    const data = await res.json();
+    if (!data.success || !data.sites) throw new Error(data.message || 'no answer');
+    visitors = data;
+    showMsg('visitorsMsg', '');
+  } catch (e) {
+    visitorsLoadedAt = Date.now() - VISITORS_REFRESH_MS + 15000; // try again in 15 seconds
+    if (!visitors) showMsg('visitorsMsg', 'Could not load the visitor figures: ' + (e.message || e));
+  }
+  renderVisitors();
+}
+
+function renderVisitors() {
+  document.querySelectorAll('[data-visitor-range]').forEach((btn) => {
+    const on = btn.dataset.visitorRange === visitorRange;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const put = (id, value) => { document.getElementById(id).textContent = value; };
+  if (!visitors) {
+    put('tileVisitors', '-');
+    put('tileVisitorsSub', 'not loaded');
+    return;
+  }
+  const counted = VISITOR_SITES.filter((site) => !site.host);
+  const today = counted.reduce((t, site) => t + visitorFigures(visitorSeries(visitors, site.key), 'today').value, 0);
+  const week = counted.reduce((t, site) => t + visitorFigures(visitorSeries(visitors, site.key), 'd7').value, 0);
+  put('tileVisitors', today.toLocaleString());
+  put('tileVisitorsSub', week.toLocaleString() + ' in the last 7 days');
+  put('visitorsCount', '(' + today.toLocaleString() + ' today)');
+  put('visitorsUpdated', 'Updated ' + new Date(visitorsLoadedAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+
+  const days = VISITOR_RANGE_DAYS[visitorRange];
+  const cards = VISITOR_SITES.map((site) => {
+    const series = visitorSeries(visitors, site.key);
+    const host = site.host ? (visitors.host && visitors.host.billing) || {} : null;
+    const available = site.host ? !!host.available : true;
+    const fig = visitorFigures(series, visitorRange, site.host ? null : (visitors.sites[site.key] || {}).previous_30);
+    const daily = site.host && visitorRange === 'today';
+    const change = available && !daily ? visitorChange(fig.value, fig.previous) : { text: '', dir: 0 };
+    const value = !available || daily ? '–' : fig.value.toLocaleString();
+    const sub = !available ? 'the hosting\'s statistics could not be read'
+      : daily ? 'updated once a day by the hosting'
+        : visitorUnit(site, fig.value) + ' · ' + fig.pages.toLocaleString() + ' page' + (fig.pages === 1 ? '' : 's');
+    // Today is still going, so it is not set against the whole of yesterday as a rise or fall: yesterday is shown as it was.
+    const changeHtml = visitorRange === 'today' && !site.host && fig.previous !== null
+      ? `<span class="vc-delta flat" title="Yesterday, the whole day">yesterday ${fig.previous.toLocaleString()}</span>`
+      : change.text
+        ? `<span class="vc-delta ${change.dir > 0 ? 'up' : change.dir < 0 ? 'down' : 'flat'}" title="Compared with ${VISITOR_RANGE_BEFORE[visitorRange]}">${change.dir > 0 ? '▲' : change.dir < 0 ? '▼' : '•'} ${escapeHtml(change.text)}</span>`
+        : '';
+    const geo = sparklineGeometry(series.map((d) => d.value), 200, 48, 5);
+    const n = series.length;
+    const step = n > 1 ? 1 / (n - 1) : 1;
+    const bandLeft = Math.max(0, (n - days) * step - step / 2);
+    const last = geo.points[n - 1];
+    const spark = n ? `<div class="spark-wrap" data-spark="${site.key}" tabindex="0" role="img" aria-label="${escapeHtml(site.name)}: ${escapeHtml(visitorUnit(site, 2))} a day for the last 30 days. Use the left and right arrow keys to read each day, or open Day by day below.">
+          <span class="spark-band" style="left:${(bandLeft * 100).toFixed(2)}%;width:${((1 - bandLeft) * 100).toFixed(2)}%"></span>
+          <svg class="spark" viewBox="0 0 200 48" preserveAspectRatio="none" aria-hidden="true"><path class="spark-area" d="${geo.area}"/><path class="spark-line" d="${geo.line}" vector-effect="non-scaling-stroke"/></svg>
+          <span class="spark-end" style="left:${(last.fx * 100).toFixed(2)}%;top:${(last.fy * 100).toFixed(2)}%"></span>
+          <span class="spark-cross" hidden></span><span class="spark-dot" hidden></span>
+        </div>` : '<div class="spark-wrap empty"></div>';
+    return `<div class="visitor-card${site.host ? ' host' : ''}${available ? '' : ' unavailable'}">
+        <div class="vc-head"><span class="vc-icon">${site.icon}</span><div><div class="vc-name">${escapeHtml(site.name)}</div><div class="vc-where">${escapeHtml(site.where)}</div></div></div>
+        <div class="vc-figure"><span class="vc-value">${value}</span>${changeHtml}</div>
+        <div class="vc-sub">${escapeHtml(sub)}</div>
+        ${spark}
+      </div>`;
+  });
+  setHtml('visitorGrid', cards.join(''));
+  activeSpark = null;
+
+  const notes = [];
+  notes.push(visitors.counting_since
+    ? 'Counting since ' + visitorDay(visitors.counting_since) + '.'
+    : 'Counting starts with the first visit after this update.');
+  notes.push('A person is counted once a day on each site, without cookies, and nothing about them is kept, so 7 and 30 days add up the days.');
+  const billing = visitors.host && visitors.host.billing;
+  notes.push(billing && billing.available
+    ? 'Billing system: visits from the hosting\'s own daily statistics (AWStats)' + (billing.updated ? ', last updated ' + billing.updated : '') + '.'
+    : 'Billing system: the hosting\'s daily statistics could not be read.');
+  const site = visitors.host && visitors.host.website;
+  if (site && site.available && site.unique_last_month !== null) {
+    notes.push('The hosting\'s own count for all of nexapos.cc: ' + Number(site.unique_last_month).toLocaleString() + ' people last month, '
+      + Number(site.unique_this_month || 0).toLocaleString() + ' so far this month.');
+  }
+  put('visitorsNote', notes.join(' '));
+
+  const columns = VISITOR_SITES.map((s) => visitorSeries(visitors, s.key));
+  const length = Math.max(...columns.map((c) => c.length));
+  const rows = [];
+  for (let i = length - 1; i >= 0; i--) {
+    const day = (columns.find((c) => c[i]) || [])[i];
+    rows.push('<tr><td>' + escapeHtml(visitorDay(day ? day.day : '')) + '</td>'
+      + columns.map((c) => '<td class="num">' + (c[i] ? c[i].value.toLocaleString() : '–') + '</td>').join('') + '</tr>');
+  }
+  setHtml('visitorRows', rows.join(''));
+}
+
+// The hover (or arrow-key) readout on a sparkline: a hairline at the nearest day, a dot on the line, and the figure.
+function showSparkPoint(wrap, index) {
+  if (!wrap || !visitors) return;
+  const site = VISITOR_SITES.find((s) => s.key === wrap.dataset.spark);
+  const series = site ? visitorSeries(visitors, site.key) : [];
+  if (!series.length) return;
+  const i = Math.max(0, Math.min(series.length - 1, index));
+  if (activeSpark && activeSpark !== wrap) hideSparkPoint();
+  activeSpark = wrap;
+  wrap.dataset.index = String(i);
+  const point = sparklineGeometry(series.map((d) => d.value), 200, 48, 5).points[i];
+  const cross = wrap.querySelector('.spark-cross');
+  const dot = wrap.querySelector('.spark-dot');
+  cross.hidden = false;
+  dot.hidden = false;
+  cross.style.left = (point.fx * 100) + '%';
+  dot.style.left = (point.fx * 100) + '%';
+  dot.style.top = (point.fy * 100) + '%';
+  const tip = document.getElementById('vizTip');
+  const strong = document.createElement('b');
+  strong.textContent = series[i].value.toLocaleString() + ' ' + visitorUnit(site, series[i].value);
+  const detail = document.createElement('span');
+  detail.textContent = site.name + ' · ' + visitorDay(series[i].day) + ' · ' + series[i].pages.toLocaleString() + ' page' + (series[i].pages === 1 ? '' : 's');
+  tip.replaceChildren(strong, detail);
+  tip.hidden = false;
+  const rect = wrap.getBoundingClientRect();
+  const x = rect.left + point.fx * rect.width;
+  tip.style.left = Math.max(8 + tip.offsetWidth / 2, Math.min(window.innerWidth - 8 - tip.offsetWidth / 2, x)) + 'px';
+  tip.style.top = (rect.top - 8) + 'px';
+}
+
+function hideSparkPoint() {
+  if (activeSpark) {
+    activeSpark.querySelectorAll('.spark-cross, .spark-dot').forEach((el) => { el.hidden = true; });
+    activeSpark = null;
+  }
+  document.getElementById('vizTip').hidden = true;
+}
+
 // Buttons and fields are wired here, not with onclick="..." in the page, so the page can run under a
 // Content-Security-Policy that refuses inline script (see public/.htaccess).
 (function wireControls() {
@@ -1664,10 +1885,33 @@ async function saveLicenseSettings() {
       renderRows();
       return;
     }
+    const rangeBtn = target.closest('[data-visitor-range]');
+    if (rangeBtn) { visitorRange = rangeBtn.dataset.visitorRange; hideSparkPoint(); renderVisitors(); return; }
     const tile = target.closest('[data-jump]');
     if (tile) { jumpTo(tile.dataset.jump, tile.dataset.filter); return; }
     // Last: a click anywhere else on a shop's row (its Revoke button was handled above) opens the shop's page.
     const shopRow = target.closest('[data-open-shop]');
     if (shopRow) { openShop(Number(shopRow.dataset.openShop)); }
   });
+
+  // The Website visitors sparklines: the pointer (or the arrow keys, once one has focus) reads each day.
+  const grid = document.getElementById('visitorGrid');
+  const sparkAt = (event) => (event.target instanceof Element ? event.target.closest('[data-spark]') : null);
+  grid.addEventListener('pointermove', (event) => {
+    const wrap = sparkAt(event);
+    if (!wrap) { hideSparkPoint(); return; }
+    const rect = wrap.getBoundingClientRect();
+    const count = visitorSeries(visitors, wrap.dataset.spark).length;
+    showSparkPoint(wrap, Math.round(Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)) * (count - 1)));
+  });
+  grid.addEventListener('pointerleave', () => hideSparkPoint());
+  grid.addEventListener('focusin', (event) => { const wrap = sparkAt(event); if (wrap) showSparkPoint(wrap, visitorSeries(visitors, wrap.dataset.spark).length - 1); });
+  grid.addEventListener('focusout', () => hideSparkPoint());
+  grid.addEventListener('keydown', (event) => {
+    const wrap = sparkAt(event);
+    if (!wrap || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+    event.preventDefault();
+    showSparkPoint(wrap, Number(wrap.dataset.index || 0) + (event.key === 'ArrowRight' ? 1 : -1));
+  });
+  window.addEventListener('scroll', () => { if (activeSpark) hideSparkPoint(); }, { passive: true });
 })();

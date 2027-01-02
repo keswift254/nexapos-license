@@ -552,13 +552,14 @@
   }
 </style>
 <link rel="stylesheet" href="admin-glass.css?v=20261220.2">
+<link rel="stylesheet" href="dashboard-look.css?v=20270102">
 </head>
 <body>
   <div class="page-head">
     <div class="logo">🧾</div>
     <div>
-      <h1>NexaPOS Device <span class="gold">Dashboard</span></h1>
-      <p class="sub">Every registered device across every shop, joined with its license status - plus any generated codes that haven't been activated on a device yet. A device appears the instant it registers; a code appears the instant it's generated.</p>
+      <h1>NexaPOS <span class="gold">Dashboard</span></h1>
+      <p class="sub">Shops, devices, licences, support and website visitors across NexaPOS, live. A device appears the instant it registers; a code the instant it's generated.</p>
     </div>
   </div>
 
@@ -586,13 +587,48 @@
 
   <!-- The figures at a glance (renderSummary). A tile with somewhere to go jumps to that section. -->
   <div class="tiles after-sign-in" id="summaryTiles">
-    <button type="button" class="tile" data-jump="shopsSection" data-filter="all"><span class="tile-label">Shops</span><span class="tile-value" id="tileShops">-</span><span class="tile-sub" id="tileShopsSub"></span></button>
-    <button type="button" class="tile" data-jump="onlineSection"><span class="tile-label">Devices online</span><span class="tile-value" id="tileOnline">-</span><span class="tile-sub" id="tileOnlineSub"></span></button>
-    <button type="button" class="tile" data-jump="shopsSection" data-filter="trial"><span class="tile-label">Free trials</span><span class="tile-value" id="tileTrials">-</span><span class="tile-sub" id="tileTrialsSub"></span></button>
-    <button type="button" class="tile" id="tileTicketsBox" data-jump="supportSection"><span class="tile-label">Tickets waiting</span><span class="tile-value" id="tileTickets">-</span><span class="tile-sub" id="tileTicketsSub"></span></button>
-    <button type="button" class="tile" id="tileLicenceBox" data-jump="licenseCheckSection"><span class="tile-label">Licences to look at</span><span class="tile-value" id="tileLicence">-</span><span class="tile-sub" id="tileLicenceSub"></span></button>
-    <div class="tile good" id="tileMoneyBox"><span class="tile-label">Paid this month</span><span class="tile-value" id="tileMoney">-</span><span class="tile-sub" id="tileMoneySub"></span></div>
+    <button type="button" class="tile" data-jump="shopsSection" data-filter="all"><span class="tile-top"><span class="tile-label">Shops</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l1.6-5h14.8L21 9"/><path d="M4 9v11h16V9"/><path d="M3 9h18"/><path d="M9.5 20v-5.5h5V20"/></svg></span></span><span class="tile-value" id="tileShops">-</span><span class="tile-sub" id="tileShopsSub"></span></button>
+    <button type="button" class="tile" data-jump="onlineSection"><span class="tile-top"><span class="tile-label">Devices online</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M9.5 10l1.8 1.8 3.2-3.6"/></svg></span></span><span class="tile-value" id="tileOnline">-</span><span class="tile-sub" id="tileOnlineSub"></span></button>
+    <button type="button" class="tile" data-jump="shopsSection" data-filter="trial"><span class="tile-top"><span class="tile-label">Free trials</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span></span><span class="tile-value" id="tileTrials">-</span><span class="tile-sub" id="tileTrialsSub"></span></button>
+    <button type="button" class="tile" id="tileTicketsBox" data-jump="supportSection"><span class="tile-top"><span class="tile-label">Tickets waiting</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h16v10.5H9l-5 4z"/><path d="M8 9.5h8M8 12.5h5"/></svg></span></span><span class="tile-value" id="tileTickets">-</span><span class="tile-sub" id="tileTicketsSub"></span></button>
+    <button type="button" class="tile" id="tileLicenceBox" data-jump="licenseCheckSection"><span class="tile-top"><span class="tile-label">Licences to look at</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7.5 3v5.6c0 4.4-3.2 8.2-7.5 9.4-4.3-1.2-7.5-5-7.5-9.4V6z"/><path d="M8.8 12.2l2.3 2.3 4.2-4.6"/></svg></span></span><span class="tile-value" id="tileLicence">-</span><span class="tile-sub" id="tileLicenceSub"></span></button>
+    <div class="tile good" id="tileMoneyBox"><span class="tile-top"><span class="tile-label">Paid this month</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/></svg></span></span><span class="tile-value" id="tileMoney">-</span><span class="tile-sub" id="tileMoneySub"></span></div>
+    <button type="button" class="tile" id="tileVisitorsBox" data-jump="visitorsSection"><span class="tile-top"><span class="tile-label">Visitors today</span><span class="tile-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></span></span><span class="tile-value" id="tileVisitors">-</span><span class="tile-sub" id="tileVisitorsSub"></span></button>
   </div>
+
+  <!-- Website visitors (2027-01-02): people who opened nexapos.cc, the shop, the web POS and the Lite till (counted by
+       the licence server from nexapos.cc/visit.js, no cookies), and billing.nexapos.cc's visits from the hosting's daily
+       AWStats figures. Drawn by renderVisitors() from admin_visitors, refreshed every minute. -->
+  <details class="card after-sign-in" id="visitorsSection" open>
+    <summary>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></span> Website visitors <span class="section-count" id="visitorsCount"></span></h2>
+      <span class="chevron">▸</span>
+    </summary>
+    <div class="card-body">
+      <div class="visitor-toolbar">
+        <div class="seg" role="group" aria-label="Period">
+          <button type="button" data-visitor-range="today" aria-pressed="false">Today</button>
+          <button type="button" data-visitor-range="d7" aria-pressed="true" class="on">7 days</button>
+          <button type="button" data-visitor-range="d30" aria-pressed="false">30 days</button>
+        </div>
+        <span class="meta" id="visitorsUpdated"></span>
+      </div>
+      <div class="msg err" id="visitorsMsg"></div>
+      <div class="visitor-grid" id="visitorGrid"></div>
+      <p class="section-sub visitor-note" id="visitorsNote"></p>
+      <details class="visitor-days">
+        <summary>Day by day (table)</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Day</th><th>Website</th><th>Shop</th><th>Web POS</th><th>Lite till</th><th>Billing (visits)</th></tr></thead>
+            <tbody id="visitorRows"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  </details>
+  <!-- Outside the card: a frosted (backdrop-filter) card would pin a fixed-position tooltip to itself. -->
+  <div class="viz-tip" id="vizTip" role="status" hidden></div>
 
   <!-- Support tickets: every shop's, not just one - loaded from
        nexapos_platform with the same admin secret as everything else
@@ -600,7 +636,7 @@
        was previously no way at all to see or answer them. -->
   <details class="card after-sign-in" id="supportSection" open>
     <summary>
-      <h2><span class="emoji">🎧</span> Support tickets <span class="section-count" id="supportCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h16v10.5H9l-5 4z"/><path d="M8 9.5h8M8 12.5h5"/></svg></span> Support tickets <span class="section-count" id="supportCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -620,7 +656,7 @@
        refused without one. Built with textContent from admin_license_report - see renderLicenseReport(). -->
   <details class="card after-sign-in" id="licenseCheckSection" open>
     <summary>
-      <h2><span class="emoji">🔐</span> Licence check <span class="section-count" id="licenseCheckCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7.5 3v5.6c0 4.4-3.2 8.2-7.5 9.4-4.3-1.2-7.5-5-7.5-9.4V6z"/><path d="M8.8 12.2l2.3 2.3 4.2-4.6"/></svg></span> Licence check <span class="section-count" id="licenseCheckCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -655,7 +691,7 @@
        every device the shop currently has, in one call. -->
   <details class="card after-sign-in" id="shopsSection" open>
     <summary>
-      <h2><span class="emoji">🏬</span> Joined shops <span class="section-count" id="shopCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l1.6-5h14.8L21 9"/><path d="M4 9v11h16V9"/><path d="M3 9h18"/><path d="M9.5 20v-5.5h5V20"/></svg></span> Joined shops <span class="section-count" id="shopCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -683,7 +719,7 @@
        last_seen_at is recent - see isRealActiveDevice/isDeviceOnline. -->
   <details class="card after-sign-in" id="onlineSection">
     <summary>
-      <h2><span class="emoji">🟢</span> Online devices <span class="section-count" id="onlineCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M9.5 10l1.8 1.8 3.2-3.6"/></svg></span> Online devices <span class="section-count" id="onlineCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -705,7 +741,7 @@
        appears here, it belongs in Unregistered instead. -->
   <details class="card after-sign-in" id="offlineSection">
     <summary>
-      <h2><span class="emoji">⚪</span> Offline devices <span class="section-count" id="offlineCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M10 8.5l4 4M14 8.5l-4 4"/></svg></span> Offline devices <span class="section-count" id="offlineCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -724,7 +760,7 @@
 
   <details class="card after-sign-in" id="unregisteredSection">
     <summary>
-      <h2><span class="emoji">❔</span> Unregistered devices <span class="section-count" id="unregisteredCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.6a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4"/><path d="M12 16.8h.01"/></svg></span> Unregistered devices <span class="section-count" id="unregisteredCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -743,7 +779,7 @@
 
   <details class="card after-sign-in" id="disabledSection" open>
     <summary>
-      <h2><span class="emoji">🗑️</span> Removed devices <span class="section-count" id="disabledCount"></span></h2>
+      <h2><span class="sec-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 7h15M9.5 7V4.5h5V7"/><path d="M6.5 7l.9 12.5h9.2L17.5 7"/><path d="M10.2 10.5v6M13.8 10.5v6"/></svg></span> Removed devices <span class="section-count" id="disabledCount"></span></h2>
       <span class="chevron">▸</span>
     </summary>
     <div class="card-body">
@@ -819,6 +855,6 @@
 
 <script src="qrcode.js?v=1"></script>
 <script src="admin-auth.js?v=20261228"></script>
-<script src="dashboard.js?v=20261220"></script>
+<script src="dashboard.js?v=20270102"></script>
 </body>
 </html>
