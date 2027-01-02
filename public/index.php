@@ -148,8 +148,9 @@ function headerValue(string $name): string
 /**
  * The admin: (2026-12-20) the signed-in owner of an admin page (session cookie + the X-NexaPOS-Admin header, which only
  * the admin pages' own requests carry), or - for servers calling servers, and in a browser only until the admin sign-in
- * is set up - the admin secret. Once an admin account exists the secret works for license_status alone (the sync
- * server's licence check), so a secret seen or saved in a browser opens nothing else.
+ * is set up - the admin secret. Once an admin account exists the secret works only for what the sync server itself asks:
+ * license_status (its licence check) and license_paid_email (the email a shop paid with, for signing in on new devices,
+ * 2027-01-02), so a secret seen or saved in a browser opens nothing else.
  */
 function requireAdmin(array $licenseConfig): void
 {
@@ -165,7 +166,7 @@ function requireAdmin(array $licenseConfig): void
     $secret = trim(headerValue('X-Admin-Secret'));
     $expected = (string) $licenseConfig['admin_secret'];
     if ($secret !== '' && $expected !== '' && hash_equals($expected, $secret)) {
-        if (!$auth->accountsExist() || $action === 'license_status') {
+        if (!$auth->accountsExist() || in_array($action, ['license_status', 'license_paid_email'], true)) {
             return;
         }
         jsonResponse(['success' => false, 'signed_out' => true, 'message' => 'The admin secret no longer opens the admin pages: sign in with your email, password and authenticator code.'], 401);

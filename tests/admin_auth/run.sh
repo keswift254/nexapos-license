@@ -2,7 +2,7 @@
 # Run:  bash tests/admin_auth/run.sh      (needs the local XAMPP MySQL + PHP)
 # The admin pages' sign-in (2026-12-20, app/Services/AdminAuth.php + public/index.php): setting it up with the admin
 # secret one last time, email + password + authenticator code, backup codes, lockout, the session cookie + header, the
-# admin secret refused afterwards (except the sync server's license_status), the sync-server pass-through, password
+# admin secret refused afterwards (except the sync server's license_status and license_paid_email), the sync-server pass-through, password
 # change, moving to a new phone, signing out everywhere, the reset file. A THROWAWAY local database, a FAKE email
 # service (tests/purchases/fake_paystack.php) and a FAKE sync server (tests/store/fake_sync.php); nothing real is touched.
 MYSQL=/c/xampp/mysql/bin/mysql.exe
@@ -121,6 +121,10 @@ r=$(ppost admin_platform '{"ticket_id":5,"message":"Hello"}' "do=admin_support_r
 check "a support photo comes back as an image" "$(curl -s -o /dev/null -w "%{content_type}" -b "$JAR" -H "X-NexaPOS-Admin: 1" "$LI?action=admin_platform&do=admin_support_attachment&id=3")" "image/png"
 r=$(pget admin_platform "do=run_maintenance"); check "an action not on the list: refused" "$r" "not something the admin pages ask"
 r=$(curl -s "$LI?action=admin_platform&do=list_all_devices" -H "X-Admin-Secret: $SECRET"); check "...the admin secret does not open it any more" "$r" "no longer opens"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "Content-Type: application/json" -H "X-Admin-Secret: $SECRET" -d '{"device_ids":["dev-1"]}'); check "...the sync server's license_paid_email (signing in on new devices) works with it too" "$(jget "$r" success)" "true"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "Content-Type: application/json" -d '{"device_ids":["dev-1"]}'); check "...and not without it" "$(jget "$r" success)" "false"
+r=$(curl -s -X POST "$LI?action=license_paid_email" -H "Content-Type: application/json" -H "X-Admin-Secret: wrong" -d '{"device_ids":["dev-1"]}'); check "...nor with a wrong one" "$(jget "$r" success)" "false"
+r=$(curl -s "$LI?action=list_licenses" -H "X-Admin-Secret: $SECRET"); check "...while the other admin actions stay closed to it" "$r" "no longer opens the admin pages"
 r=$(curl -s "$LI?action=admin_platform&do=list_all_devices&x=<script>" -H "X-NexaPOS-Admin: 1" -b "$JAR"); check "odd query values are passed as text only" "$(jget "$r" success)" "true"
 r=$(curl -s "$LI?action=admin_platform&do=list_all_devices&BAD-KEY=1" -H "X-NexaPOS-Admin: 1" -b "$JAR"); check "...odd query names refused" "$r" "Bad request"
 
