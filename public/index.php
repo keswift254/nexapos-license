@@ -72,55 +72,7 @@ function requestBody(): array
  */
 function welcomeEmailHtml(string $name): string
 {
-    $safeName = htmlspecialchars($name, ENT_QUOTES);
-    $steps = [
-        'Download the app for your device',
-        "Install it and open it - you'll land on an activation screen",
-        'Choose a plan and pay in the app - card or M-Pesa, and it activates by itself',
-        "Prefer to pay another way? Message us and we'll send you a license key to enter",
-    ];
-    $stepsHtml = '';
-    foreach ($steps as $i => $step) {
-        $n = $i + 1;
-        $stepsHtml .= <<<HTML
-        <tr>
-          <td style="width: 26px; vertical-align: top; padding-bottom: 12px;">
-            <div style="width: 20px; height: 20px; background: #4f46e5; border-radius: 50%; color: #ffffff; font-size: 12px; font-weight: 700; line-height: 20px; text-align: center;">{$n}</div>
-          </td>
-          <td style="padding-left: 10px; padding-bottom: 12px; color: #14141f; font-size: 14px;">{$step}</td>
-        </tr>
-        HTML;
-    }
-
-    return <<<HTML
-    <div style="font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 480px; margin: 0 auto; background: #f7f7fb;">
-      <div style="background: #4f46e5; padding: 28px 20px; text-align: center; border-radius: 12px 12px 0 0;">
-        <div style="width: 44px; height: 44px; background: #ffffff; border-radius: 12px; display: inline-block; color: #4f46e5; font-size: 20px; font-weight: 700; line-height: 44px; text-align: center; margin-bottom: 10px;">N</div>
-        <div style="color: #ffffff; font-size: 17px; font-weight: 700;">NexaPOS</div>
-      </div>
-      <div style="background: #ffffff; padding: 32px 24px; border-radius: 0 0 12px 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);">
-        <h1 style="font-size: 22px; text-align: center; margin: 0 0 8px; color: #14141f;">Welcome, {$safeName}!</h1>
-        <p style="text-align: center; color: #55556b; font-size: 14px; margin: 0 0 28px;">Offline-first point of sale for your business.</p>
-
-        <div style="background: #eef2ff; border: 1px solid #e6e6f0; border-radius: 10px; padding: 20px; margin-bottom: 24px;">
-          <p style="margin: 0 0 14px; font-weight: 600; font-size: 14px; color: #3730a3;">Next steps</p>
-          <table role="presentation" style="width: 100%; border-collapse: collapse;">
-            {$stepsHtml}
-          </table>
-        </div>
-
-        <div style="text-align: center; margin-bottom: 12px;">
-          <a href="https://keswift254.github.io/nexapos-site/#get-started" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; padding: 13px 28px; border-radius: 8px; font-size: 14px; font-weight: 600;">Download NexaPOS</a>
-        </div>
-        <div style="text-align: center;">
-          <a href="https://wa.me/message/M5SGWZ664XJ4C1" style="display: inline-block; background: #25D366; color: #ffffff; text-decoration: none; padding: 13px 28px; border-radius: 8px; font-size: 14px; font-weight: 600;">Chat on WhatsApp</a>
-        </div>
-
-        <p style="text-align: center; color: #999999; font-size: 12px; margin: 28px 0 0;">Questions? Just reply to this email or message us on WhatsApp.</p>
-      </div>
-      <p style="text-align: center; color: #55556b; font-size: 12px; margin: 16px 0 0;">&copy; 2026 NexaPOS</p>
-    </div>
-    HTML;
+    return \License\Services\GlassEmail::welcome($name);
 }
 
 /**
@@ -541,7 +493,7 @@ if ($action === 'register_lead' && $method === 'POST') {
             "Hi $name,\n\n" .
                 "Thanks for registering for NexaPOS - offline-first point of sale for your business.\n\n" .
                 "Next steps:\n" .
-                "1. Download the app for your device: https://keswift254.github.io/nexapos-site/#get-started\n" .
+                "1. Download the app for your device: https://nexapos.cc/#get-started\n" .
                 "2. Install it and open it - you'll land on an activation screen.\n" .
                 "3. Choose a plan on that screen and pay in the app with card or M-Pesa - it activates by itself, and the app runs fully offline after that.\n" .
                 "4. Prefer to pay another way? Reply to this email or message us on WhatsApp and we'll send you a license key to enter: https://wa.me/message/M5SGWZ664XJ4C1\n\n" .

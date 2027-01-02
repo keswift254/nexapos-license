@@ -1327,8 +1327,12 @@ final class Store
         if ($use->rowCount() !== 1) {
             return false;
         }
+        $left = $this->backupCodesLeft((int) $customer['id']);
         $this->mail((string) $customer['email'], 'A backup code was used on your NexaPOS shop account',
-            "A backup code was just used to sign in to your NexaPOS shop account (" . $this->backupCodesLeft((int) $customer['id']) . " left).\n\nIf this was not you, sign in, change your password and make new backup codes under Account > Security & sign in.");
+            "A backup code was just used to sign in to your NexaPOS shop account (" . $left . " left).\n\nIf this was not you, sign in, change your password and make new backup codes under Account > Security & sign in.",
+            GlassEmail::notice('A backup code was used on your NexaPOS shop account', 'A backup code was used',
+                'A backup code was just used to sign in to your NexaPOS shop account. ' . $left . ' left.',
+                'Sign in, change your password and make new backup codes under Account > Security & sign in.'));
         return true;
     }
 
@@ -1446,7 +1450,10 @@ final class Store
         }
         $this->pdo->prepare('UPDATE store_customers SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $body['password'], PASSWORD_DEFAULT), $customer['id']]);
         $this->pdo->prepare('DELETE FROM store_sessions WHERE customer_id = ?')->execute([$customer['id']]);
-        $this->mail($email, 'Your NexaPOS shop password was set', "The password of your NexaPOS shop account was just set with a code sent to this email. Every other sign-in was ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.");
+        $this->mail($email, 'Your NexaPOS shop password was set', "The password of your NexaPOS shop account was just set with a code sent to this email. Every other sign-in was ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.",
+            GlassEmail::notice('Your NexaPOS shop password was set', 'Your password was set',
+                'The password of your NexaPOS shop account was just set with a code sent to this email. Every other sign-in was ended.',
+                'Sign in with an emailed code and set a new password at once.'));
         return $this->newSession($customer);
     }
 
@@ -1462,7 +1469,11 @@ final class Store
         }
         $this->pdo->prepare('UPDATE store_customers SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $body['password'], PASSWORD_DEFAULT), $customer['id']]);
         $this->endOtherSessions((int) $customer['id'], $authorization);
-        $this->mail((string) $customer['email'], 'Your NexaPOS shop password was ' . ($current === '' ? 'set' : 'changed'), "The password of your NexaPOS shop account was just " . ($current === '' ? 'set' : 'changed') . ". Other sign-ins were ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.");
+        $done = $current === '' ? 'set' : 'changed';
+        $this->mail((string) $customer['email'], 'Your NexaPOS shop password was ' . $done, "The password of your NexaPOS shop account was just " . $done . ". Other sign-ins were ended.\n\nIf this was not you, sign in with an emailed code and set a new password at once.",
+            GlassEmail::notice('Your NexaPOS shop password was ' . $done, 'Your password was ' . $done,
+                'The password of your NexaPOS shop account was just ' . $done . '. Other sign-ins were ended.',
+                'Sign in with an emailed code and set a new password at once.'));
         return [['success' => true, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
     }
 
@@ -1503,7 +1514,10 @@ final class Store
             throw $e;
         }
         $this->endOtherSessions((int) $customer['id'], $authorization);
-        $this->mail((string) $customer['email'], 'Two-step sign-in is on for your NexaPOS shop account', "Signing in to your NexaPOS shop account now also needs a code from your authenticator app (or a backup code). Other sign-ins were ended.\n\nIf this was not you, contact us at once.");
+        $this->mail((string) $customer['email'], 'Two-step sign-in is on for your NexaPOS shop account', "Signing in to your NexaPOS shop account now also needs a code from your authenticator app (or a backup code). Other sign-ins were ended.\n\nIf this was not you, contact us at once.",
+            GlassEmail::notice('Two-step sign-in is on for your NexaPOS shop account', 'Two-step sign-in is on',
+                'Signing in to your NexaPOS shop account now also needs a code from your authenticator app (or a backup code). Other sign-ins were ended.',
+                'Contact us at once: reply to this email.'));
         return [['success' => true, 'backup_codes' => $codes, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
     }
 
@@ -1523,7 +1537,10 @@ final class Store
         }
         $this->pdo->prepare('UPDATE store_customers SET totp_secret = NULL, totp_pending = NULL, totp_pending_at = NULL WHERE id = ?')->execute([$customer['id']]);
         $this->pdo->prepare('DELETE FROM store_customer_codes WHERE customer_id = ?')->execute([$customer['id']]);
-        $this->mail((string) $customer['email'], 'Two-step sign-in is off for your NexaPOS shop account', "Signing in to your NexaPOS shop account no longer needs an authenticator code.\n\nIf this was not you, sign in, change your password and turn it on again.");
+        $this->mail((string) $customer['email'], 'Two-step sign-in is off for your NexaPOS shop account', "Signing in to your NexaPOS shop account no longer needs an authenticator code.\n\nIf this was not you, sign in, change your password and turn it on again.",
+            GlassEmail::notice('Two-step sign-in is off for your NexaPOS shop account', 'Two-step sign-in is off',
+                'Signing in to your NexaPOS shop account no longer needs an authenticator code.',
+                'Sign in, change your password and turn two-step sign-in on again.'));
         return [['success' => true, 'customer' => self::customerView($this->customerById((int) $customer['id']))], 200];
     }
 
